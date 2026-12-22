@@ -27,6 +27,13 @@ final class ActionParserTests: XCTestCase {
 
     // MARK: Clicks
 
+    func testImpossibleCoordinatesAreInvalid() {
+        for point in ["nan,nan", "inf,5", "5,-inf", "1e20,5", "5, 1e20", "@nan,5"] {
+            assertInvalid("click \(point)")
+        }
+        XCTAssertEqual(action("click -20,640.4"), click(.point(CGPoint(x: -20, y: 640.4))), "displays left of the main one")
+    }
+
     func testClickSynonymsAndTargets() {
         for line in ["click #3", "tap #3", "leftclick #3", "left-click #3", "left_click #3", "CLICK #3", "Click: #3", "click #3."] {
             XCTAssertEqual(action(line), click(.element(3)), line)
@@ -199,6 +206,12 @@ final class ActionParserTests: XCTestCase {
         XCTAssertEqual(action("wait 1.5 s"), .wait(milliseconds: 1500))
         XCTAssertEqual(action("wait"), .wait(milliseconds: 500))
         XCTAssertEqual(action("sleep 60s"), .wait(milliseconds: 15_000))
+        for huge in ["1e30", "1e30s", "99999999999999999999", "1e308s"] {
+            XCTAssertEqual(action("wait \(huge)"), .wait(milliseconds: 15_000), huge)
+        }
+        for endless in ["inf", "nan", "-inf", "infinity"] {
+            XCTAssertEqual(action("wait \(endless)"), .wait(milliseconds: 500), "\(endless) is no duration")
+        }
     }
 
     func testLookSayConfirmDone() {

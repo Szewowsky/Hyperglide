@@ -506,9 +506,10 @@ public enum ActionParser {
                     index += 1
                 }
             }
-            guard let v = value else { return nil }
+            guard let v = value, v.isFinite else { return nil }
             index += 1
-            return Int((unitSeconds ? v * 1000 : v).rounded())
+            // Clamped before the conversion: `Int` traps on a value it can't hold.
+            return Int(min(max(unitSeconds ? v * 1000 : v, 0), 3_600_000).rounded())
         }
 
         /// The remaining text: the first quoted token if it comes next, otherwise the raw rest of the line
@@ -597,12 +598,17 @@ public enum ActionParser {
             return false
         }
 
+        /// Larger than any desktop, small enough to convert to `Int`.
+        private static let maxCoordinate: CGFloat = 1_000_000
+
+        /// The numbers of a coordinate token; empty when one of them is infinite, NaN or absurdly large.
         static func numbers(in s: String) -> [CGFloat] {
             let cleaned = s.trimmingCharacters(in: CharacterSet(charactersIn: "@()[]"))
-            return cleaned.split(separator: ",", omittingEmptySubsequences: true).compactMap { part -> CGFloat? in
+            let numbers = cleaned.split(separator: ",", omittingEmptySubsequences: true).compactMap { part -> CGFloat? in
                 let p = part.trimmingCharacters(in: CharacterSet(charactersIn: " ;)("))
                 return Double(p).map { CGFloat($0) }
             }
+            return numbers.allSatisfy { abs($0) <= maxCoordinate } ? numbers : []
         }
     }
 }

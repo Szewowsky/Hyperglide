@@ -6,6 +6,12 @@ All notable changes to Hyperglide, and to Glide before the fork took its own nam
 
 This version is being delivered as a series of Preview builds for testing.
 
+### Next Preview
+
+#### Fixed
+
+- **Crash on a malformed command:** A model reply such as `wait inf` or `click nan,nan` no longer quits Hyperglide. An impossible coordinate is refused like any other invalid command.
+
 ### Preview 6 - 2026-12-22 (build 27)
 
 #### Added
