@@ -1662,7 +1662,7 @@ final class LocalCommandRouterTests: XCTestCase {
             await finish()
             ended.fulfill()
         }
-        await fulfillment(of: [ended], timeout: 5)
+        await fulfillment(of: [ended], timeout: 20)
         gate.open() // Whatever happened, so that a command that does wait ends too.
         XCTAssertEqual(t3Drafts.count, 1)
         XCTAssertEqual(lastFeedback?.isError, false)

@@ -101,7 +101,7 @@ private final class ClaudeShelfHarness: ShelfInterpreterHarness {
             + (claudeInterpreter.standbyPID.map { [$0] } ?? [])
         )
         claudeInterpreter.shutdown()
-        let deadline = Date().addingTimeInterval(3.0)
+        let deadline = Date().addingTimeInterval(20)
         while Date() < deadline, knownPIDs.contains(where: { !Self.isGone($0) }) {
             try? await Task.sleep(for: .milliseconds(10))
         }
@@ -511,7 +511,7 @@ final class ClaudeShelfInterpreterTests: XCTestCase {
         let pid = try XCTUnwrap(harness.claudeInterpreter.standbyPID)
         harness.claudeInterpreter.shutdown()
         XCTAssertNil(harness.claudeInterpreter.standbyPID)
-        await waitUntil("standby exited") { !self.isAlive(pid) }
+        await waitUntil(timeout: 3, "standby exited") { !self.isAlive(pid) }
     }
 
     func testAccountChangeBetweenLaunchAndWriteSendsNothing() async throws {
@@ -531,6 +531,7 @@ final class ClaudeShelfInterpreterTests: XCTestCase {
         XCTAssertTrue(harness.messageEvents.isEmpty, "nothing written after account changed")
         let pid = Int32(try XCTUnwrap(harness.launchEvents.first?["pid"] as? Int))
         await waitUntil("launched process closed") { !self.isAlive(pid) }
+        XCTAssertTrue(harness.messageEvents.isEmpty, "nor logged by the time the process is gone")
 
         // Even if the account flips back after syncConfiguration() invalidated the unsent active process.
         let reverted = makeHarness(prewarmStandby: false)
@@ -551,6 +552,7 @@ final class ClaudeShelfInterpreterTests: XCTestCase {
         XCTAssertTrue(reverted.messageEvents.isEmpty, "invalidated unsent process never received message")
         let revertedPID = Int32(try XCTUnwrap(reverted.launchEvents.first?["pid"] as? Int))
         await waitUntil("reverted process closed") { !self.isAlive(revertedPID) }
+        XCTAssertTrue(reverted.messageEvents.isEmpty, "nor logged by the time the process is gone")
     }
 
     func testAccountChangeRightBeforeWriteBlockSendsNothing() async throws {
@@ -559,7 +561,7 @@ final class ClaudeShelfInterpreterTests: XCTestCase {
             let done = DispatchSemaphore(value: 0)
             Task { @MainActor in
                 // The process must have logged its launch before it is closed, or the test sees no launch at all.
-                let deadline = Date().addingTimeInterval(3)
+                let deadline = Date().addingTimeInterval(20)
                 while harness.launchEvents.isEmpty, Date() < deadline { try? await Task.sleep(for: .milliseconds(10)) }
                 harness.account = .account(Data([2]))
                 harness.claudeInterpreter.syncConfiguration()
@@ -713,7 +715,7 @@ final class ClaudeShelfInterpreterTests: XCTestCase {
         tainted.claudeInterpreter.prewarm()
         await waitUntil("tainted standby launched") { tainted.launchEvents.count == 1 }
         let taintedPID = Int32(try XCTUnwrap(tainted.launchEvents.first?["pid"] as? Int))
-        await waitUntil("tainted standby closed immediately") { !self.isAlive(taintedPID) }
+        await waitUntil(timeout: 3, "tainted standby closed immediately") { !self.isAlive(taintedPID) }
         XCTAssertTrue(tainted.messageEvents.isEmpty)
 
         let overflow = makeHarness(prewarmStandby: true, replyLimit: 512,
@@ -721,7 +723,7 @@ final class ClaudeShelfInterpreterTests: XCTestCase {
         overflow.claudeInterpreter.prewarm()
         await waitUntil("overflow standby launched") { overflow.launchEvents.count == 1 }
         let overflowPID = Int32(try XCTUnwrap(overflow.launchEvents.first?["pid"] as? Int))
-        await waitUntil("overflow standby closed immediately") { !self.isAlive(overflowPID) }
+        await waitUntil(timeout: 3, "overflow standby closed immediately") { !self.isAlive(overflowPID) }
         XCTAssertTrue(overflow.messageEvents.isEmpty)
     }
 

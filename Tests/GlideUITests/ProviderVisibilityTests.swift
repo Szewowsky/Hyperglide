@@ -48,7 +48,7 @@ final class ProviderVisibilityTests: XCTestCase {
 
     /// Waits until the bar's menu satisfies `ready`, observed through its `@Published` sections (no fixed delay,
     /// nothing busy-waits); fails after `timeout` seconds.
-    private func waitForMenu(_ panel: CommandPanelController, _ what: String, timeout: TimeInterval = 2,
+    private func waitForMenu(_ panel: CommandPanelController, _ what: String, timeout: TimeInterval = 20,
                              file: StaticString = #filePath, line: UInt = #line,
                              until ready: @escaping ([ModelMenuSection]) -> Bool) async {
         let reached = expectation(description: what)

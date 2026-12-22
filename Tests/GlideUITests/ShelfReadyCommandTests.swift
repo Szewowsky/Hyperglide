@@ -202,7 +202,7 @@ final class ShelfReadyCommandTests: XCTestCase {
 
     /// Lets the running command reach its question, which then waits for `answer`.
     private func waitForQuestion(file: StaticString = #filePath, line: UInt = #line) async throws {
-        for _ in 0..<400 where question == nil { try await Task.sleep(for: .milliseconds(5)) }
+        try await eventually { question != nil }
         XCTAssertNotNil(question, "no confirmation asked", file: file, line: line)
     }
 

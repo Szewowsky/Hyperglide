@@ -220,6 +220,19 @@ final class ConversationSilenceTests: XCTestCase {
         XCTAssertEqual(try rig.perfRows().first?["commitReason"] as? String, "fixedPause")
     }
 
+    /// `ConversationFixedPauseTests` checks the same in real time, with room for a late timer; this is the exact limit.
+    func testFixedPauseIsHeldByNoiseForExactlyItsLimit() async throws {
+        await rig.cleanUp()
+        rig = try ConversationRig(mode: .fixed)
+        try await rig.start()
+        try await rig.say("pokaż notatki")
+        rig.noise = 0.1
+        try await rig.listen(5)
+        XCTAssertEqual(rig.texts, ["pokaż notatki"])
+        // The hold is looked at every 0.08 s.
+        XCTAssertEqual(try wait(), 0.5 + 1.5 + 1.2 + rig.modelLatency, accuracy: 0.085)
+    }
+
     func testAHeldShortcutIsNotEndedByQuiet() async throws {
         for local in [true, false] {
             let rig = try ConversationRig(mode: .auto)

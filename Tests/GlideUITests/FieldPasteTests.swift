@@ -1224,14 +1224,13 @@ final class FieldPasteTests: XCTestCase {
         app.imageRestoreDelay = .milliseconds(500)
         var quitCheck: Task<Void, Never>?
         var restoredDuringQuit = false
-        var elapsedOnQuit: Duration?
         app.onPaste = { [unowned self] in
             quitCheck = Task { @MainActor in
+                // Given back by this very call, not by the delayed task before or after it.
+                let returnsBefore = self.app.returns
                 FieldPaste.restorePendingClipboards()
-                restoredDuringQuit = self.app.board.string(forType: .string) == Self.users && self.app.returns == 1
-                if let pasteAt = self.app.lastPasteAt, let giveBackAt = self.app.lastGiveBackAt {
-                    elapsedOnQuit = giveBackAt - pasteAt
-                }
+                restoredDuringQuit = self.app.board.string(forType: .string) == Self.users
+                    && returnsBefore == 0 && self.app.returns == 1
                 // Anything the user copies after the quit restore stays untouched when the delayed task wakes up.
                 self.app.board.clearContents()
                 self.app.board.setString("po-zamknieciu", forType: .string)
@@ -1240,7 +1239,6 @@ final class FieldPasteTests: XCTestCase {
         await run("Wklej screen 1", target: finished(place))
         await quitCheck?.value
         XCTAssertTrue(restoredDuringQuit)
-        XCTAssertLessThan(try XCTUnwrap(elapsedOnQuit), .milliseconds(400))
         XCTAssertEqual(app.pastedImages, [png])
         XCTAssertEqual(app.returns, 1)
         XCTAssertEqual(app.board.string(forType: .string), "po-zamknieciu")

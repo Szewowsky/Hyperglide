@@ -298,7 +298,7 @@ final class APIKeyStoreTests: XCTestCase {
     }
 
     private func waitUntilTrue(file: StaticString = #filePath, line: UInt = #line, _ condition: () -> Bool) async {
-        for _ in 0..<500 where !condition() { try? await Task.sleep(for: .milliseconds(2)) }
+        try? await eventually(condition)
         XCTAssertTrue(condition(), file: file, line: line)
     }
 

@@ -121,7 +121,7 @@ final class AstraClipPolicyTests: XCTestCase {
             expectation.fulfill()
         }
         settings.setImageMode(.never, for: .codex)
-        await fulfillment(of: [expectation], timeout: 2)
+        await fulfillment(of: [expectation], timeout: 20)
         XCTAssertEqual(blockersSeen.count, 1)
         XCTAssertNotNil(blockersSeen.first ?? nil, "read on delivery, the blocker already sees Off")
         subscription.cancel()

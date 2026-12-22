@@ -254,7 +254,7 @@ final class ModelSelectionPanelTests: XCTestCase {
         let shown = model.$confirmation.compactMap { $0 }.first().sink { _ in asked.fulfill() }
         defer { shown.cancel() }
         let answer = Task { await panel.agentConfirm("Delete it?") }
-        await fulfillment(of: [asked], timeout: 2)
+        await fulfillment(of: [asked], timeout: 20)
         guard model.confirmation == "Delete it?" else {
             // Never asked: nothing would answer it, so don't wait for the answer.
             XCTFail("the confirmation never showed")

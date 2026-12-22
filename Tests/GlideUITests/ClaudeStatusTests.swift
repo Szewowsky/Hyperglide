@@ -73,9 +73,9 @@ final class ClaudeStatusTests: XCTestCase {
         return { seen }
     }
 
-    /// Waits for state the main actor sets, at most about two seconds, instead of a fixed pause.
+    /// Waits for state the main actor sets, at most `eventually`'s limit, instead of a fixed pause.
     private func waitUntil(file: StaticString = #filePath, line: UInt = #line, _ condition: () -> Bool) async {
-        for _ in 0..<1000 where !condition() { try? await Task.sleep(for: .milliseconds(2)) }
+        try? await eventually(condition)
         XCTAssertTrue(condition(), file: file, line: line)
     }
 

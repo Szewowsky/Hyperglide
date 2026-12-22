@@ -741,7 +741,7 @@ final class CodexTransportTests: XCTestCase {
 }
 
 /// Polls `condition` (off the main actor).
-func waitForCondition(timeout: TimeInterval = 3, file: StaticString = #filePath, line: UInt = #line,
+func waitForCondition(timeout: TimeInterval = 20, file: StaticString = #filePath, line: UInt = #line,
                       _ condition: () -> Bool) async {
     let deadline = Date().addingTimeInterval(timeout)
     while !condition() {

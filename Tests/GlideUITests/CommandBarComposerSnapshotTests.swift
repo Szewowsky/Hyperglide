@@ -375,11 +375,11 @@ final class CommandBarComposerSnapshotTests: XCTestCase {
         return found
     }
 
-    /// Polls every 10 ms until `ready` holds, returning at once when it does; false after 1.5 s of wall time (a slow
+    /// Polls every 10 ms until `ready` holds, returning at once when it does; false after 10 s of wall time (a slow
     /// accessibility read never stretches it). Asserts nothing: the caller asserts what failed.
     private func pollBar(_ ready: @escaping @MainActor () -> Bool) async -> Bool {
         let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: .milliseconds(1500))
+        let deadline = clock.now.advanced(by: .seconds(10))
         while true {
             if ready() { return true }
             if clock.now >= deadline { return false }

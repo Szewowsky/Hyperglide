@@ -1282,12 +1282,7 @@ final class AIProviderCenterTests: XCTestCase {
     private let serverB = "http://192.168.1.20:8000/v1"
 
     private func waitUntil(file: StaticString = #filePath, line: UInt = #line, _ condition: () -> Bool) async {
-        // Done at the first success: a `where` clause would only skip the pause and still ask the condition (an
-        // accessibility tree walk) for every remaining turn.
-        for _ in 0..<500 {
-            if condition() { return }
-            try? await Task.sleep(for: .milliseconds(2))
-        }
+        try? await eventually(condition)
         XCTAssertTrue(condition(), file: file, line: line)
     }
 
@@ -1525,6 +1520,10 @@ final class AIProviderCenterTests: XCTestCase {
         host.layoutSubtreeIfNeeded()
 
         // The detail is really shown: its model list row (where a list request would start) is on screen.
+        try await eventually {
+            host.layoutSubtreeIfNeeded()
+            return AccessibleTexts.all(in: window).contains("Refresh models")
+        }
         let texts = AccessibleTexts.all(in: window)
         XCTAssertTrue(texts.contains("Refresh models"), "Local server detail not mounted: \(texts)")
         XCTAssertEqual(center.inspectedProviderID, "ollama")

@@ -67,10 +67,7 @@ final class ModelSelectionTests: XCTestCase {
     }
 
     private func waitUntil(file: StaticString = #filePath, line: UInt = #line, _ condition: () -> Bool) async {
-        for _ in 0..<500 {
-            if condition() { return }
-            try? await Task.sleep(for: .milliseconds(2))
-        }
+        try? await eventually(condition)
         XCTAssertTrue(condition(), file: file, line: line)
     }
 

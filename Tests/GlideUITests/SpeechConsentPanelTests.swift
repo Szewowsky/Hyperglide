@@ -325,7 +325,7 @@ final class SpeechConsentPanelTests: XCTestCase {
         let answer = Task { @MainActor in await self.panel.agentConfirm("Send the message?") }
         // Never left waiting, whatever fails below: a cancelled question is declined.
         defer { answer.cancel() }
-        await fulfillment(of: [asked], timeout: 5)
+        await fulfillment(of: [asked], timeout: 20)
         watch.cancel()
         guard model.confirmation == "Send the message?" else {
             answer.cancel()

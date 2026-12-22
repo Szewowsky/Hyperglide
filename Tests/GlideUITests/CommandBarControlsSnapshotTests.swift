@@ -19,7 +19,7 @@ extension CommandBarComposerSnapshotTests {
                     watch: @MainActor ([BarElement]) -> [BarElement] = { $0 },
                     _ holds: @MainActor ([BarElement]) -> Bool) async -> (ok: Bool, elements: [BarElement], stable: Bool) {
         let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: .milliseconds(1500))
+        let deadline = clock.now.advanced(by: .seconds(10))
         var last: (frame: NSRect, elements: [BarElement])?
         var since: ContinuousClock.Instant?
         while true {

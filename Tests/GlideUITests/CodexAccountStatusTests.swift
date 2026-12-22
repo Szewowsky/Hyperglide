@@ -203,7 +203,7 @@ final class CodexAccountStatusTests: XCTestCase {
             await wait("first check") { check.pending == 1 }
             move(model, false)
             XCTAssertEqual(model.display, .notChecked)
-            await fulfillment(of: [cancelled], timeout: 3)
+            await fulfillment(of: [cancelled], timeout: 20)
 
             move(model, true)
             move(model, true)

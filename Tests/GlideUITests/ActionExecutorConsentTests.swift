@@ -1258,7 +1258,7 @@ final class ActionExecutorConsentTests: XCTestCase {
         let stopped = expectation(description: "the stopped action is over")
         rig.executor.actionEndedForTesting = { stopped.fulfill() }
         rig.executor.enqueue(.type(String(repeating: "abcd", count: 10) + "\t"))
-        await fulfillment(of: [stopped], timeout: 5)
+        await fulfillment(of: [stopped], timeout: 20)
         rig.executor.actionEndedForTesting = nil
         rig.controller.postForTesting = record
         // Were the Tab noted, this text would ask first.
@@ -1473,7 +1473,7 @@ final class ActionExecutorConsentTests: XCTestCase {
             let stopped = expectation(description: "the stopped paste is over")
             rig.executor.actionEndedForTesting = { stopped.fulfill() }
             rig.executor.enqueue(.type(text))
-            await fulfillment(of: [stopped], timeout: 5)
+            await fulfillment(of: [stopped], timeout: 20)
             XCTAssertEqual(rig.board.string(forType: .string), text, "the app may still be reading it")
             if otherCopy {
                 rig.board.clearContents()
@@ -1577,7 +1577,7 @@ final class ActionExecutorConsentTests: XCTestCase {
         await rig.executor.drain()
         holdsNextReading = true
         rig.executor.enqueue(.type("old"))
-        await fulfillment(of: [isReading], timeout: 5)
+        await fulfillment(of: [isReading], timeout: 20)
         rig.executor.cancelAll()
         rig.executor.taskEnded()
 
@@ -1586,7 +1586,7 @@ final class ActionExecutorConsentTests: XCTestCase {
         let oldIsOver = expectation(description: "the old action is over")
         rig.executor.actionEndedForTesting = { oldIsOver.fulfill() }
         gate.open()
-        await fulfillment(of: [oldIsOver], timeout: 5)
+        await fulfillment(of: [oldIsOver], timeout: 20)
         rig.executor.actionEndedForTesting = nil
 
         rig.executor.enqueue(.type("new"))

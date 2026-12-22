@@ -561,7 +561,7 @@ final class AgentControllerTests: XCTestCase {
     }
 
     func testSteerTimeoutSendsWithoutResult() async {
-        controller.steerResultTimeout = .milliseconds(80)
+        controller.steerResultTimeout = .milliseconds(500)
         await startTask("a")
         session.push(.messageStart)
         controller.submit("b", source: .typed)

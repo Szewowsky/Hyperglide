@@ -142,7 +142,8 @@ final class ModelEffortTests: XCTestCase {
         settings.selectedEffort = "medium"
         settings.model = "sonnet"
         settings.selectedEffort = "high"
-        try? await Task.sleep(for: .milliseconds(100))
+        try? await eventually { fired >= 4 }
+        try? await Task.sleep(for: .milliseconds(50)) // One too many would show.
         XCTAssertEqual(fired, 4)
         token.cancel()
     }

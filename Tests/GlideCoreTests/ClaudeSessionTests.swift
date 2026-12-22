@@ -196,7 +196,7 @@ final class ClaudeSessionTests: XCTestCase {
         let pid = try XCTUnwrap(session.activePID)
         account = .account(Data([2]))
         kill(pid, SIGKILL)
-        for _ in 0..<2_000 where session.isRunning { usleep(1_000) } // The main thread is kept, so is the report.
+        for _ in 0..<10_000 where session.isRunning { usleep(1_000) } // The main thread is kept, so is the report.
         XCTAssertFalse(session.isRunning)
         XCTAssertThrowsError(try session.send(text: "next", imageJPEG: nil, priority: nil)) {
             XCTAssertEqual($0 as? ClaudeSessionError, .accountChanged)
@@ -212,7 +212,7 @@ final class ClaudeSessionTests: XCTestCase {
         await waitUntil("result") { results.count == 1 }
         let pid = try XCTUnwrap(session.activePID)
         kill(pid, SIGKILL)
-        for _ in 0..<2_000 where session.isRunning { usleep(1_000) }
+        for _ in 0..<10_000 where session.isRunning { usleep(1_000) }
         XCTAssertThrowsError(try session.send(text: "second", imageJPEG: nil, priority: nil)) {
             XCTAssertEqual($0 as? ClaudeSessionError, .notRunning)
         }

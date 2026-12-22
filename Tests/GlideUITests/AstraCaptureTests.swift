@@ -1034,7 +1034,7 @@ final class AstraCaptureTests: XCTestCase {
 // MARK: - Fake backend for deterministic unit tests
 
 @MainActor
-private func waitUntil(_ label: String, timeout: Duration = .seconds(3), condition: @escaping @MainActor () -> Bool) async throws {
+private func waitUntil(_ label: String, timeout: Duration = .seconds(20), condition: @escaping @MainActor () -> Bool) async throws {
     let deadline = ContinuousClock.now + timeout
     while !condition() {
         if ContinuousClock.now >= deadline {

@@ -307,9 +307,10 @@ final class AsyncGate {
     }
 }
 
-/// Polls `condition` while letting main-actor tasks and main-queue blocks run.
+/// Polls `condition` while letting main-actor tasks and main-queue blocks run. Returns as soon as it holds, so the
+/// long limit costs a passing test nothing and leaves a slow CI machine room to start a process.
 @MainActor
-func waitUntil(timeout: TimeInterval = 3, _ message: @autoclosure () -> String = "condition",
+func waitUntil(timeout: TimeInterval = 20, _ message: @autoclosure () -> String = "condition",
                file: StaticString = #filePath, line: UInt = #line, _ condition: () -> Bool) async {
     let deadline = Date().addingTimeInterval(timeout)
     while !condition() {
