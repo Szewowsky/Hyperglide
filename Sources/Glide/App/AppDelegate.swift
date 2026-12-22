@@ -47,7 +47,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var licensesWindow: LicensesWindowController?
 
     private var cancellables = Set<AnyCancellable>()
-    nonisolated(unsafe) private var sleepObserver: NSObjectProtocol?
+    private var awayObserver: AwayObserver?
 
     private var ptt = PushToTalkStateMachine()
     private var pttHoldTimer: Task<Void, Never>?
@@ -261,11 +261,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setUpShortcuts()
         observeSettings()
 
-        sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.resetVoiceForSleep() }
-        }
+        awayObserver = AwayObserver { [weak self] in self?.resetVoiceWhenAway() }
 
         loginItem = LoginItemController(service: SystemLoginItemService())
 
@@ -324,8 +320,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        if let sleepObserver { NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver) }
-        sleepObserver = nil
+        awayObserver?.stop()
+        awayObserver = nil
         localCommands?.cancel()
         FieldPaste.restorePendingClipboards()
         cue.stop()
@@ -1093,10 +1089,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.clearVoiceTranscribing()
     }
 
-    private func resetVoiceForSleep() {
+    private func resetVoiceWhenAway() {
         MicrophoneCheck.shared.cancel()
         localCommands.cancel()
-        // The card for Apple Speech closes unanswered through sleep and asks again at the next attempt.
+        // The card for Apple Speech closes unanswered and asks again at the next attempt.
         panel.cancelAppleSpeechConsent()
         cue.stop()
         handlePTTEffects(ptt.resetAll())

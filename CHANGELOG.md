@@ -11,6 +11,7 @@ This version is being delivered as a series of Preview builds for testing.
 #### Fixed
 
 - **Crash on a malformed command:** A model reply such as `wait inf` or `click nan,nan` no longer quits Hyperglide. An impossible coordinate is refused like any other invalid command.
+- **Microphone on a locked Mac:** Continuous listening and a held shortcut now stop when the screen locks, the display turns off or another user's session comes to the front. Before, only sleep stopped them.
 
 ### Preview 6 - 2026-12-22 (build 27)
 
