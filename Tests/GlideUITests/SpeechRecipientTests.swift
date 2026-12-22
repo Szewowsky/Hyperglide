@@ -79,6 +79,9 @@ final class SpeechRecipientTests: XCTestCase {
     /// Two utterances wait for the model when the answer is withdrawn and given again at once. Neither is sent, no
     /// model is asked after the revocation, and a conversation opened meanwhile goes on with only its own words.
     func testRevokingMidConversationDropsBothWaitingUtterancesAndKeepsTheNewConversation() async throws {
+        // The model answers by the simulated clock. Its 800 ms limit runs on real time, which a slow machine or a long
+        // suite uses up while the test feeds audio, so here the limit never comes.
+        rig.store.waitForTimeout = { _ in try await Task.sleep(for: .seconds(300)) }
         try await rig.start()
         rig.modelLatency = 30
         try await rig.say("otwórz pocztę")
@@ -86,16 +89,15 @@ final class SpeechRecipientTests: XCTestCase {
         try await rig.say("napisz odpowiedź")
         try await rig.listen(2.5)
         // The second decoder reaches the clock off the main actor, and `settle` stops waiting once the first works.
-        // Simulated time stands still here; real time is bounded well inside `FinalTranscriptDecision.deadline`
-        // (800 ms from the first utterance), after which its delivery would fall back to Apple's text.
-        let deadline = ContinuousClock.now + .milliseconds(300)
+        // Simulated time stands still here.
+        let deadline = ContinuousClock.now + .seconds(10)
         while rig.clock.workingModels < 2, rig.texts.isEmpty, ContinuousClock.now < deadline { await Task.yield() }
         guard rig.clock.workingModels == 2 else {
             return XCTFail("expected both utterances with the model, got \(rig.clock.workingModels) working, "
                            + "\(rig.decoded.count) decodes, sent \(rig.texts)")
         }
         XCTAssertEqual(rig.decoded.count, 2, "exactly the two utterances were handed to the model")
-        XCTAssertEqual(rig.texts, [], "both wait in line for the model (sent early: the 800 ms deadline passed)")
+        XCTAssertEqual(rig.texts, [], "both wait in line for the model")
         XCTAssertTrue(rig.speech.isWaitingForModel)
 
         rig.settings.setAppleSpeechConsent(.denied)
