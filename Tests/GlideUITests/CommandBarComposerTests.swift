@@ -491,13 +491,13 @@ final class CommandBarComposerTests: XCTestCase {
         XCTAssertEqual(panel.model.effort, "high")
     }
 
-    func testLevelChangedInSettingsReachesThePill() async {
+    func testLevelChangedInSettingsReachesThePill() async throws {
         let (panel, _) = makePanel(model: "codex/gpt-6.2-sol")
         settings.selectedEffort = "max"
-        try? await Task.sleep(for: .milliseconds(50))
+        try await eventually { panel.model.effort == "max" }
         XCTAssertEqual(panel.model.effort, "max")
         settings.model = "codex/gpt-6.3-astra"
-        try? await Task.sleep(for: .milliseconds(50))
+        try await eventually { panel.model.effort == "low" && panel.model.modelID == "codex/gpt-6.3-astra" }
         XCTAssertEqual(panel.model.effort, "low")
         XCTAssertEqual(panel.model.modelID, "codex/gpt-6.3-astra")
     }

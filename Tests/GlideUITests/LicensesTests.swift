@@ -140,8 +140,7 @@ final class LicensesTests: XCTestCase {
         }
 
         window.contentView?.layoutSubtreeIfNeeded()
-        _ = findAccessibilityButton(titled: "Licencje", in: window)
-        try await Task.sleep(for: .milliseconds(80))
+        try await eventually { findAccessibilityButton(titled: "Licencje", in: window) != nil }
 
         let button = try XCTUnwrap(findAccessibilityButton(titled: "Licencje", in: window),
                                   "Settings window must expose a visible Licencje button")

@@ -433,7 +433,7 @@ final class AstraClipControllerTests: XCTestCase {
         await settleMainActor()
         XCTAssertEqual(controller.status, .recording)
 
-        try await Task.sleep(for: .milliseconds(120))
+        try await eventually { !h.results.isEmpty && controller.status == .idle }
         await settleMainActor()
 
         XCTAssertEqual(h.finishCount, 1)

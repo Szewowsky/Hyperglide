@@ -113,7 +113,7 @@ final class SettingsCommandsTests: XCTestCase {
         XCTAssertEqual(written, ["Dodaj marker", "Wpisz w T3 Code: "])
         XCTAssertEqual(clipboard.lastCopiedID, "draftT3")
 
-        try await Task.sleep(for: .milliseconds(300))
+        try await eventually { clipboard.toast == nil }
         XCTAssertNil(clipboard.toast)
         XCTAssertNil(clipboard.lastCopiedID)
     }

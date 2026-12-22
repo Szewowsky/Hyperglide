@@ -50,7 +50,7 @@ final class OverlayDismissalTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertEqual(overlay.annotationCountForTesting, 1)
         overlay.setExpiry(enabled: true, after: .milliseconds(30))
-        try await Task.sleep(for: .milliseconds(150))
+        try await eventually { overlay.annotationCountForTesting == 0 }
         XCTAssertEqual(overlay.annotationCountForTesting, 0)
     }
 
@@ -219,7 +219,7 @@ final class OverlayDismissalTests: XCTestCase {
         // Resting over an annotation shows the original × dismiss chip after the dwell delay.
         pointer = cocoaCenter
         overlay.handlePointerEventForTesting(try makeMouseMoveEvent(atCocoa: pointer))
-        try await Task.sleep(for: .milliseconds(250))
+        try await eventually { overlay.isDismissChipShownForTesting }
         XCTAssertTrue(overlay.isDismissChipShownForTesting)
 
         // Presentation Mode hides × and suspends monitors when dismissOnMouseMove is false.
@@ -250,7 +250,7 @@ final class OverlayDismissalTests: XCTestCase {
 
         overlay.showAnnotation(makeBoxAnnotation(offset: .zero))
         overlay.handlePointerEventForTesting(try makeMouseMoveEvent(atCocoa: pointer))
-        try await Task.sleep(for: .milliseconds(250))
+        try await eventually { overlay.isDismissChipShownForTesting }
         XCTAssertTrue(overlay.isDismissChipShownForTesting)
 
         // Flip ON in flight: hides the × chip, keeps monitors active, and anchors at current cursor.
