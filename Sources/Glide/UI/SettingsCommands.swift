@@ -787,7 +787,7 @@ struct CommandAliasEditor: View {
                 }
             }
             if let problem, !alias.phrase.isEmpty {
-                Text(problem).foregroundStyle(Color.uiAccent).font(.callout)
+                Text(problem).foregroundStyle(Color.uiNotice).font(.callout)
             }
             HStack {
                 Spacer()

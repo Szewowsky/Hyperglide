@@ -11,6 +11,9 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     private let openItem: StatusMenuItem
     private let notesItem: StatusMenuItem
     private let stopItem: StatusMenuItem
+    /// Says whether the microphone is on; nothing to press.
+    private let microphoneItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let orbItem: StatusMenuItem
     private let newConversationItem: StatusMenuItem
     private let presentationItem: StatusMenuItem
     private let soundsItem: StatusMenuItem
@@ -27,6 +30,8 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     private let loginItem: LoginItemController
     private var isBusy = false
     private var isPresentationActive = false
+    private var isListening = false
+    private var isOrbShown = true
     private var currentHotKeyName = ""
     private var cancellables: Set<AnyCancellable> = []
 
@@ -50,6 +55,8 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         notesItem = StatusMenuItem(title: L10n.tr("menu.notes"), handler: onShowNotes)
         stopItem = StatusMenuItem(title: L10n.tr("menu.stop_task"), handler: onStopTask)
         stopItem.isEnabled = false
+        microphoneItem.isEnabled = false
+        orbItem = StatusMenuItem(title: L10n.tr("orb.menu.hide")) { settings.appearance.showsOrb.toggle() }
         newConversationItem = StatusMenuItem(title: L10n.tr("menu.new_thread"), handler: onNewConversation)
         presentationItem = StatusMenuItem(title: L10n.tr("menu.presentation_mode")) { [weak studioMode] in
             studioMode?.isManual.toggle()
@@ -86,6 +93,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         menu.addItem(openItem)
         menu.addItem(notesItem)
         menu.addItem(stopItem)
+        menu.addItem(microphoneItem)
         menu.addItem(newConversationItem)
         menu.addItem(.separator())
         menu.addItem(presentationItem)
@@ -93,6 +101,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         menu.addItem(clearAnnotationsItem)
         menu.addItem(.separator())
         menu.addItem(appearanceMenuItem)
+        menu.addItem(orbItem)
         menu.addItem(launchAtLoginItem)
         menu.addItem(settingsItem)
         menu.addItem(setupItem)
@@ -106,6 +115,11 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         settings.$hybridBar.removeDuplicates().sink { [weak self] enabled in
             self?.classicBarItem.state = enabled ? .off : .on
             self?.hybridBarItem.state = enabled ? .on : .off
+        }.store(in: &cancellables)
+
+        settings.$appearance.map(\.showsOrb).removeDuplicates().sink { [weak self] shown in
+            self?.isOrbShown = shown
+            self?.applyOrbTitle()
         }.store(in: &cancellables)
 
         updateHotKeyName(hotKeyName)
@@ -153,13 +167,31 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     func setBusy(_ busy: Bool) {
         guard busy != isBusy else { return }
         isBusy = busy
-        stopItem.isEnabled = busy
+        stopItem.isEnabled = busy || isListening
         newConversationItem.isEnabled = !busy
         newConversationItem.toolTip = L10n.tr(busy ? "menu.new_thread.busy_tooltip" : "menu.new_thread.tooltip")
         applySymbol()
     }
 
+    /// The microphone's state stays visible here when the orb is hidden.
+    func setListening(_ listening: Bool) {
+        guard listening != isListening else { return }
+        isListening = listening
+        applyMicrophone()
+        applySymbol()
+    }
+
+    private func applyMicrophone() {
+        microphoneItem.title = L10n.tr(isListening ? "orb.menu.mic_on" : "orb.menu.mic_off")
+        microphoneItem.image = NSImage(systemSymbolName: isListening ? "mic.fill" : "mic.slash", accessibilityDescription: nil)
+        stopItem.isEnabled = isBusy || isListening
+    }
+
+    private func applyOrbTitle() { orbItem.title = L10n.tr(isOrbShown ? "orb.menu.hide" : "orb.menu.show") }
+
     func refreshLocalizedStrings() {
+        applyMicrophone()
+        applyOrbTitle()
         notesItem.title = L10n.tr("menu.notes")
         stopItem.title = L10n.tr("menu.stop_task")
         newConversationItem.title = L10n.tr("menu.new_thread")
@@ -206,14 +238,16 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
         loginItem.refresh()
         refreshLocalizedStrings()
-        stopItem.isEnabled = isBusy || hasOtherStoppableWork()
+        stopItem.isEnabled = isBusy || isListening || hasOtherStoppableWork()
     }
 
     private func applySymbol() {
         guard let button = statusItem.button else { return }
-        let name = isBusy ? "cursorarrow.motionlines" : "waveform"
+        let name = isListening ? "mic.fill" : isBusy ? "cursorarrow.motionlines" : "waveform"
         let description: String
-        if isBusy {
+        if isListening {
+            description = L10n.tr("orb.menu.mic_on")
+        } else if isBusy {
             description = L10n.tr("menu.status.working")
         } else if isPresentationActive {
             description = L10n.tr("menu.status.presentation")
@@ -251,7 +285,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 }
 
 /// A menu item that runs a closure.
-private final class StatusMenuItem: NSMenuItem {
+final class StatusMenuItem: NSMenuItem {
     private let handler: () -> Void
 
     init(title: String, keyEquivalent: String = "", handler: @escaping () -> Void) {

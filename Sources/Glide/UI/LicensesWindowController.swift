@@ -98,7 +98,7 @@ final class LicensesWindowController: NSObject, NSWindowDelegate {
                 revealInFinder(self.documents.compactMap(\.url))
             },
             onClose: { [weak window] in window?.close() }
-        ))
+        ).followsLook())
         host.sizingOptions = [.minSize]
         window.contentView = host
         window.delegate = self

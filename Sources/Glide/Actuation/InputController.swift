@@ -94,14 +94,16 @@ final class InputController {
         await glide(from: start, to: point, duration: duration, type: type, button: button)
     }
 
-    /// Posts `count` down/up pairs (click state 1…count) at `point`, ~25 ms apart.
-    func click(at point: CGPoint, button: MouseButton, count: Int, modifiers: [KeyModifier]) async {
+    /// Posts `count` down/up pairs (click state 1…count) at `point`, ~25 ms apart. `goOn` is asked right before every pair
+    /// after the first: a click can put another button under the pointer.
+    func click(at point: CGPoint, button: MouseButton, count: Int, modifiers: [KeyModifier],
+               goOn: @MainActor () async -> Bool = { true }) async {
         let flags = KeyCodes.flags(for: modifiers)
         let (down, up, cgButton) = Self.clickEvents(for: button)
         let clicks = min(max(count, 1), 5)
         for n in 1...clicks {
             if n > 1 {
-                guard await pause(Self.clickPairGap) else { return }
+                guard await pause(Self.clickPairGap), await goOn(), !Task.isCancelled else { return }
             } else if Task.isCancelled {
                 return
             }
@@ -110,9 +112,9 @@ final class InputController {
         }
     }
 
-    /// Presses the left button at `start`, drags to `end` in steps, and releases.
-    /// The button is released even if the task is cancelled mid-drag.
-    func drag(from start: CGPoint, to end: CGPoint, duration: TimeInterval) async {
+    /// Presses the left button at `start`, drags to `end` in steps, and releases at the point `release` gives, asked
+    /// right before that. The button is released even if the task is cancelled mid-drag.
+    func drag(from start: CGPoint, to end: CGPoint, duration: TimeInterval, release: @MainActor () async -> CGPoint) async {
         guard !Task.isCancelled else { return }
         postMouse(.mouseMoved, at: start, button: .left)
         postMouse(.leftMouseDown, at: start, button: .left, clickState: 1)
@@ -128,7 +130,8 @@ final class InputController {
         if !Task.isCancelled {
             await pause(.milliseconds(50))
         }
-        let releasePoint = Task.isCancelled ? (lastPostedLocation ?? end) : end
+        let releasePoint = await release()
+        if releasePoint != lastPostedLocation { postMouse(.leftMouseDragged, at: releasePoint, button: .left) }
         postMouse(.leftMouseUp, at: releasePoint, button: .left, clickState: 1)
     }
 
@@ -170,14 +173,17 @@ final class InputController {
     /// Types text into the focused element. `\n` presses Return and `\t` presses Tab; other
     /// text goes in Unicode chunks of ≤ 16 UTF-16 units. Text over 400 characters is pasted.
     /// `validate` runs right before each chunk and before ⌘V, and stops the rest by throwing: an app can
-    /// move the focus, or turn the field into a password field, in the middle of the text. `entered` runs
-    /// after each chunk or paste that was sent. A cancelled call throws, however far it got.
+    /// move the focus, or turn the field into a password field, in the middle of the text. `validateKey` does the
+    /// same for a Return or Tab, and `validatePaste` instead of `validate` right before ⌘V. `entered` runs after each chunk or paste that was sent. A cancelled call throws,
+    /// however far it got.
     func type(_ text: String, validate: @MainActor () async throws -> Void,
+              validatePaste: (@MainActor () async throws -> Void)? = nil,
+              validateKey: @MainActor () async throws -> Void = {},
               entered: @MainActor () -> Void = {}) async throws {
         try Task.checkCancellation()
         guard !text.isEmpty else { return }
         if willPaste(text) {
-            try await paste(text, validate: validate)
+            try await paste(text, validate: validate, validatePaste: validatePaste)
             entered()
             return
         }
@@ -195,6 +201,8 @@ final class InputController {
                 postUnicode(units)
                 entered()
             case .key(let name):
+                try await validateKey()
+                try Task.checkCancellation()
                 pressOnce(KeyCombo(key: name)) // named keys never use the layout map
             }
             previousWasKey = isKey
@@ -379,7 +387,8 @@ final class InputController {
     /// that can't be seen. A fixed short delay could restore before a busy app reads the
     /// pasteboard, and the app would then paste the user's own clipboard (often a password just
     /// copied). Nothing is restored if something else writes to the pasteboard in the meantime.
-    private func paste(_ text: String, validate: @MainActor () async throws -> Void) async throws {
+    private func paste(_ text: String, validate: @MainActor () async throws -> Void,
+                       validatePaste: (@MainActor () async throws -> Void)?) async throws {
         // Read the focused field before ⌘V, to notice when the app has handled it.
         let probe: ActuationAX.TextProbe?
         if let textProbeForTesting { probe = await textProbeForTesting() } else { probe = await ActuationAX.focusedTextProbe() }
@@ -410,7 +419,8 @@ final class InputController {
         let changeCount = pasteboard.changeCount
         layout.refreshIfNeeded()
         do {
-            try await validate()
+            // The last check: nothing is awaited between it and ⌘V.
+            if let validatePaste { try await validatePaste() } else { try await validate() }
             try Task.checkCancellation()
             guard pasteboard.changeCount == changeCount else { throw NoteError.copy }
         } catch {

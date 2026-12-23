@@ -201,14 +201,21 @@ struct GlyphDictationCard: View {
         let env = GlyphMound.envelope(elapsed: t, sinceFinish: engine.finishedAt.map { now - $0 },
                                       speech: GlyphMound.speech(history))
 
-        // Mound and sparks in one layer, with a soft additive bloom: two blurred copies for the glow.
-        var glow = context
-        glow.addFilter(.shadow(color: GlyphDictationInk.grain.opacity(0.55), radius: 2.4, blendMode: .plusLighter))
-        glow.addFilter(.shadow(color: GlyphDictationInk.grain.opacity(0.28), radius: 7, blendMode: .plusLighter))
-        glow.drawLayer { layer in
-            let mound = CGSize(width: hybrid ? min(282, size.width) : size.width, height: size.height)
+        // Mound and sparks: one tuned additive bloom when animating; no blur or offscreen layer under Reduce Motion.
+        let mound = CGSize(width: hybrid ? min(282, size.width) : size.width, height: size.height)
+        func drawMoundAndSparks(in layer: inout GraphicsContext) {
+            var symbols = [GraphicsContext.ResolvedSymbol?](repeating: nil, count: GlyphMound.alphabet.count)
             GlyphMound.forEachCell(size: mound, t: t, envelope: hybrid ? env * 0.74 : env, still: still, history: history) { cell in
-                guard let symbol = layer.resolveSymbol(id: cell.glyph) else { return }
+                let index = cell.glyph
+                guard symbols.indices.contains(index) else { return }
+                let symbol: GraphicsContext.ResolvedSymbol
+                if let cached = symbols[index] {
+                    symbol = cached
+                } else {
+                    guard let resolved = layer.resolveSymbol(id: index) else { return }
+                    symbols[index] = resolved
+                    symbol = resolved
+                }
                 layer.opacity = cell.alpha
                 layer.draw(symbol, at: CGPoint(x: cell.x + (size.width - mound.width) / 2, y: cell.y), anchor: .center)
             }
@@ -230,6 +237,16 @@ struct GlyphDictationCard: View {
                                            width: spark.size, height: spark.size)),
                                with: .color(GlyphDictationInk.grain.opacity(spark.alpha)))
                 }
+            }
+        }
+        if still {
+            drawMoundAndSparks(in: &context)
+            context.opacity = 1
+        } else {
+            var glow = context
+            glow.addFilter(.shadow(color: GlyphDictationInk.grain.opacity(0.78), radius: 3.8, blendMode: .plusLighter))
+            glow.drawLayer { layer in
+                drawMoundAndSparks(in: &layer)
             }
         }
 

@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import XCTest
 import GlideCore
 @testable import Glide
@@ -376,5 +377,105 @@ final class OverlayHitTestTests: XCTestCase {
         XCTAssertEqual(OverlayDrawing.dismissAnchor(for: inside, visibleFrame: visible), CGPoint(x: 202, y: 302))
         let corner = plan(.note, [], bounds: CGRect(x: -20, y: 0, width: 100, height: 50))
         XCTAssertEqual(OverlayDrawing.dismissAnchor(for: corner, visibleFrame: visible), CGPoint(x: 15, y: 40))
+    }
+}
+
+@MainActor
+final class CommandBarPerfFixesTests: XCTestCase {
+    func testCommandTextCacheIsBoundedExcludesStreamingAndClearsOnReset() {
+        CommandPanelCommandText.clearCache()
+        XCTAssertEqual(CommandPanelCommandText.cachedCountForTesting, 0)
+
+        // Streaming (default cached: false) must never populate the cache.
+        _ = CommandPanelCommandText.attributed("częściowa odpowiedź `ls`", baseSize: 14)
+        XCTAssertEqual(CommandPanelCommandText.cachedCountForTesting, 0)
+
+        // Bounded at CommandPanelCommandText.cacheLimit (200).
+        for i in 0..<(CommandPanelCommandText.cacheLimit + 25) {
+            _ = CommandPanelCommandText.attributed("wiadomość \(i) `claude auth status`", baseSize: 14, cached: true)
+        }
+        XCTAssertEqual(CommandPanelCommandText.cachedCountForTesting, CommandPanelCommandText.cacheLimit)
+
+        // resetConversation clears cached private text.
+        let model = CommandPanelModel(modelID: "sonnet")
+        model.resetConversation(instruction: nil)
+        XCTAssertEqual(CommandPanelCommandText.cachedCountForTesting, 0)
+    }
+
+    func testFadingScrollEdgesRespondToOffsetContentHeightAndMaxHeight() {
+        typealias Edges = CommandBarFadingScroll<EmptyView>.Edges
+        // Non-overflowing content shows no fades.
+        XCTAssertEqual(CommandBarFadingScroll<EmptyView>.edges(offset: 0, contentHeight: 200, maxHeight: 320), Edges(top: false, bottom: false))
+        // Shrinking maxHeight past contentHeight immediately turns on the bottom fade.
+        XCTAssertEqual(CommandBarFadingScroll<EmptyView>.edges(offset: 0, contentHeight: 200, maxHeight: 150), Edges(top: false, bottom: true))
+        // Middle of scroll shows both fades.
+        XCTAssertEqual(CommandBarFadingScroll<EmptyView>.edges(offset: -80, contentHeight: 400, maxHeight: 200), Edges(top: true, bottom: true))
+        // Bottom of scroll shows only top fade.
+        XCTAssertEqual(CommandBarFadingScroll<EmptyView>.edges(offset: -200, contentHeight: 400, maxHeight: 200), Edges(top: true, bottom: false))
+        // Growing contentHeight while at bottom turns the bottom fade back on.
+        XCTAssertEqual(CommandBarFadingScroll<EmptyView>.edges(offset: -200, contentHeight: 460, maxHeight: 200), Edges(top: true, bottom: true))
+        // Growing maxHeight to fit content clears both fades.
+        XCTAssertEqual(CommandBarFadingScroll<EmptyView>.edges(offset: 0, contentHeight: 200, maxHeight: 240), Edges(top: false, bottom: false))
+    }
+
+    func testStreamingShadowInvalidationIsThrottledAndFlushesOnEndAndSettle() async throws {
+        var now: TimeInterval = 100.0
+        let settings = AppSettings(defaults: nil)
+        let keys = APIKeyStore(storage: InMemoryAPIKeyStorage(), allowsEnvironment: false, environment: { [:] })
+        keys.usesKeychain = false
+        let controller = CommandPanelController(settings: settings, offscreen: true, keys: keys)
+        controller.uptime = { now }
+        var invalidations = 0
+        controller.onShadowInvalidatedForTesting = { invalidations += 1 }
+        controller.show()
+        invalidations = 0
+        now += 0.2
+
+        // Start streaming a reply.
+        controller.agentSaying("pierwsza linia")
+        XCTAssertTrue(controller.model.isWritingReply)
+
+        // First frame invalidates immediately.
+        controller.applyFrameForTesting(NSRect(x: 0, y: 0, width: 520, height: 100))
+        XCTAssertEqual(invalidations, 1)
+
+        // Rapid frames within 100 ms are throttled.
+        now += 0.02
+        controller.applyFrameForTesting(NSRect(x: 0, y: 0, width: 520, height: 120))
+        now += 0.02
+        controller.applyFrameForTesting(NSRect(x: 0, y: 0, width: 520, height: 140))
+        XCTAssertEqual(invalidations, 1, "rapid frames within 100 ms must coalesce shadow invalidation")
+
+        // Ending the reply ALWAYS flushes one final invalidation immediately.
+        controller.agentSaid("pierwsza linia\ndruga linia")
+        XCTAssertFalse(controller.model.isWritingReply)
+        XCTAssertEqual(invalidations, 2, "ending a streamed reply must always invalidate the shadow once more")
+
+        // Start another streamed reply, throttle, then verify dropping preview (nil) also flushes.
+        now += 0.01
+        controller.agentSaying("szkic")
+        controller.applyFrameForTesting(NSRect(x: 0, y: 0, width: 520, height: 150))
+        XCTAssertEqual(invalidations, 2)
+        controller.agentSaying(nil)
+        XCTAssertFalse(controller.model.isWritingReply)
+        XCTAssertEqual(invalidations, 3, "dropping a streamed reply must flush pending shadow invalidation")
+
+        // Start another streamed reply, advance past 100 ms so one invalidation fires, throttle again,
+        // then let layoutWindow()'s settle timer fire while still writing: it must ALWAYS invalidate once more.
+        now += 0.2
+        controller.agentSaying("długa odpowiedź")
+        controller.applyFrameForTesting(NSRect(x: 0, y: 0, width: 520, height: 160))
+        XCTAssertEqual(invalidations, 4)
+        now += 0.02
+        controller.applyFrameForTesting(NSRect(x: 0, y: 0, width: 520, height: 180))
+        XCTAssertEqual(invalidations, 4)
+        controller.layoutWindowForTesting()
+        let settledBefore = invalidations
+        try await Task.sleep(for: .milliseconds(480))
+        XCTAssertGreaterThan(invalidations, settledBefore, "settled size must always invalidate shadow once more even while still writing")
+
+        // Clean up.
+        controller.hide()
+        CommandPanelCommandText.clearCache()
     }
 }

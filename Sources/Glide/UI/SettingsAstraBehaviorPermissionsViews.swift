@@ -165,14 +165,17 @@ struct SettingsBehaviorSectionView: View {
     @ObservedObject var settings: AppSettings
     @ObservedObject var loginItem: LoginItemController
     @ObservedObject var studio: GlideStudioMode
+    var onOpenAppearance: (() -> Void)?
     @ObservedObject private var l10n = AppLocalization.shared
 
     private static let defaultScreenshotWidths = [1024, 1280, 1568]
 
-    init(settings: AppSettings, loginItem: LoginItemController, studio: GlideStudioMode? = nil) {
+    init(settings: AppSettings, loginItem: LoginItemController, studio: GlideStudioMode? = nil,
+         onOpenAppearance: (() -> Void)? = nil) {
         self.settings = settings
         self.loginItem = loginItem
         self.studio = studio ?? .shared
+        self.onOpenAppearance = onOpenAppearance
     }
 
     static func recordingFooterKey(allowCapture: Bool) -> String {
@@ -216,11 +219,10 @@ struct SettingsBehaviorSectionView: View {
                 SettingsFooterText(l10n.tr(Self.confirmEveryChangeFooterKey(enabled: settings.confirmEveryChange)))
             }
             Section {
-                Picker(l10n.tr("settings.behavior.bar_appearance"), selection: $settings.hybridBar) {
-                    Text(l10n.tr("settings.behavior.bar.classic")).tag(false)
-                    Text(l10n.tr("settings.behavior.bar.hybrid")).tag(true)
-                }
-                .pickerStyle(.segmented)
+                ScreenPresencePicker(settings: settings, compact: true, onOpenAppearance: onOpenAppearance)
+                    .padding(.vertical, 4)
+            } header: {
+                Text(l10n.tr("presence.title"))
             } footer: {
                 SettingsFooterText(l10n.tr("settings.behavior.bar_footer"))
             }

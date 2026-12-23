@@ -111,11 +111,7 @@ struct FieldPasteEnvironment {
 @MainActor
 enum FieldPaste {
     /// Apps where a pasted line break may run a command.
-    static let terminalBundleIDs: Set<String> = [
-        "com.apple.Terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty", "net.kovidgoyal.kitty",
-        "org.alacritty", "io.alacritty", "com.github.wez.wezterm", "dev.warp.Warp-Stable", "dev.warp.Warp-Preview",
-        "co.zeit.hyper", "org.tabby", "com.raphaelamorim.rio", "dev.commandline.waveterm",
-    ]
+    static let terminalBundleIDs = KnownApps.terminalBundleIDs
     private static let textRoles: Set<String> = [kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole]
 
     /// What is pasted into the field: either plain text or a PNG image (without its caption outside T3 Code).
@@ -131,7 +127,7 @@ enum FieldPaste {
     /// How long to wait after posting ⌘V for an image before restoring the user's clipboard.
     /// Foreign apps (Notes, Slack, browsers, Electron editors) read PNG asynchronously and offer no generic AX confirmation.
     /// Conservative starting value (1500 ms, above D3's 1 s starting value and `T3ShelfPaste.withImage`'s 1200 ms).
-    /// Not measured yet in real apps (Notes, Slack, a browser, Electron).
+    /// To be confirmed in manual trials (Notes, Slack, browser, Electron).
     static let imageRestoreDelay: Duration = .milliseconds(1500)
 
     @MainActor
@@ -214,15 +210,12 @@ enum FieldPaste {
 
     /// What is known without looking: the place itself, control characters and a terminal app.
     static func checkPlace(_ place: CommandTarget, for content: Content) throws {
-        guard place.element != nil, place.windowNumber != nil else { throw FieldPasteError.unknownPlace }
+        // Without a real process two apps could pass for the same one.
+        guard place.pid > 0, place.element != nil, place.windowNumber != nil else { throw FieldPasteError.unknownPlace }
         switch content {
         case .text(let text):
             if isTerminal(place), text.contains(where: \.isNewline) { throw FieldPasteError.multilineInTerminal }
-            // C0, DEL and C1. Only a tab and the plain line breaks belong in a text.
-            let allowed: Set<Unicode.Scalar> = ["\t", "\n", "\r"]
-            guard !text.unicodeScalars.contains(where: { $0.properties.generalCategory == .control && !allowed.contains($0) }) else {
-                throw FieldPasteError.controlCharacters
-            }
+            guard !RiskGate.hasControlCharacters(text) else { throw FieldPasteError.controlCharacters }
         case .image:
             if isTerminal(place) { throw FieldPasteError.imageInTerminal }
         }
@@ -446,8 +439,8 @@ enum FieldPaste {
 
     /// Asks the app that has the keyboard, so the bar's own field is never taken for the user's.
     static func liveLook() async -> FieldLook {
-        let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        let field = await ActuationAX.focusedField()
+        let pid = FrontApp.pid()
+        let field = await ActuationAX.focusedField(in: pid)
         return await Task.detached(priority: .userInitiated) { () -> FieldLook in
             var look = FieldLook(frontPID: pid, field: field)
             if let pid { look.windowNumber = CommandTargetReader.frontWindowNumber(pid: pid) }
@@ -463,10 +456,12 @@ enum FieldPaste {
 
     /// The front app and window, then the focused element, so that its answer is the newest.
     static func liveFocus() -> FieldFocus {
-        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+        guard let pid = FrontApp.pid(),
               !NSApplication.shared.windows.contains(where: { $0.isKeyWindow }) else { return FieldFocus() }
         var focus = FieldFocus(pid: pid, windowNumber: CommandTargetReader.frontWindowNumber(pid: pid))
         focus.element = CommandTargetReader.focusedElement(pid: pid)
+        // An app that lost the front while it was asked still names the field it remembers.
+        guard FrontApp.pid() == pid else { return FieldFocus() }
         return focus
     }
 
@@ -495,16 +490,17 @@ enum FieldPaste {
         }
     }
 
-    private nonisolated static func isValueSettable(_ element: AXUIElement) -> Bool? {
+    nonisolated static func isValueSettable(_ element: AXUIElement) -> Bool? {
         AXUIElementSetMessagingTimeout(element, ActuationAX.queryTimeout)
         var settable = DarwinBoolean(false)
         guard AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &settable) == .success else { return nil }
         return settable.boolValue
     }
 
-    /// ⌘V and nothing else. Tests take the events instead of the app.
+    /// ⌘V and nothing else, and only to a real process. Tests take the events instead of the app.
     static func preparePaste(pid: pid_t,
                              post: @escaping @MainActor (CGEvent, pid_t) -> Void = { $0.postToPid($1) }) -> (@MainActor () -> Void)? {
+        guard pid > 0 else { return nil }
         let layout = ActuationKeyboardLayout.shared
         layout.refreshIfNeeded()
         guard let key = layout.keyCode(for: KeyCombo(modifiers: [.command], key: "v")),

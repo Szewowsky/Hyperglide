@@ -371,7 +371,6 @@ struct CommandBarEffortPill: View {
 struct CommandBarSendButton: View {
     let enabled: Bool
     let action: () -> Void
-    private static let arrowOnAccent = Color(nsColor: OverlayDrawing.legibleTextColor(on: Brand.accent))
     @ObservedObject private var l10n = AppLocalization.shared
 
     var body: some View {
@@ -379,7 +378,7 @@ struct CommandBarSendButton: View {
             Button(action: action) {
                 Image(systemName: "arrow.up")
                     .font(.system(size: 12, weight: .bold))
-                    .foregroundStyle(enabled ? AnyShapeStyle(Self.arrowOnAccent) : AnyShapeStyle(.tertiary))
+                    .foregroundStyle(enabled ? AnyShapeStyle(Color.uiOnAccent) : AnyShapeStyle(.tertiary))
                     .frame(width: 26, height: 26)
                     .background(Circle().fill(enabled ? Color.uiAccent : Color.primary.opacity(0.07)))
                     .overlay(Circle().fill(Color.white.opacity(enabled && hovered ? 0.10 : 0)))

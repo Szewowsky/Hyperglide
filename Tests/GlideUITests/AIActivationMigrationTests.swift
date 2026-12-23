@@ -356,6 +356,7 @@ final class AIActivationMigrationTests: XCTestCase {
 
             let window = controller.windowForTesting
             let flow = controller.flowForTesting
+            controller.pagerForTesting.skip()
             XCTAssertEqual(window.frame.width, 560, accuracy: 1)
 
             // Clean profile does not run Claude status check in background on prepare/appear.
@@ -581,6 +582,7 @@ final class AIActivationMigrationTests: XCTestCase {
             makeProviderState: { self.makeStubProviderState() }
         )
         controller.onFinish = { finishedCount.value += 1 }
+        controller.pagerForTesting.skip()
         let window = controller.windowForTesting
         let flow = controller.flowForTesting
         flow.onAppear()
@@ -694,6 +696,7 @@ final class AIActivationMigrationTests: XCTestCase {
                 makeProviderState: { self.makeStubProviderState() }
             )
             controller.onFinish = { finishedCount.value += 1 }
+            controller.pagerForTesting.skip()
 
             let draft = controller.draftSettingsForTesting
             let flow = controller.flowForTesting

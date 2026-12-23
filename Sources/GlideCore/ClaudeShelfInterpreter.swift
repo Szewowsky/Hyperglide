@@ -72,8 +72,8 @@ public final class ClaudeShelfInterpreter: ShelfInterpreting {
     private var isShutDown = false
     /// Test hook invoked after launch/promotion and before the final main-actor pre-write check.
     var beforeWriteHook: (@MainActor () async -> Void)?
-    /// Test hook invoked inside `writeQueue` immediately before checking invalidation and setting `hasStartedWrite`.
-    var beforeWriteBlockHook: (@Sendable () -> Void)?
+    /// Test hook invoked on `writeQueue` at each `ClaudeShelfWriteStep`.
+    var writeStepHook: (@Sendable (ClaudeShelfWriteStep) -> Void)?
 
     /// - Parameters:
     ///   - configProvider: Called before launching/promoting a process; nil means unavailable.
@@ -174,15 +174,17 @@ public final class ClaudeShelfInterpreter: ShelfInterpreting {
             await beforeWriteHook()
         }
 
-        // Main-actor check before queuing the message; the write queue repeats the invalidation check
-        // atomically right before `stdin.write`. External sign-in changes inside the CLI itself after
-        // writing begins cannot be detected.
+        // Fails early, before the message is queued. The write queue repeats this check right before the commit
+        // point (see `ClaudeShelfProcess.commitFirstByte`).
         if let failure = finalPreWriteFailure(for: request, expectedConfig: config, expectedAccount: account) {
             discardStandby()
             throw failure
         }
 
-        let reply = try await process.runTurn(message: request.message, beforeWriteBlock: beforeWriteBlockHook)
+        let reply = try await process.runTurn(message: request.message, isStillCurrent: { [weak self] in
+            guard let self else { return false }
+            return self.finalPreWriteFailure(for: request, expectedConfig: config, expectedAccount: account) == nil
+        }, stepHook: writeStepHook)
         if isShutDown { throw CancellationError() }
         return reply
     }
@@ -317,7 +319,7 @@ public final class ClaudeShelfInterpreter: ShelfInterpreting {
             retire(process)
             if !isShutDown { scheduleStandbyIfIdle() }
         }
-        return try await process.runTurn(message: message)
+        return try await process.runTurn(message: message, isStillCurrent: { true }, stepHook: writeStepHook)
     }
 
     // MARK: Standby management
@@ -354,17 +356,16 @@ public final class ClaudeShelfInterpreter: ShelfInterpreting {
 
     private func invalidateUnsentActiveProcesses(config: ClaudeShelfLaunchConfig?, account: ClaudeAccountMark) {
         let stale = activeProcesses.values.filter { process in
-            guard !process.hasStartedWrite else { return false }
             guard let config, account != .unknown else { return true }
             return process.config.executablePath != config.executablePath
                 || process.config.model != config.model
                 || process.config.effort != config.effort
                 || process.account != account
         }
-        for process in stale {
+        // A process that already got the first byte refuses the invalidation and finishes its turn.
+        for process in stale where process.invalidateBeforeWrite() {
             activeProcesses.removeValue(forKey: process.id)
             closingProcesses[process.id] = process
-            process.invalidateBeforeWrite()
         }
     }
 
@@ -428,6 +429,16 @@ public final class ClaudeShelfInterpreter: ShelfInterpreting {
 
 // MARK: - Single-use child process
 
+/// Points on the write queue where a test can act.
+enum ClaudeShelfWriteStep: Sendable {
+    /// Before the account and configuration are read again.
+    case beforeAccountCheck
+    /// After that check said "go on", with only `commitFirstByte` left.
+    case beforeFirstByte
+    /// The first byte is in the pipe, the rest is not written yet.
+    case afterFirstByte
+}
+
 /// One disposable `claude` process for Shelf interpretation.
 /// Runs in its own freshly created empty temporary directory (deleted on exit).
 /// Never serves more than one user message.
@@ -470,7 +481,6 @@ private final class ClaudeShelfProcess: @unchecked Sendable {
 
     var isInitialized: Bool { state.withLock { $0.isInitialized } }
     var hasBufferedRemainder: Bool { state.withLock { $0.hasBufferedRemainder } }
-    var hasStartedWrite: Bool { state.withLock { $0.hasStartedWrite } }
     var hasExited: Bool { state.withLock { $0.hasExited } }
 
     var isUsableAsStandby: Bool {
@@ -565,7 +575,9 @@ private final class ClaudeShelfProcess: @unchecked Sendable {
         return child
     }
 
-    func runTurn(message: String, beforeWriteBlock: (@Sendable () -> Void)? = nil) async throws -> String {
+    /// - Parameter isStillCurrent: Reads the account and configuration again right before the first byte is written.
+    func runTurn(message: String, isStillCurrent: @escaping @MainActor @Sendable () -> Bool,
+                 stepHook: (@Sendable (ClaudeShelfWriteStep) -> Void)?) async throws -> String {
         let encoded = ClaudeStreamEncoder.userMessage(text: message, imageJPEG: nil, priority: nil)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
@@ -593,7 +605,7 @@ private final class ClaudeShelfProcess: @unchecked Sendable {
                 case .fail(let error):
                     continuation.resume(throwing: error)
                 case .proceed:
-                    sendUserMessage(encoded, beforeWriteBlock: beforeWriteBlock)
+                    sendUserMessage(encoded, isStillCurrent: isStillCurrent, stepHook: stepHook)
                 }
             }
         } onCancel: {
@@ -631,18 +643,23 @@ private final class ClaudeShelfProcess: @unchecked Sendable {
         }
     }
 
-    func invalidateBeforeWrite() {
-        let shouldSignal = state.withLock { s -> Bool in
-            guard !s.hasStartedWrite else { return false }
+    /// Returns true when no byte of the message was written, and then none ever will be (see `commitFirstByte`).
+    /// Returns false, changing nothing, when writing has begun.
+    @discardableResult
+    func invalidateBeforeWrite() -> Bool {
+        let (unsent, shouldSignal) = state.withLock { s -> (Bool, Bool) in
+            guard !s.hasStartedWrite else { return (false, false) }
             s.invalidatedBeforeWrite = true
-            guard !s.terminated else { return false }
+            guard !s.terminated else { return (true, false) }
             s.terminated = true
-            return true
+            return (true, true)
         }
+        guard unsent else { return false }
         closeStdinAsync()
         if shouldSignal {
             sendTerminationSignals()
         }
+        return true
     }
 
     func beginShutdown() {
@@ -683,43 +700,95 @@ private final class ClaudeShelfProcess: @unchecked Sendable {
         }
     }
 
-    private func sendUserMessage(_ line: String, beforeWriteBlock: (@Sendable () -> Void)?) {
+    private func sendUserMessage(_ line: String, isStillCurrent: @escaping @MainActor @Sendable () -> Bool,
+                                 stepHook: (@Sendable (ClaudeShelfWriteStep) -> Void)?) {
         let data = Data(line.utf8)
         writeQueue.async { [self] in
-            if let beforeWriteBlock {
-                beforeWriteBlock()
+            stepHook?(.beforeAccountCheck)
+            // The account reader belongs to the main actor. Waiting for it here can't deadlock: the main actor never
+            // waits for `writeQueue`, not even in `shutdown()`.
+            let isCurrent = DispatchQueue.main.sync { MainActor.assumeIsolated { isStillCurrent() } }
+            if !isCurrent { invalidateBeforeWrite() }
+            stepHook?(.beforeFirstByte)
+
+            switch commitFirstByte(of: data) {
+            case .stopped(let pending):
+                closeStdin()
+                pending?.resume(throwing: ShelfInterpretationFailure.connectionChanged)
+            case .failed:
+                failWriting()
+            case .sent:
+                stepHook?(.afterFirstByte)
+                do {
+                    try stdin.write(contentsOf: data.dropFirst())
+                } catch {
+                    failWriting()
+                }
             }
-            let decision = state.withLock { s -> (proceed: Bool, failContinuation: CheckedContinuation<String, Error>?) in
+        }
+    }
+
+    /// Ends the process too: one that closed its input but stays alive in silence would never report an exit, and the
+    /// exit is what answers the caller. Runs on `writeQueue`.
+    private func failWriting() {
+        state.withLock { $0.hadIOError = true }
+        closeStdin()
+        terminate()
+    }
+
+    private enum FirstByteOutcome: Sendable {
+        case sent
+        /// Nothing was written. Carries the continuation to fail with `.connectionChanged`; nil when `handleExit` resumes it.
+        case stopped(CheckedContinuation<String, Error>?)
+        /// Nothing was written, because the pipe is closed or broken.
+        case failed
+    }
+
+    /// The commit point of the message: writes its first byte in the same critical section that checks for a stop.
+    ///
+    /// Everything that stops an unsent message (`invalidateBeforeWrite`, `beginShutdown`, `cancelAndTerminate`,
+    /// `terminate`) sets its flag under the same `state` lock, so there are only two orders:
+    /// - the stop comes first: this method sees it and no byte is ever written;
+    /// - the byte comes first: the stop sees `hasStartedWrite`, and the message counts as sent.
+    /// `hasStartedWrite` is set only when the byte is really in the pipe.
+    ///
+    /// The lock is never held across a blocking write: the descriptor is non-blocking for this one byte, and a full pipe
+    /// is waited for outside the lock, checking for a stop again before each attempt. The rest of the message is written
+    /// as an ordinary blocking write without the lock; `shutdown()` ends it by killing the reader (EPIPE).
+    ///
+    /// What can't be detected: a change of the CLI's own sign-in on disk after the last account check that nobody reported
+    /// to Hyperglide, and one the CLI makes inside its own process. Neither goes through this lock.
+    ///
+    /// Runs on `writeQueue`, the only place that closes the descriptor, so its number can't be reused meanwhile.
+    private func commitFirstByte(of data: Data) -> FirstByteOutcome {
+        let firstByte = Array(data.prefix(1))
+        let descriptor = stdinClosed ? -1 : stdin.fileDescriptor
+        let flags = descriptor >= 0 ? fcntl(descriptor, F_GETFL) : -1
+        let isNonBlocking = flags >= 0 && fcntl(descriptor, F_SETFL, flags | O_NONBLOCK) >= 0
+        defer {
+            if isNonBlocking { _ = fcntl(descriptor, F_SETFL, flags) }
+        }
+        while true {
+            let outcome = state.withLock { s -> FirstByteOutcome? in
                 if s.invalidatedBeforeWrite {
                     let pending = (s.wasCancelled || s.continuationResolved) ? nil : s.continuation
                     if pending != nil {
                         s.continuationResolved = true
                         s.continuation = nil
                     }
-                    return (false, pending)
+                    return .stopped(pending)
                 }
-                guard !s.wasCancelled, !s.terminated, !s.hasExited else {
-                    return (false, nil)
+                guard !s.wasCancelled, !s.terminated, !s.hasExited else { return .stopped(nil) }
+                guard isNonBlocking else { return .failed }
+                if write(descriptor, firstByte, 1) == 1 {
+                    s.hasStartedWrite = true
+                    return .sent
                 }
-                // External sign-in changes inside the CLI itself after writing begins cannot be detected.
-                s.hasStartedWrite = true
-                return (true, nil)
+                return errno == EAGAIN || errno == EINTR ? nil : .failed
             }
-            if let failContinuation = decision.failContinuation {
-                failContinuation.resume(throwing: ShelfInterpretationFailure.connectionChanged)
-                closeStdin()
-                return
-            }
-            guard decision.proceed, !stdinClosed else {
-                closeStdin()
-                return
-            }
-            do {
-                try stdin.write(contentsOf: data)
-            } catch {
-                state.withLock { $0.hadIOError = true }
-                closeStdin()
-            }
+            if let outcome { return outcome }
+            var waiting = pollfd(fd: descriptor, events: Int16(POLLOUT), revents: 0)
+            _ = poll(&waiting, 1, 20)
         }
     }
 
@@ -967,6 +1036,10 @@ private final class ClaudeShelfProcess: @unchecked Sendable {
             s.continuation = nil
             if s.wasCancelled {
                 return (continuation, .failure(CancellationError()))
+            }
+            // The stopped process may be gone before the write queue gets to say why.
+            if s.invalidatedBeforeWrite {
+                return (continuation, .failure(ShelfInterpretationFailure.connectionChanged))
             }
             if s.timedOutWaitingForExit {
                 return (continuation, .failure(ShelfInterpretationFailure.failed))

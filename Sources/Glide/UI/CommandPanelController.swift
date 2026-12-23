@@ -18,7 +18,7 @@ final class CommandPanelController: PanelPresenting {
     private let keys: APIKeyStore
     /// Codex's account as the menu and the connection read it (local state only: never a request).
     private let codexAccounts: CodexAccountTracker
-    private let meter = CommandPanelVoiceMeter()
+    let meter = CommandPanelVoiceMeter()
     private let pointer = CommandBarPointer()
     private let panel: CommandPanelWindow
     private let host: CommandPanelHostingView
@@ -81,6 +81,14 @@ final class CommandPanelController: PanelPresenting {
     /// `onWillTakeKeyboard` was called for the keyboard the bar has or is about to get.
     private var toldAboutKeyboard = false
     private var keyboardCheck: Task<Void, Never>?
+    /// Where the orb stands, while it is on: the bar opens under it instead of covering it.
+    var orbFrame: () -> CGRect? = { nil }
+    /// The orb's bubble shows an answer that comes while the bar is hidden, so the bar doesn't come back with it.
+    var showsReplyElsewhere: () -> Bool = { false }
+    /// What was said is taken off the screen: a new conversation, or another account or server.
+    var onConversationCleared: () -> Void = {}
+    /// The bar appeared, went away or changed its place or size.
+    var onBarChanged: () -> Void = {}
     /// The event that pressed a decision control (action confirmation or Apple Speech consent). Tests replace it.
     var currentInputEvent: @MainActor () -> NSEvent? = { NSApp?.currentEvent }
     var isVoiceOverRunning: @MainActor () -> Bool = { NSWorkspace.shared.isVoiceOverEnabled }
@@ -98,7 +106,13 @@ final class CommandPanelController: PanelPresenting {
         try await Task.sleep(for: .seconds(seconds))
     }
     /// How long the panel stays click-through after the agent's pointer arrives under it.
-    private static let clickThroughSlack: TimeInterval = 0.6
+    static let clickThroughSlack: TimeInterval = 0.6
+    /// Minimum interval between window shadow invalidations while a reply streams.
+    static let streamingShadowInterval: TimeInterval = 0.1
+    private var lastShadowInvalidationUptime: TimeInterval = -.infinity
+    private var shadowNeedsInvalidation = false
+    /// Tests hook this to count real shadow invalidations without mocking AppKit.
+    var onShadowInvalidatedForTesting: (() -> Void)?
 
     private var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
 
@@ -410,6 +424,7 @@ final class CommandPanelController: PanelPresenting {
         }
         model.onAppleSpeechAnswer = { [weak self] id, choice in self?.answerAppleSpeechConsent(id, choice: choice) }
         model.onContentHeightChange = { [weak self] height in self?.contentHeightChanged(height) }
+        model.onReplyWritingEnded = { [weak self] in self?.flushPendingShadowIfNeeded() }
         // The X only hides the bar: a running task keeps going.
         model.onMinimize = { [weak self] in self?.hide() }
         model.onRowClicked = { [weak self] in
@@ -445,6 +460,20 @@ final class CommandPanelController: PanelPresenting {
 
     var isVisible: Bool { panel.isVisible && !isHiding }
 
+    /// Where the bar is while it is on the screen.
+    var barFrame: CGRect? { isVisible ? panel.frame : nil }
+
+    /// The orb moved, came or went: the bar takes its place again.
+    func orbMoved() {
+        if isVisible { scheduleLayout() }
+    }
+
+    /// Stop outside the bar (the orb, the menu): listening or a clip ends the way Esc ends it, then the bar's own Stop.
+    func stopFromOutside() {
+        if model.isListening || model.clipStatus != nil { delegate?.panelCancelledVoice() }
+        model.onStop()
+    }
+
     /// A confirmation or the Apple Speech card is waiting for an answer (the shortcut then focuses the bar
     /// instead of hiding it, and nothing hides it by itself).
     var hasPendingConfirmation: Bool {
@@ -469,6 +498,7 @@ final class CommandPanelController: PanelPresenting {
         }
         panel.orderFrontRegardless()
         if !model.isOnScreen { model.isOnScreen = true }
+        defer { onBarChanged() }
         if isSnapshotMode {
             // Rendered with cacheDisplay: never visible on the desktop, never in the way of a click.
             panel.alphaValue = 0
@@ -480,17 +510,17 @@ final class CommandPanelController: PanelPresenting {
         let reduce = reduceMotion
         if !reduce && !wasOnScreen { model.presentScale = 0.97 }
         NSAnimationContext.runAnimationGroup { context in
-            context.duration = reduce ? 0.1 : 0.16
+            context.duration = reduce ? 0.1 : 0.12
             context.timingFunction = CAMediaTimingFunction(name: reduce ? .linear : .easeOut)
             panel.animator().alphaValue = 1
         } completionHandler: { [weak self] in
             // The shadow was taken from the content at 97% scale: take it again at full size.
-            MainActor.assumeIsolated { self?.panel.invalidateShadow() }
+            MainActor.assumeIsolated { self?.invalidateShadowNow() }
         }
         if reduce {
             model.presentScale = 1
         } else {
-            withAnimation(.easeOut(duration: 0.16)) { model.presentScale = 1 }
+            withAnimation(.easeOut(duration: 0.14)) { model.presentScale = 1 }
         }
     }
 
@@ -507,6 +537,7 @@ final class CommandPanelController: PanelPresenting {
         }
         guard panel.isVisible, !isHiding else { return }
         isHiding = true
+        defer { onBarChanged() }
         if isSnapshotMode {
             model.panelIsKey = false
             lostKeyboard()
@@ -548,6 +579,8 @@ final class CommandPanelController: PanelPresenting {
     func toggle() {
         if !hasPendingConfirmation && isVisible && isKey { hide() } else { focusInput() }
     }
+
+    var hasKeyboard: Bool { isKey }
 
     /// Whether the bar has the keyboard (simulated in snapshot mode, which never takes it).
     private var isKey: Bool { isSnapshotMode ? model.panelIsKey : panel.isKeyWindow }
@@ -893,7 +926,7 @@ final class CommandPanelController: PanelPresenting {
             return
         }
         model.outcome = model.stopRequested ? .stopped : .done
-        if !isVisible && model.latestReply != nil && !model.stopRequested {
+        if !isVisible && model.latestReply != nil && !model.stopRequested && !showsReplyElsewhere() {
             // The task's final reply comes back on screen by itself (never with the keyboard).
             model.autoShown = true
             show()
@@ -929,7 +962,7 @@ final class CommandPanelController: PanelPresenting {
     func agentSaid(_ text: String) {
         model.append(.agent, text, joinReply: model.phase.isBusy)
         // A reply that arrives after the task ended: show it if minimized.
-        if !model.phase.isBusy, model.outcome != nil, !isVisible {
+        if !model.phase.isBusy, model.outcome != nil, !isVisible, !showsReplyElsewhere() {
             model.autoShown = true
             show()
             startCollapseTimer()
@@ -998,6 +1031,7 @@ final class CommandPanelController: PanelPresenting {
         model.taskErrorID = nil
         model.metrics = nil
         clearSettlingTranscript()
+        onConversationCleared()
         showNewThreadNotice()
         refocusAfterMenu()
     }
@@ -1503,9 +1537,9 @@ final class CommandPanelController: PanelPresenting {
             self.shrinkTask = nil
             let settled = self.targetFrame()
             if settled.equalTo(self.panel.frame) {
-                self.panel.invalidateShadow()
+                self.invalidateShadowNow()
             } else {
-                self.applyFrame(settled)
+                self.applyFrame(settled, forceShadow: true)
             }
         }
     }
@@ -1528,7 +1562,8 @@ final class CommandPanelController: PanelPresenting {
     private func layoutVisibleFrame() -> NSRect {
         let screen = layoutScreen.flatMap { screen in NSScreen.screens.contains(screen) ? screen : nil }
             ?? Self.screenWithMouse()
-        return screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        return OrbPlacement.barArea(visible, orb: orbFrame(), anchor: model.displayAnchor)
     }
 
     private static func screenWithMouse() -> NSScreen? {
@@ -1536,10 +1571,34 @@ final class CommandPanelController: PanelPresenting {
         return NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main ?? NSScreen.screens.first
     }
 
-    private func applyFrame(_ frame: NSRect) {
-        panel.setFrame(frame, display: true)
+    private func invalidateShadowNow() {
+        shadowNeedsInvalidation = false
+        lastShadowInvalidationUptime = uptime()
         panel.invalidateShadow()
+        onShadowInvalidatedForTesting?()
     }
+
+    private func invalidateShadowIfDue() {
+        if model.isWritingReply, uptime() - lastShadowInvalidationUptime < Self.streamingShadowInterval {
+            shadowNeedsInvalidation = true
+            return
+        }
+        invalidateShadowNow()
+    }
+
+    private func flushPendingShadowIfNeeded() {
+        guard shadowNeedsInvalidation, !model.isWritingReply else { return }
+        invalidateShadowNow()
+    }
+
+    private func applyFrame(_ frame: NSRect, forceShadow: Bool = false) {
+        panel.setFrame(frame, display: true)
+        if forceShadow { invalidateShadowNow() } else { invalidateShadowIfDue() }
+        onBarChanged()
+    }
+
+    func applyFrameForTesting(_ frame: NSRect) { applyFrame(frame) }
+    func layoutWindowForTesting() { layoutWindow() }
 
     /// A press on the bar that didn't move it: lay out whatever changed while the button was down.
     private func endDrag() {
@@ -1581,7 +1640,10 @@ final class CommandPanelController: PanelPresenting {
                 context.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.9, 0.25, 1)
                 panel.animator().setFrame(target, display: true)
             } completionHandler: { [weak self] in
-                MainActor.assumeIsolated { self?.panel.invalidateShadow() }
+                MainActor.assumeIsolated {
+                    self?.invalidateShadowNow()
+                    self?.onBarChanged()
+                }
             }
         }
         if !isSnapshotMode {
@@ -1778,13 +1840,17 @@ private final class CommandPanelWindow: NSPanel {
     private lazy var accentFieldEditor: NSTextView = {
         let editor = NSTextView()
         editor.isFieldEditor = true
-        editor.insertionPointColor = Brand.accent
-        editor.selectedTextAttributes = [.backgroundColor: Brand.accent.withAlphaComponent(0.28)]
         return editor
     }()
 
     override func fieldEditor(_ createFlag: Bool, for object: Any?) -> NSText? {
-        if object is NSTextField { return accentFieldEditor }
+        if object is NSTextField {
+            // Set each time: the look may have changed since the last edit.
+            let accent = NSColor(AppearanceStore.current.colors.accent(dark: true))
+            accentFieldEditor.insertionPointColor = accent
+            accentFieldEditor.selectedTextAttributes = [.backgroundColor: accent.withAlphaComponent(0.34)]
+            return accentFieldEditor
+        }
         return super.fieldEditor(createFlag, for: object)
     }
 

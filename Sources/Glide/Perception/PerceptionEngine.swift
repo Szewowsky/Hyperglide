@@ -146,6 +146,7 @@ final class PerceptionEngine: Perceiving, ElementResolving {
         let sequence = issuedObservations
 
         let app = targetApplication()
+        let pid = app.map(processID(of:)) ?? 0
         if let app { yieldActivationIfGlideIsActive(to: app) }
         let screens = NSScreen.screens
         let screenFrames = screens.map(ScreenGeometry.quartzFrame(of:))
@@ -157,7 +158,7 @@ final class PerceptionEngine: Perceiving, ElementResolving {
         if accessibilityAvailable, let app {
             configureMessagingTimeout()
             let read = PerfTrace.begin(.perceptionAxRead)
-            appState = await axWorker.readApp(pid: app.processIdentifier, bundleID: app.bundleIdentifier)
+            appState = await axWorker.readApp(pid: pid, bundleID: app.bundleIdentifier)
             PerfTrace.end(read)
         }
 
@@ -194,7 +195,6 @@ final class PerceptionEngine: Perceiving, ElementResolving {
         }
         var jpeg = await screenshot
 
-        let pid = app?.processIdentifier ?? 0
         let infos = result.elements.map(\.info)
         let chosen = WindowCrop.choose(display: displayCanvas, window: windowCanvas, elements: infos)
         if chosen != canvas {
@@ -209,7 +209,7 @@ final class PerceptionEngine: Perceiving, ElementResolving {
         var observation = ScreenObservation(
             appName: appName,
             bundleID: app?.bundleIdentifier,
-            pid: app?.processIdentifier ?? 0,
+            pid: pid,
             windowTitle: appState?.windowTitle,
             canvas: canvas,
             elements: infos,
@@ -260,6 +260,12 @@ final class PerceptionEngine: Perceiving, ElementResolving {
         let crop = canvas.region == .frontWindow ? WindowCrop.cropRect(of: canvas, in: display) : nil
         let data = await capture.jpeg(displayID: displayID, canvas: display, crop: crop, notBefore: notBefore)
         return settings.screenshotPolicy == .never ? nil : data
+    }
+
+    /// The process of `app`, found by its front window when macOS reports -1 (`FrontApp`), as the executor sees it.
+    private func processID(of app: NSRunningApplication) -> pid_t {
+        guard app.processIdentifier <= 0, let front = FrontApp.current(), front.object?.isEqual(app) == true else { return app.processIdentifier }
+        return front.pid
     }
 
     /// The frontmost app unless it is Glide itself; then the last other app that was active.

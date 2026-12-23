@@ -295,9 +295,12 @@ protocol LoginItemService: AnyObject {
 
 enum Brand {
     static let name = ProductName.display
-    /// Warm accent used for the agent cursor, drawings and the working glow.
-    static let accent = NSColor(srgbRed: 1.0, green: 0.42, blue: 0.16, alpha: 1.0)
-    static let accentSoft = NSColor(srgbRed: 1.0, green: 0.42, blue: 0.16, alpha: 0.18)
+    /// The accent of the look chosen in Settings, for the agent cursor, drawings and the working glow. Read it when
+    /// drawing; layers that outlive a change of the look redraw on `AppearanceStore.shared.$style`.
+    static var accent: NSColor { NSColor(AppearanceStore.current.colors.accent) }
+    static var accentSoft: NSColor { accent.withAlphaComponent(0.18) }
+    /// Questions, consents and warnings: always this orange, whatever the look.
+    static let notice = NSColor(srgbRed: 1.0, green: 0.42, blue: 0.16, alpha: 1.0)
 
     /// Single source of truth is `VERSION` in `scripts/build_app.sh` written into `Info.plist`.
     /// Outside an app bundle (for example `swift run`), fall back to `"dev"` so code never drifts.

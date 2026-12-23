@@ -124,6 +124,23 @@ private final class ClaudeShelfHarness: ShelfInterpreterHarness {
         }
     }
 
+    /// Replaces the fake with a child that ignores SIGTERM and copies every byte of its stdin to the returned file.
+    /// The fake logs only whole lines, so it would miss a message that was stopped after a few bytes.
+    /// The file appears once the child is ready.
+    func recordRawInput() throws -> URL {
+        let received = tempRoot.appendingPathComponent("received.bin")
+        let recorder = tempRoot.appendingPathComponent("record-stdin.sh")
+        let script = """
+        #!/bin/sh
+        trap '' TERM
+        exec /bin/cat > "\(received.path)"
+        """
+        try script.write(to: recorder, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: recorder.path)
+        config = ClaudeShelfLaunchConfig(executablePath: recorder.path, model: "sonnet", effort: "low")
+        return received
+    }
+
     func enqueueRawScript(_ object: [String: Any]) {
         var existing: [[String: Any]] = []
         if let data = try? Data(contentsOf: scriptURL),
@@ -557,7 +574,8 @@ final class ClaudeShelfInterpreterTests: XCTestCase {
 
     func testAccountChangeRightBeforeWriteBlockSendsNothing() async throws {
         let harness = makeHarness(prewarmStandby: false)
-        harness.claudeInterpreter.beforeWriteBlockHook = {
+        harness.claudeInterpreter.writeStepHook = { step in
+            guard step == .beforeFirstByte else { return }
             let done = DispatchSemaphore(value: 0)
             Task { @MainActor in
                 // The process must have logged its launch before it is closed, or the test sees no launch at all.
@@ -565,7 +583,7 @@ final class ClaudeShelfInterpreterTests: XCTestCase {
                 while harness.launchEvents.isEmpty, Date() < deadline { try? await Task.sleep(for: .milliseconds(10)) }
                 harness.account = .account(Data([2]))
                 harness.claudeInterpreter.syncConfiguration()
-                harness.claudeInterpreter.beforeWriteBlockHook = nil
+                harness.claudeInterpreter.writeStepHook = nil
                 done.signal()
             }
             done.wait()
@@ -580,6 +598,161 @@ final class ClaudeShelfInterpreterTests: XCTestCase {
         XCTAssertTrue(harness.messageEvents.isEmpty, "nothing written when invalidated right before stdin.write")
         let pid = Int32(try XCTUnwrap(harness.launchEvents.first?["pid"] as? Int))
         await waitUntil("launched process closed") { !self.isAlive(pid) }
+        XCTAssertTrue(harness.messageEvents.isEmpty, "nor logged by the time the process is gone")
+    }
+
+    /// Runs `work` on the main actor while the write queue waits at `step`.
+    private func pauseWrite(of harness: ClaudeShelfHarness, at step: ClaudeShelfWriteStep,
+                            _ work: @escaping @MainActor @Sendable () async -> Void) {
+        harness.claudeInterpreter.writeStepHook = { reached in
+            guard reached == step else { return }
+            let done = DispatchSemaphore(value: 0)
+            Task { @MainActor in
+                await work()
+                done.signal()
+            }
+            done.wait()
+        }
+    }
+
+    func testAccountChangeInTheWriteWindowSendsNotASingleByte() async throws {
+        let harness = makeHarness(prewarmStandby: false)
+        let received = try harness.recordRawInput()
+        let window = WriteWindow()
+        pauseWrite(of: harness, at: .beforeFirstByte) {
+            await waitUntil("child reads its input") { FileManager.default.fileExists(atPath: received.path) }
+            window.pid = harness.claudeInterpreter.activePIDs.first
+            harness.account = .account(Data([2]))
+            harness.claudeInterpreter.syncConfiguration()
+            // Switching back doesn't revive a message that was already stopped.
+            harness.account = .account(Data([1]))
+        }
+        do {
+            _ = try await harness.interpreter.interpret(ShelfInterpreterContract.request())
+            XCTFail("expected connectionChanged")
+        } catch {
+            XCTAssertEqual(error as? ShelfInterpretationFailure, .connectionChanged)
+        }
+        let pid = try XCTUnwrap(window.pid)
+        await waitUntil("child closed") { !self.isAlive(pid) }
+        XCTAssertEqual(try Data(contentsOf: received), Data())
+    }
+
+    func testUnreportedAccountChangeIsReadAgainBeforeTheFirstByte() async throws {
+        let harness = makeHarness(prewarmStandby: false)
+        let received = try harness.recordRawInput()
+        let window = WriteWindow()
+        pauseWrite(of: harness, at: .beforeAccountCheck) {
+            await waitUntil("child reads its input") { FileManager.default.fileExists(atPath: received.path) }
+            window.pid = harness.claudeInterpreter.activePIDs.first
+            harness.account = .account(Data([2])) // no syncConfiguration()
+        }
+        do {
+            _ = try await harness.interpreter.interpret(ShelfInterpreterContract.request())
+            XCTFail("expected connectionChanged")
+        } catch {
+            XCTAssertEqual(error as? ShelfInterpretationFailure, .connectionChanged)
+        }
+        let pid = try XCTUnwrap(window.pid)
+        await waitUntil("child closed") { !self.isAlive(pid) }
+        XCTAssertEqual(try Data(contentsOf: received), Data())
+    }
+
+    func testAccountChangeRightAfterTheFirstByteCountsAsSent() async throws {
+        let harness = makeHarness(prewarmStandby: false)
+        harness.script(.complete(["shelf copy k7f2x"]))
+        let window = WriteWindow()
+        pauseWrite(of: harness, at: .afterFirstByte) {
+            window.pid = harness.claudeInterpreter.activePIDs.first
+            harness.account = .account(Data([2]))
+            harness.claudeInterpreter.syncConfiguration()
+            window.activeAfterChange = harness.claudeInterpreter.activePIDs
+        }
+        let request = ShelfInterpreterContract.request()
+        let reply = try await harness.interpreter.interpret(request)
+        XCTAssertEqual(reply, "shelf copy k7f2x")
+        let pid = try XCTUnwrap(window.pid)
+        XCTAssertEqual(window.activeAfterChange, [pid], "a process that is being written to is not invalidated")
+        await waitUntil("process closed") { !self.isAlive(pid) }
+        XCTAssertEqual(harness.sentTexts, [[request.systemPrompt, request.message]], "the whole message went out once")
+    }
+
+    func testProcessGoneBeforeTheStoppedWriteResumesTheCallerOnce() async throws {
+        let harness = makeHarness(prewarmStandby: false)
+        let window = WriteWindow()
+        pauseWrite(of: harness, at: .beforeFirstByte) {
+            await waitUntil("process launched") { harness.launchEvents.count == 1 }
+            harness.account = .account(Data([2]))
+            harness.claudeInterpreter.syncConfiguration()
+            // Leaves the list only after the exit was handled, so the exit resumes the caller, not the write queue.
+            await waitUntil("exit handled") { harness.claudeInterpreter.closingPIDs.isEmpty }
+            window.isReleased = true
+        }
+        do {
+            _ = try await harness.interpreter.interpret(ShelfInterpreterContract.request())
+            XCTFail("expected connectionChanged")
+        } catch {
+            XCTAssertEqual(error as? ShelfInterpretationFailure, .connectionChanged)
+        }
+        // A second resume by the released write queue would trap in CheckedContinuation.
+        await waitUntil("write queue released") { window.isReleased }
+        await settle(100)
+        XCTAssertTrue(harness.messageEvents.isEmpty)
+    }
+
+    func testCancellationInTheWriteWindowSendsNotASingleByte() async throws {
+        let harness = makeHarness(prewarmStandby: false)
+        let received = try harness.recordRawInput()
+        let window = WriteWindow()
+        pauseWrite(of: harness, at: .beforeFirstByte) {
+            await waitUntil("child reads its input") { FileManager.default.fileExists(atPath: received.path) }
+            window.pid = harness.claudeInterpreter.activePIDs.first
+            window.task?.cancel()
+        }
+        let task = Task { try await harness.interpreter.interpret(ShelfInterpreterContract.request()) }
+        window.task = task
+        let outcome = await waitForTaskResult(task, timeout: 20)
+        guard case .failure(let error)? = outcome else {
+            return XCTFail("expected CancellationError, got \(String(describing: outcome))")
+        }
+        XCTAssertTrue(error is CancellationError, "expected CancellationError, got \(error)")
+        let pid = try XCTUnwrap(window.pid)
+        await waitUntil("child closed") { !self.isAlive(pid) }
+        XCTAssertEqual(try Data(contentsOf: received), Data())
+    }
+
+    func testShutdownInTheWriteWindowSendsNotASingleByteAndDoesNotDeadlock() async throws {
+        // `.beforeAccountCheck`: the write queue waits for the main actor while `shutdown()` holds it.
+        for step in [ClaudeShelfWriteStep.beforeAccountCheck, .beforeFirstByte] {
+            let harness = makeHarness(prewarmStandby: false)
+            let received = try harness.recordRawInput()
+            let window = WriteWindow()
+            let shutdown: @MainActor @Sendable () -> Void = {
+                let started = ContinuousClock.now
+                harness.claudeInterpreter.shutdown()
+                window.shutdownTime = started.duration(to: .now)
+            }
+            pauseWrite(of: harness, at: step) {
+                await waitUntil("child reads its input") { FileManager.default.fileExists(atPath: received.path) }
+                window.pid = harness.claudeInterpreter.activePIDs.first
+                if step == .beforeFirstByte {
+                    shutdown()
+                } else {
+                    // Queued on the main queue ahead of the account check.
+                    DispatchQueue.main.async { MainActor.assumeIsolated { shutdown() } }
+                }
+            }
+            let task = Task { try await harness.interpreter.interpret(ShelfInterpreterContract.request()) }
+            let outcome = await waitForTaskResult(task, timeout: 20)
+            guard case .failure(let error)? = outcome else {
+                return XCTFail("\(step): expected CancellationError, got \(String(describing: outcome))")
+            }
+            XCTAssertTrue(error is CancellationError, "\(step): \(error)")
+            XCTAssertLessThan(try XCTUnwrap(window.shutdownTime), .seconds(1.5), "\(step)")
+            let pid = try XCTUnwrap(window.pid)
+            await waitUntil("child closed") { !self.isAlive(pid) }
+            XCTAssertEqual(try Data(contentsOf: received), Data(), "\(step)")
+        }
     }
 
     func testShutdownDuringActiveTurnIgnoringSIGTERM() async throws {
@@ -618,6 +791,8 @@ final class ClaudeShelfInterpreterTests: XCTestCase {
     func testShutdownWithFullPipeAndIgnoredSIGTERM() async throws {
         let harness = makeHarness(prewarmStandby: false, extraEnvironment: ["FAKE_CLAUDE_NO_READ_STDIN": "1"])
         let oversized = String(repeating: "A", count: 256 * 1024)
+        let window = WriteWindow()
+        pauseWrite(of: harness, at: .afterFirstByte) { window.isReleased = true }
         let task = Task { try await harness.claudeInterpreter.interpretRawForTesting(message: oversized) }
         await waitUntil("process ignoring SIGTERM without reading stdin") {
             harness.loggedEvents.contains { ($0["event"] as? String) == "ignoring_sigterm_no_read_stdin" }
@@ -625,6 +800,7 @@ final class ClaudeShelfInterpreterTests: XCTestCase {
         let launch = try XCTUnwrap(harness.launchEvents.first)
         let pid = Int32(try XCTUnwrap(launch["pid"] as? Int))
         let cwd = try XCTUnwrap(launch["cwd"] as? String)
+        await waitUntil("writing has begun") { window.isReleased }
         await settle(50)
 
         let started = ContinuousClock.now
@@ -676,6 +852,26 @@ final class ClaudeShelfInterpreterTests: XCTestCase {
         } catch {
             XCTAssertTrue(error is ShelfInterpretationFailure, "\(error)")
         }
+    }
+
+    /// It neither exits nor says anything, and ignores SIGTERM: the caller still gets an answer.
+    func testProcessThatClosesStdinAndStaysSilentIsKilledAndFails() async throws {
+        let harness = makeHarness(prewarmStandby: false, extraEnvironment: ["FAKE_CLAUDE_CLOSE_STDIN_ON_INIT": "hang"])
+        harness.claudeInterpreter.beforeWriteHook = {
+            await waitUntil("stdin closed early") {
+                harness.loggedEvents.contains { ($0["event"] as? String) == "stdin_closed_early" }
+            }
+            harness.claudeInterpreter.beforeWriteHook = nil
+        }
+        let task = Task { try await harness.interpreter.interpret(ShelfInterpreterContract.request()) }
+        let outcome = await waitForTaskResult(task, timeout: 20)
+        guard case .failure(let error)? = outcome else {
+            harness.claudeInterpreter.shutdown()
+            return XCTFail("expected a failure, got \(String(describing: outcome))")
+        }
+        XCTAssertTrue(error is ShelfInterpretationFailure, "\(error)")
+        let pid = Int32(try XCTUnwrap(harness.launchEvents.first?["pid"] as? Int))
+        await waitUntil("the silent process is gone") { ClaudeShelfHarness.isGone(pid) }
     }
 
     func testDuplicateInitAfterStandbyPromotionFails() async throws {
@@ -943,6 +1139,16 @@ final class ClaudeShelfInterpreterTests: XCTestCase {
         XCTAssertEqual(overflow, .overflow)
         XCTAssertNil(bounded.finish())
     }
+}
+
+/// What a test did and saw while the write queue was paused.
+@MainActor
+private final class WriteWindow {
+    var pid: Int32?
+    var activeAfterChange: [Int32] = []
+    var isReleased = false
+    var shutdownTime: Duration?
+    var task: Task<String, Error>?
 }
 
 /// Holds the result of a task for a test that waits for it with a limit.

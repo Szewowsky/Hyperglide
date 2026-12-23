@@ -205,7 +205,7 @@ struct AIProviderConnectionRow: View {
                 .font(.system(size: 9.5, weight: .semibold))
                 .accessibilityHidden(true)
         }
-        .foregroundStyle(status.actionProminent ? Color.black.opacity(0.9) : Color.uiAccent)
+        .foregroundStyle(status.actionProminent ? Color.uiOnAccent : Color.uiAccent)
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
         .background(

@@ -32,6 +32,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// When the clip being recorded started recording (the clip row counts the seconds).
     private var astraClipRecordingStartedAt: Date?
     private var statusItem: StatusItemController!
+    private var orb: OrbController!
     private var loginItem: LoginItemController!
     private var localCommands: LocalCommandRouter!
     /// Where the user works. The reading starts in the hold timer's task (the shortcut), at the first recognized words (a
@@ -42,7 +43,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var notes = NoteShelf(settings: settings, screenCapture: perception.capture)
     private let studio = GlideStudioMode.shared
     private let cue = ZergCue()
-    private var settingsWindow: SettingsWindowController!
+    /// Made on first use or once the launch is over: listing the audio devices alone takes about 100 ms.
+    private lazy var settingsWindow = SettingsWindowController(
+        settings: settings,
+        // A choice about to be made: the path as given, confirmed by `claude auth status` only.
+        claudeCheck: { path in await ClaudeCLI.status(override: path, exactPath: true) },
+        permissions: permissions,
+        shortcuts: shortcuts,
+        loginItem: loginItem,
+        onLicenses: { [weak self] in self?.showLicenses() })
     private var onboarding: OnboardingWindowController?
     private var licensesWindow: LicensesWindowController?
 
@@ -92,6 +101,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let arguments = CommandLine.arguments
+        AppearanceStore.shared.follow(settings)
         Self.loadAppNotes()
         // Before anything can edit an address.
         apiKeys.recordStartupAddresses(settings.legacyKeyAddresses)
@@ -272,7 +282,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             hotKeyName: settings.hotKey.displayName,
             onShowNotes: panel.model.onOpenNotes,
             onShowPanel: { [weak self] in self?.showPanel() },
-            onStopTask: { [weak self] in self?.stopTask() },
+            onStopTask: { [weak self] in self?.panel.stopFromOutside() },
             onNewConversation: { [weak self] in self?.newConversation() },
             onSettings: { [weak self] in self?.settingsWindow.show() },
             onSetup: { [weak self] in self?.showOnboarding() },
@@ -283,22 +293,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onLoginItemNeedsAttention: { [weak self] in self?.openLoginItemSettings() }
         )
         // Stop Task also ends a local command (or its question) running without a task, or withdraws the Apple Speech card.
-        statusItem.hasOtherStoppableWork = { [weak self] in self?.speechAndStopCoordinator?.hasOtherStoppableWork ?? false }
+        statusItem.hasOtherStoppableWork = { [weak self] in
+            guard let self else { return false }
+            return self.speechAndStopCoordinator?.hasOtherStoppableWork ?? false || self.panel.model.clipStatus != nil
+        }
 
-        settingsWindow = SettingsWindowController(
-            settings: settings,
-            // A choice about to be made: the path as given, confirmed by `claude auth status` only.
-            claudeCheck: { path in await ClaudeCLI.status(override: path, exactPath: true) },
-            permissions: permissions,
-            shortcuts: shortcuts,
-            loginItem: loginItem,
-            onLicenses: openLicenses
-        )
+        Task { [weak self] in
+            // Ready before it is asked for, but not in the way of the launch.
+            try? await Task.sleep(for: .seconds(6))
+            _ = self?.settingsWindow
+        }
+
+        panel.model.$isListening.removeDuplicates().sink { [weak self] listening in self?.statusItem.setListening(listening) }
+            .store(in: &cancellables)
+        orb = OrbController(bar: panel, settings: settings,
+                            toggleBar: { [weak self] in self?.togglePanel() },
+                            openAppearance: { [weak self] in
+                                self?.settingsWindow.selectSection(.appearance)
+                                self?.settingsWindow.show()
+                            })
 
         let missingRequiredPermissions = PermissionKind.allCases.contains {
             $0.isRequired && permissions.state($0) != .granted
         }
         let needsSetup = settings.needsSetup(missingRequiredPermissions: missingRequiredPermissions)
+        if !needsSetup { orb.start() } // Else once setup is finished (`showOnboarding`).
         switch AppLaunchContext.initialPresentation(
             needsSetup: needsSetup,
             launchedAsLoginItem: AppLaunchContext.isLaunchedAsLoginItem()
@@ -404,10 +423,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         speechAndStopCoordinator.stop()
     }
 
-    /// Whether the command panel is the key window. CommandPanelController keeps its window private;
-    /// it is the app's only non-activating panel.
+    /// Whether the command panel is the key window (not the card under the orb, which may be key too).
     private var panelIsKey: Bool {
-        NSApp.windows.contains { $0.isKeyWindow && $0.styleMask.contains(.nonactivatingPanel) }
+        panel.hasKeyboard
     }
 
     private func newConversation() {
@@ -432,6 +450,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func showOnboarding() {
+        // Already open, perhaps with a key typed in: never replaced by a fresh one.
+        if let onboarding, onboarding.isOpen { return onboarding.show() }
         let controller = OnboardingWindowController(
             settings: settings,
             // A choice about to be made: the path as given, confirmed by `claude auth status` only.
@@ -442,6 +462,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         controller.onFinish = { [weak self] in
             guard let self else { return }
             self.onboarding = nil
+            self.orb.start()
             // Screen Recording may have just been granted: restart capture.
             self.perception.stop()
             self.perception.start()
@@ -873,6 +894,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         if source == .voice { panel.voiceCommitted(text) }
+        orb?.willSubmit()
         agent.submit(text, source: source)
     }
 
@@ -1037,10 +1059,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func cancelVoice() {
-        if let astraClip, astraClip.status != .idle {
-            cancelAstraClip(reset: false)
-            return
-        }
+        // A hold can begin while a clip is still being analyzed: one Stop ends both, or releasing the key would send it.
+        if let astraClip, astraClip.status != .idle { cancelAstraClip(reset: false) }
         if ptt.isSessionActive {
             handlePTTEffects(ptt.cancel())
             return

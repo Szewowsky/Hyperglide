@@ -342,6 +342,7 @@ extension CommandBarComposerSnapshotTests {
                     hotKeyName: "⌥Space", keys: keys, codexStatusProvider: { nil },
                     codexAccount: { CodexAccountMark(revision: 0, signedIn: false) },
                     makeProviderState: providerState)
+                onboarding.pagerForTesting.skip()
                 let window = onboarding.windowForTesting
                 window.alphaValue = 0
                 window.ignoresMouseEvents = true
@@ -378,7 +379,8 @@ extension CommandBarComposerSnapshotTests {
             let window = controller.windowForTesting
             window.alphaValue = 0
             window.ignoresMouseEvents = true
-            window.setContentSize(SettingsWindowController.minimumContentSize)
+            // Tall enough for the whole section with its preview, down to the footer.
+            window.setContentSize(NSSize(width: SettingsWindowController.minimumContentSize.width, height: 960))
             controller.selectSection(.behavior)
             XCTAssertEqual(controller.selectedSection, .behavior, code)
             window.contentView?.layoutSubtreeIfNeeded()
@@ -398,7 +400,7 @@ extension CommandBarComposerSnapshotTests {
                 inside("language header", tr("settings.language.section_title"), window),
                 inside("confirm header", confirmHeader, window),
                 inside("confirm toggle", tr("settings.behavior.confirm_every_change.toggle"), window),
-                inside("bar appearance", tr("settings.behavior.bar_appearance"), window),
+                inside("bar and orb", tr("presence.title"), window),
                 inside("bar footer", tr("settings.behavior.bar_footer"), window),
             ] + noRetiredMode)
             if ready {

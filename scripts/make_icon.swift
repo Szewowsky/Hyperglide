@@ -4,9 +4,9 @@
 //   swift scripts/make_icon.swift <output.iconset>
 //   iconutil -c icns <output.iconset> -o AppIcon.icns
 //
-// Hyperglide: the cream waveform and an orange live indicator on graphite.
-// Everything is drawn with CoreGraphics in a 1024-unit design space (y pointing down) and
-// rendered separately at each size, so small sizes stay crisp.
+// Hyperglide: the logo (logo.png next to this script, 1024 x 1024 with transparency) on a near-black tile.
+// The tile is drawn with CoreGraphics in a 1024-unit design space (y pointing down), and every size is
+// rendered separately from the full-size logo.
 
 import CoreGraphics
 import Foundation
@@ -24,15 +24,18 @@ guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else {
     exit(1)
 }
 
+let logoURL = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("logo.png")
+guard let logoSource = CGImageSourceCreateWithURL(logoURL as CFURL, nil),
+      let logo = CGImageSourceCreateImageAtIndex(logoSource, 0, nil), logo.width >= 1024, logo.width == logo.height else {
+    FileHandle.standardError.write(Data("error: no square logo of at least 1024 pixels at \(logoURL.path)\n".utf8))
+    exit(1)
+}
+
 func color(_ hex: UInt32, alpha: CGFloat = 1) -> CGColor {
     CGColor(srgbRed: CGFloat((hex >> 16) & 0xFF) / 255,
             green: CGFloat((hex >> 8) & 0xFF) / 255,
             blue: CGFloat(hex & 0xFF) / 255,
             alpha: alpha)
-}
-
-func gradient(_ colors: [CGColor], locations: [CGFloat]) -> CGGradient? {
-    CGGradient(colorsSpace: colorSpace, colors: colors as CFArray, locations: locations)
 }
 
 // MARK: - Shapes (design space: 1024 x 1024, origin top-left)
@@ -57,18 +60,17 @@ func drawIcon(in context: CGContext, pixels: Int) {
     context.saveGState()
     context.setShadow(offset: CGSize(width: 0, height: -12 * scale), blur: 28 * scale, color: color(0x000000, alpha: 0.35))
     context.addPath(tilePath)
-    context.setFillColor(color(0x131417))
+    context.setFillColor(color(0x03040A))
     context.fillPath()
     context.restoreGState()
 
-    // Tile background: charcoal, slightly lighter at the top.
+    // The logo fills the tile's width. Images draw upside down in this flipped space, so it is flipped back.
     context.saveGState()
     context.addPath(tilePath)
     context.clip()
-    if let background = gradient([color(0x252529), color(0x0C0D10)], locations: [0, 1]) {
-        context.drawLinearGradient(background, start: CGPoint(x: 512, y: tile.minY),
-                                   end: CGPoint(x: 512, y: tile.maxY), options: [])
-    }
+    context.translateBy(x: 0, y: tile.minY + tile.maxY)
+    context.scaleBy(x: 1, y: -1)
+    context.draw(logo, in: tile)
     context.restoreGState()
 
     // Hairline highlight along the tile's edge.
@@ -79,25 +81,6 @@ func drawIcon(in context: CGContext, pixels: Int) {
     context.setLineWidth(4)
     context.strokePath()
     context.restoreGState()
-
-    // Keep the gaps open at Finder's smallest icon size.
-    let small = pixels <= 32
-    let bars: [CGFloat] = small ? [113, 246, 434, 218, 112] : [68, 182, 128, 285, 434, 260, 145, 211, 92]
-    let pitch: CGFloat = small ? 102 : 60
-    let width: CGFloat = small ? 60 : 39
-    let x0 = 512 - pitch * CGFloat(bars.count) / 2
-    for (index, height) in bars.enumerated() {
-        let x = x0 + CGFloat(index) * pitch
-        let rect = CGRect(x: x - width / 2, y: 512 - height / 2, width: width, height: height)
-        let path = CGPath(roundedRect: rect, cornerWidth: width / 2, cornerHeight: width / 2, transform: nil)
-        context.addPath(path)
-        context.setFillColor(color(0xFFF9E5))
-        context.fillPath()
-    }
-    let dot = small ? CGFloat(84) : 56
-    context.setShadow(offset: .zero, blur: 45 * scale, color: color(0xFF6B29, alpha: 0.58))
-    context.setFillColor(color(0xFF712E))
-    context.fillEllipse(in: CGRect(x: 1024 - x0 + 8 - dot / 2, y: 512 - dot / 2, width: dot, height: dot))
 }
 
 func writePNG(pixels: Int, to url: URL) throws {

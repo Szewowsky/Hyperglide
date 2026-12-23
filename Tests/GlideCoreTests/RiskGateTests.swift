@@ -79,6 +79,67 @@ final class RiskGateTests: XCTestCase {
         XCTAssertNil(RiskGate.question(for: .type("hi\n"), screen: slack, openedApp: "Safari"))
     }
 
+    func testBrowserChatsAreRecognizedByExactHost() throws {
+        let chats = [
+            "https://web.whatsapp.com/", "https://WEB.WhatsApp.com", "https://web.telegram.org/a/#123",
+            "https://app.slack.com/client/T1/C1", "https://discord.com/channels/@me", "https://discord.com/app",
+            "https://www.messenger.com/t/1", "https://www.facebook.com/messages/t/1", "https://teams.microsoft.com/v2/",
+            "https://teams.live.com/v2/", "https://teams.cloud.microsoft/", "https://messages.google.com/web/conversations",
+            "https://chat.google.com/dm/1", "https://mail.google.com/mail/u/0/#chat/dm/1", "https://www.instagram.com/direct/inbox/",
+            "https://x.com/messages", "https://x.com/i/chat/1", "https://www.linkedin.com/messaging/thread/1/",
+        ]
+        let others = [
+            "https://web.whatsapp.com.evil.com/", "https://evil.com/?u=web.whatsapp.com", "https://evil.com/web.whatsapp.com",
+            "https://web.whatsapp.com@evil.com/", "https://notweb.whatsapp.com/", "https://www.whatsapp.com/",
+            "https://discord.com/", "https://discord.com/application", "https://www.facebook.com/", "https://messages.google.com/",
+            "https://mail.google.com/mail/u/0/#inbox", "https://mail.google.com/mail/u/0/#search/chat", "https://x.com/home",
+            "https://www.linkedin.com/feed/", "https://www.instagram.com/", "file:///web.whatsapp.com", "about:blank",
+        ]
+        for chat in chats { XCTAssertTrue(KnownApps.isBrowserChat(try XCTUnwrap(URL(string: chat))), chat) }
+        for other in others { XCTAssertFalse(KnownApps.isBrowserChat(try XCTUnwrap(URL(string: other))), other) }
+    }
+
+    func testOnlyAPlainReturnSendsInABrowserChat() {
+        func operation(_ modifiers: [KeyModifier], _ key: String = "return", chat: Bool = true) -> ConsentOperation? {
+            RiskGate.riskyShortcutOperation(KeyCombo(modifiers: modifiers, key: key), bundleID: "com.google.Chrome",
+                                            appName: "Chrome", inBrowserChat: chat)
+        }
+        XCTAssertEqual(operation([]), .send)
+        XCTAssertEqual(operation([], "keypadenter"), .send)
+        XCTAssertNil(operation([.shift]))
+        XCTAssertNil(operation([.option]))
+        XCTAssertNil(operation([], "space"))
+        XCTAssertNil(operation([], chat: false))
+    }
+
+    func testAnIncompleteChatSendComparesWhatWasRead() throws {
+        let salt = ConsentGuard.newSalt()
+        func chat(_ snapshot: ConsentSnapshot, _ address: String = "https://web.telegram.org/a/#1") throws -> ConsentSnapshot {
+            var result = snapshot
+            result.chatPage = try XCTUnwrap(ConsentChatPage(urls: [try XCTUnwrap(URL(string: address))], isMessageField: true, salt: salt))
+            return result
+        }
+        func verify(_ approved: ConsentSnapshot, _ live: ConsentSnapshot) -> ConsentStopReason? {
+            ConsentGuard.verify(approved: approved, live: .verified(live), approvedAt: 100, now: 105)
+        }
+        let approved = try chat(makeSnapshot(salt: salt, isComplete: false))
+        XCTAssertNil(verify(approved, approved))
+        var fewer = approved
+        fewer.fields.removeAll { $0.kind == .recipient }
+        XCTAssertEqual(verify(approved, fewer), .changed, "a recipient that was shown is gone")
+        XCTAssertEqual(verify(fewer, approved), .changed, "a recipient that wasn't shown is there")
+        fewer = approved
+        fewer.fields.removeAll { $0.kind == .content }
+        XCTAssertEqual(verify(approved, fewer), .changed, "the message is gone")
+        XCTAssertEqual(verify(approved, try chat(makeSnapshot(salt: salt, isComplete: false), "https://web.telegram.org/a/#2")), .changed)
+        XCTAssertEqual(verify(approved, try chat(makeSnapshot(salt: salt, content: "Other", isComplete: false))), .changed)
+        XCTAssertEqual(verify(approved, makeSnapshot(salt: salt)), .changed, "no longer a chat")
+        var delete = approved
+        delete.operation = .delete
+        XCTAssertTrue(delete.isUnverifiable, "only a send may be incomplete")
+        XCTAssertNil(ConsentChatPage(urls: [try XCTUnwrap(URL(string: "https://example.com/"))], isMessageField: true, salt: salt))
+    }
+
     func testSendShortcuts() {
         let notes = screen(app: "Notes", bundleID: "com.apple.Notes")
         XCTAssertEqual(RiskGate.question(for: .key([KeyCombo(modifiers: [.command], key: "return")]), screen: notes, openedApp: nil),
@@ -130,6 +191,30 @@ final class RiskGateTests: XCTestCase {
         ])
         XCTAssertNotNil(RiskGate.question(for: .drag(from: .element(1), to: .element(2)), screen: dock, openedApp: nil))
         XCTAssertNil(RiskGate.question(for: .drag(from: .element(1), to: .element(3)), screen: dock, openedApp: nil))
+    }
+
+    func testDraggingOntoARiskyButtonAsks() {
+        let s = screen([element(1, "Send"), element(2, "Archive", frame: CGRect(x: 100, y: 0, width: 60, height: 20))])
+        XCTAssertEqual(RiskGate.question(for: .drag(from: .element(1), to: .element(1)), screen: s, openedApp: nil), "Click “Send” in Mail?")
+        XCTAssertNotNil(RiskGate.question(for: .drag(from: .element(1), to: .point(CGPoint(x: 30, y: 10))), screen: s, openedApp: nil))
+        XCTAssertNil(RiskGate.question(for: .drag(from: .element(1), to: .element(2)), screen: s, openedApp: nil))
+    }
+
+    func testEveryKeyThatRunsATerminalLineAsks() {
+        for bundle in KnownApps.terminalBundleIDs {
+            XCTAssertEqual(RiskGate.riskyShortcutOperation(KeyCombo(key: "return"), bundleID: bundle, appName: nil), .shortcut, bundle)
+        }
+        func operation(_ modifiers: [KeyModifier], _ key: String, _ bundle: String? = "com.apple.Terminal") -> ConsentOperation? {
+            RiskGate.riskyShortcutOperation(KeyCombo(modifiers: modifiers, key: key), bundleID: bundle, appName: nil)
+        }
+        XCTAssertEqual(operation([], "keypadenter"), .shortcut)
+        XCTAssertEqual(operation([.shift], "return"), .shortcut)
+        for key in ["j", "m", "o"] { XCTAssertEqual(operation([.control], key), .shortcut, key) }
+        for modifier in [KeyModifier.command, .control] { XCTAssertEqual(operation([modifier], "return"), .send) }
+        XCTAssertNil(operation([.control], "c"))
+        XCTAssertNil(operation([], "j"))
+        XCTAssertNil(operation([], "return", "com.apple.Notes"))
+        XCTAssertNil(operation([.control], "j", "com.apple.Notes"))
     }
 
     func testDangerousShellTextAsks() {
@@ -703,5 +788,32 @@ final class RiskGateTests: XCTestCase {
         XCTAssertFalse(Action.move(.element(1)).isExternalChange)
         XCTAssertFalse(Action.say("hi").isExternalChange)
         XCTAssertFalse(Action.confirm("ok?").isExternalChange)
+    }
+
+    func testAButtonMaySayMoreAboutWhatItDeletesAndRunsNoScriptUnasked() {
+        func risky(_ label: String, _ role: String = "AXButton") -> Bool {
+            RiskGate.riskyLabel(UIElementInfo(id: 1, role: role, label: label, frame: .zero)) != nil
+        }
+        XCTAssertTrue(risky("Delete all messages in this conversation"))
+        XCTAssertTrue(risky("Usuń wszystkie wiadomości z tej rozmowy na zawsze"))
+        XCTAssertTrue(risky("Zapłać teraz 49 zł kartą zapisaną na koncie"))
+        XCTAssertTrue(risky("Send this message to everyone in the workspace now"))
+        XCTAssertTrue(risky("Opublikuj ten wpis we wszystkich połączonych kanałach"))
+        XCTAssertFalse(risky("Check out our latest product updates"))
+        XCTAssertTrue(risky("Check out and pay with the saved card"))
+        XCTAssertTrue(risky("Place your order with obligation to pay"))
+        XCTAssertFalse(risky("Reply to the message Anna wrote on Monday"), "only opens a field")
+        XCTAssertFalse(risky("Delete a file on your Mac and get it back later", "AXLink"), "an article")
+        XCTAssertTrue(risky("Run script"))
+        XCTAssertTrue(risky("Uruchom skrypt"))
+        for harmless in ["Run", "Run report", "Uruchom", "Running shoes"] { XCTAssertFalse(risky(harmless), harmless) }
+    }
+
+    func testAWarningCountsHoweverLongTheTextNextToItIs() {
+        let window = String(repeating: "Zwykły tekst okna przeglądarki. ", count: 20), dialog = "Delete this conversation? This can't be undone."
+        XCTAssertEqual(LiveKeyCheck.decisiveText([window, dialog]), dialog)
+        XCTAssertEqual(LiveKeyCheck.decisiveText([dialog, window]), dialog)
+        XCTAssertEqual(LiveKeyCheck.decisiveText([window]), window)
+        XCTAssertNil(LiveKeyCheck.decisiveText([]))
     }
 }

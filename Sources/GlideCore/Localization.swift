@@ -109,6 +109,19 @@ public enum L10n {
         return String(format: template, locale: target.locale, arguments: arguments)
     }
 
+    /// Formats the form of `key` that fits `count` (`key.one`, `key.few` or `key.many`) with the count as its argument.
+    public static func plural(_ key: String, _ count: Int, language: ResolvedInterfaceLanguage? = nil) -> String {
+        let target = language ?? currentLanguage
+        return format("\(key).\(pluralForm(of: count, in: target))", language: target, String(count))
+    }
+
+    /// Polish: 1 wpis, 2-4 wpisy (also 22-24, not 12-14), otherwise wpisów. English needs only `one` and `many`.
+    private static func pluralForm(of count: Int, in language: ResolvedInterfaceLanguage) -> String {
+        if count == 1 { return "one" }
+        let isFew = (2...4).contains(count % 10) && !(12...14).contains(count % 100)
+        return language == .polish && isFew ? "few" : "many"
+    }
+
     /// Returns the loaded key/value table for `language` (exposed for coverage and parity tests).
     public static func stringTable(for language: ResolvedInterfaceLanguage) -> [String: String] {
         if let cached = tablesLock.withLock({ $0[language] }) {
@@ -230,5 +243,9 @@ public final class AppLocalization: ObservableObject {
     public func format(_ key: String, _ arguments: CVarArg...) -> String {
         let template = L10n.tr(key, language: language)
         return String(format: template, locale: language.locale, arguments: arguments)
+    }
+
+    public func plural(_ key: String, _ count: Int) -> String {
+        L10n.plural(key, count, language: language)
     }
 }

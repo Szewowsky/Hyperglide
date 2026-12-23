@@ -6,11 +6,6 @@ import GlideCore
 // status, and small reusable SwiftUI views. Everything here is prefixed `UI` to stay clear
 // of other components in the module.
 
-extension Color {
-    /// Glide's accent, for the few places it is used.
-    static let uiAccent = Color(nsColor: Brand.accent)
-}
-
 extension NSAppearance {
     /// Whether this appearance is a dark one (for colors that differ between light and dark).
     var uiIsDark: Bool { bestMatch(from: [.darkAqua, .aqua]) == .darkAqua }

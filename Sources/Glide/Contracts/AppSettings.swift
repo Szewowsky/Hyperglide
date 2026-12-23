@@ -397,6 +397,13 @@ final class AppSettings: ObservableObject {
     /// Skip the eight-second expiry. Manual movement is an independent setting.
     @Published var keepAnnotations: Bool { didSet { defaults?.set(keepAnnotations, forKey: Keys.keepAnnotations) } }
     @Published var dismissOnMouseMove: Bool { didSet { defaults?.set(dismissOnMouseMove, forKey: Keys.dismissOnMouseMove) } }
+    /// Colors, on-screen marks and the orb. Only the look: how long marks stay is set above.
+    @Published var appearance: AppearanceStyle {
+        didSet {
+            guard appearance != oldValue else { return }
+            defaults?.set(try? JSONEncoder().encode(appearance), forKey: Keys.appearance)
+        }
+    }
     /// Pause the agent while the user moves the mouse or types.
     @Published var pauseOnUserInput: Bool { didSet { defaults?.set(pauseOnUserInput, forKey: Keys.pauseOnInput) } }
     /// Simple requests ("open Safari", "new tab") run at once, without a model turn.
@@ -498,6 +505,8 @@ final class AppSettings: ObservableObject {
         astraClipConsent = defaults?.bool(forKey: Keys.astraClipConsent) ?? false
         keepAnnotations = defaults?.bool(forKey: Keys.keepAnnotations) ?? false
         dismissOnMouseMove = defaults?.object(forKey: Keys.dismissOnMouseMove) as? Bool ?? true
+        appearance = defaults?.data(forKey: Keys.appearance)
+            .flatMap { try? JSONDecoder().decode(AppearanceStyle.self, from: $0) } ?? AppearanceStyle()
         pauseOnUserInput = defaults?.object(forKey: Keys.pauseOnInput) as? Bool ?? true
         instantCommands = defaults?.object(forKey: Keys.instantCommands) as? Bool ?? true
         modelInterpretsCommands = defaults?.object(forKey: InterpretationKeys.enabled) as? Bool ?? true
@@ -1349,6 +1358,7 @@ final class AppSettings: ObservableObject {
         static let astraClipConsent = "astraClipConsent"
         static let keepAnnotations = "keepAnnotations"
         static let dismissOnMouseMove = "dismissAnnotationsOnMouseMove"
+        static let appearance = "appearanceStyle"
         static let pauseOnInput = "pauseOnUserInput"
         static let instantCommands = "instantCommands"
         static let onboarded = "hasCompletedOnboarding"

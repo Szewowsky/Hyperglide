@@ -6,12 +6,36 @@ All notable changes to Hyperglide, and to Glide before the fork took its own nam
 
 This version is being delivered as a series of Preview builds for testing.
 
-### Next Preview
+### Preview 7 - 2026-12-23 (build 29)
+
+#### Added
+
+- **Appearance:** A new section in Settings with a live preview. Pick one of six presets, or set the parts yourself: eight colors and your own, five line styles, weight, motion, and captions as plain text or on a plate. **Restore preset** brings the last preset back. The whole app takes the color; consents and warnings stay orange.
+- **The orb:** A small floating orb under the notch, or at the top center of a screen without one. It shows what Hyperglide is doing, has its own Stop button, and opens the bar with a click. Choose one of five characters, its shape and size, drag it anywhere, and double-click to send it back. A right-click opens its menu. It is on by default; hide or show it in **Behavior**, **Appearance** or the menu-bar menu, or hide it from its own menu.
+- **Answers in a bubble:** While the bar is hidden, answers appear in a bubble at the orb. You can copy or pin an answer, show all of a long one, or click the text to open the bar. Hyperglide always asks macOS to leave the orb, its menu, the bubble and the model card out of screen capture. macOS doesn't guarantee that, so check your recorder's preview.
+- **Model and effort at the orb:** The **⋯** button next to the orb opens a card with the pairs you used recently, the effort slider and your models. It is locked while a task runs.
+- **Microphone in the menu bar:** The menu-bar icon turns into a microphone while Hyperglide listens, and the menu says whether the microphone is on. **Stop Task** there also ends listening.
+- **Select and delete several Shelf entries:** ⌘-click, ⇧-click, ⌘A and **Select all** work as in Finder and take only the entries the filter and search show. One question names the count, and the entries go to the macOS Trash. Entries that couldn't be moved stay selected. While several are selected, a voice command without a number asks you to pick one instead of guessing.
+
+#### Changed
+
+- **New app icon:** The Hyperglide logo, a ribbon H on a dark tile, replaces the waveform.
+- **New on-screen marks:** Arrows, corners, circles, the marker, freehand paths, steps and notes are redrawn as clean, thin lines in the look you choose. Captions without a plate are dark in the Mac's light appearance and white in the dark one. Presentation Mode always puts them on a dark plate.
+- **The bar stays hidden when an answer comes:** With the orb on, a finished task no longer brings a hidden bar back; the answer goes to the bubble. The bar still returns by itself for a confirmation or an error that ended the task. With the orb off, nothing changes.
+- **Setup in three pages:** First the look, then the bar and the orb, then AI and permissions. **Skip** goes straight to the last page, and so does opening setup again later.
+- **Speed:** Hyperglide launches faster and does less while idle.
 
 #### Fixed
 
-- **Crash on a malformed command:** A model reply such as `wait inf` or `click nan,nan` no longer quits Hyperglide. An impossible coordinate is refused like any other invalid command.
-- **Microphone on a locked Mac:** Continuous listening and a held shortcut now stop when the screen locks, the display turns off or another user's session comes to the front. Before, only sleep stopped them.
+- **Crash on a malformed command:** A model reply such as `wait inf` or `click nan,nan` no longer quits Hyperglide. An impossible coordinate is refused like any other invalid command. Thanks to Kamil Lelonek.
+- **Microphone on a locked Mac:** Continuous listening and a held shortcut now stop when the screen locks, the display turns off or another user's session comes to the front. Before, only sleep stopped them. Thanks to Kamil Lelonek.
+- **Confirmations in terminals and for drags:** Hyperglide asks before every line it runs in a terminal app, not only before commands on its list, and before a drag that ends on a Send, Pay or Delete-style button. Pasting into a terminal asks too and shows a short preview of the clipboard. Text with control characters is refused there. A drop is judged by the button it lands on, also when it ends on an icon inside that button, and the question names the button. A drag is not released on a target that changed on the way, and can't start on a menu. Thanks to Kamil Lelonek.
+- **Pasting into apps without a process number:** macOS reports no valid process number for some running apps, such as Discord, so a Shelf paste there was always refused. Hyperglide now identifies such an app by its front window, and still refuses when that isn't certain or when the app doesn't say which text field is active.
+- **Shelf requests after an account change (Claude Code):** When Hyperglide notices a changed Claude account or model just before a request goes out, none of your Shelf list reaches the process started for the old one. The account is also checked once more right before sending.
+- **Confirmations in web chats:** Hyperglide asks before Return sends a message in WhatsApp Web, Telegram, Slack, Discord, Messenger, Teams and other known chats in a browser. The question names the conversation when the page does, and the yes counts only for that conversation and message. When the page is too large to check whole, or its address can't be read, the question says so.
+  - Known limit: when nothing on the page confirms the conversation's name, the window title has to stay the same. If it changes after your yes, Hyperglide may stop the sending. Repeat the request.
+- **A last look before every click:** Right before a click, and before each further click of a double click, Hyperglide checks again what is under the pointer. If a risky button has appeared there, or the one you approved is gone, it doesn't click.
+- **Keys that arrive after a switch:** Right before every key and piece of text, Hyperglide checks again that the same app is in front, and in terminals and before Return in a browser also the window, field and page. If something changed, it sends nothing.
 
 ### Preview 6 - 2026-12-22 (build 27)
 

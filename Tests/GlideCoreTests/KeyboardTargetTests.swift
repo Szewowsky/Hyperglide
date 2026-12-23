@@ -14,6 +14,7 @@ final class KeyboardTargetTests: XCTestCase {
     func testMatchingFrontAppProceeds() {
         XCTAssertEqual(KeyboardTarget.verdict(pending: 42, front: 42, ownPID: own, deadlinePassed: false), .proceed)
         XCTAssertEqual(KeyboardTarget.verdict(pending: 42, front: 42, ownPID: own, deadlinePassed: true), .proceed)
+        XCTAssertEqual(KeyboardTarget.verdict(pending: -1, front: -1, ownPID: own, deadlinePassed: true), .refuse, "two apps may both be -1")
     }
 
     func testGlideInFrontWaitsThenRefuses() {

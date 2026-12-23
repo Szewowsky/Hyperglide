@@ -150,7 +150,7 @@ struct CommandTargetProbe: Sendable {
         T3VoiceAction.identifyRecipient(pid: $0, field: $1, mayAsk: $2)
     }
     var frontmostApp: @Sendable () async -> pid_t? = {
-        await MainActor.run { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+        await MainActor.run { FrontApp.pid() }
     }
     /// Seconds on a clock that only goes forward.
     var now: @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
@@ -173,13 +173,13 @@ enum CommandTargetReader {
     static let totalTimeout: TimeInterval = 1
 
     /// Notes the app in front and reads the rest in the background: the caller waits for no other process. Nil when Glide
-    /// itself is in front.
+    /// itself, or nothing, is in front. When the process of the app in front isn't known, the reading finds nothing.
     @MainActor
-    static func read() -> CommandTargetReading? {
-        guard let app = NSWorkspace.shared.frontmostApplication, !app.isTerminated,
-              app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return nil }
-        return read(App(pid: app.processIdentifier, bundleID: app.bundleIdentifier,
-                        isT3: app.bundleIdentifier == T3VoiceAction.bundleID), probe: .live)
+    static func read(front: FrontAppProbe = FrontAppProbe(), probe: CommandTargetProbe = .live) -> CommandTargetReading? {
+        guard front.frontmost() != nil else { return nil }
+        guard let app = FrontApp.current(front) else { return CommandTargetReading { nil } }
+        guard !app.isTerminated, app.pid != front.ownPID else { return nil }
+        return read(App(pid: app.pid, bundleID: app.bundleID, isT3: app.bundleID == T3VoiceAction.bundleID), probe: probe)
     }
 
     @MainActor
@@ -230,13 +230,18 @@ enum CommandTargetReader {
 
     /// The front window of `pid` from the window server: readable while the app doesn't have the keyboard and before its
     /// accessibility tree exists. Reads the number only, which needs no screen recording permission.
-    static func frontWindowNumber(pid: pid_t) -> Int? {
+    static func frontWindowNumber(pid: pid_t) -> Int? { frontWindow(ownedBy: pid)?.number }
+
+    /// The front ordinary window on screen, of `pid` or of any app.
+    static func frontWindow(ownedBy pid: pid_t? = nil) -> (owner: pid_t, number: Int)? {
         let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
         guard let windows = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else { return nil }
         let front = windows.first { window in
-            (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid
+            (pid == nil || (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid)
                 && (window[kCGWindowLayer as String] as? NSNumber)?.intValue == 0
         }
-        return (front?[kCGWindowNumber as String] as? NSNumber)?.intValue
+        guard let owner = (front?[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+              let number = (front?[kCGWindowNumber as String] as? NSNumber)?.intValue else { return nil }
+        return (owner, number)
     }
 }

@@ -1,0 +1,500 @@
+import AppKit
+import SwiftUI
+import XCTest
+import GlideCore
+@testable import Glide
+
+/// The first run's pages, the window that follows them, and the picker of the bar and the orb.
+@MainActor
+final class OnboardingLookTests: XCTestCase {
+    private final class Permissions: PermissionsProviding {
+        var states: [PermissionKind: PermissionState] = [:]
+        func state(_ kind: PermissionKind) -> PermissionState { states[kind] ?? .granted }
+        func request(_ kind: PermissionKind) async -> PermissionState { state(kind) }
+        func openSystemSettings(_ kind: PermissionKind) {}
+    }
+
+    private var suites: [String] = []
+
+    override func setUp() async throws { AccessibleTexts.enable(true) }
+
+    override func tearDown() async throws {
+        AccessibleTexts.enable(false)
+        for suite in suites { UserDefaults().removePersistentDomain(forName: suite) }
+        AppearanceStore.shared.follow(AppSettings(defaults: nil))
+        AppearanceStore.shared.set(AppearanceStyle())
+        L10n.setSelection(.system)
+    }
+
+    private func makeDefaults() -> UserDefaults {
+        let suite = "app.glide.tests.onboarding-look-\(UUID().uuidString)"
+        suites.append(suite)
+        return UserDefaults(suiteName: suite)!
+    }
+
+    private func makeSettings(_ defaults: UserDefaults? = nil, language: InterfaceLanguage = .polish) -> AppSettings {
+        let settings = AppSettings(defaults: defaults ?? makeDefaults(), preferredLanguages: ["en-US"])
+        settings.interfaceLanguage = language
+        settings.cliInstallCheck = { _ in false }
+        AppearanceStore.shared.follow(settings)
+        return settings
+    }
+
+    private func makeOnboarding(_ settings: AppSettings, permissions: Permissions? = nil,
+                                claude: ClaudeStatus = ClaudeStatus()) -> OnboardingWindowController {
+        let keys = APIKeyStore(allowsEnvironment: false, environment: { [:] }, address: { [weak settings] in settings?.keyAddress(for: $0) })
+        keys.usesKeychain = false
+        let controller = OnboardingWindowController(
+            settings: settings, claudeStatus: { claude }, permissions: permissions ?? Permissions(), hotKeyName: "⌃⌥Space", keys: keys,
+            codexStatusProvider: { nil }, codexAccount: { CodexAccountMark(revision: 0, signedIn: false) },
+            makeProviderState: {
+                UIProviderSetupState(testConnection: { _ in ModelConnectionTest(ok: false, firstTokenMs: 0, totalMs: 0, message: "stub") },
+                                     listProviderModels: { _, _ in [] }, openCodeSignIn: { .absent })
+            })
+        controller.windowForTesting.alphaValue = 0
+        controller.windowForTesting.ignoresMouseEvents = true
+        return controller
+    }
+
+    private func settle(_ window: NSWindow, milliseconds: Int = 120) async throws {
+        window.contentView?.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(milliseconds))
+        window.contentView?.layoutSubtreeIfNeeded()
+    }
+
+    private func texts(in window: NSWindow) async throws -> [String] {
+        _ = AccessibleTexts.all(in: window) // The first read makes SwiftUI build the tree.
+        try await settle(window, milliseconds: 60)
+        return AccessibleTexts.all(in: window)
+    }
+
+    /// Presses the control VoiceOver reads as `label`.
+    private func press(_ label: String, in window: NSWindow, line: UInt = #line) async throws {
+        _ = AccessibleTexts.all(in: window)
+        var found: NSObject?, seen = Set<ObjectIdentifier>()
+        func visit(_ object: NSObject) {
+            guard found == nil, seen.insert(ObjectIdentifier(object)).inserted else { return }
+            func read(_ name: String) -> Any? { object.responds(to: NSSelectorFromString(name)) ? object.value(forKey: name) : nil }
+            let role = (read("accessibilityRole") as? NSAccessibility.Role) ?? (read("accessibilityRole") as? String).map(NSAccessibility.Role.init)
+            if read("accessibilityLabel") as? String == label || read("accessibilityTitle") as? String == label, role != .staticText, role != .group {
+                found = object
+                return
+            }
+            (read("accessibilityChildren") as? [Any])?.compactMap { $0 as? NSObject }.forEach(visit)
+            (object as? NSView)?.subviews.forEach(visit)
+        }
+        window.contentView.map(visit)
+        _ = try XCTUnwrap(found, "no control named \(label)", line: line).perform(NSSelectorFromString("accessibilityPerformPress"))
+        try await settle(window, milliseconds: 80)
+    }
+
+    // MARK: The pages
+
+    func testTheFirstRunGoesThroughThreePagesAndBack() async throws {
+        let settings = makeSettings()
+        let controller = makeOnboarding(settings)
+        let window = controller.windowForTesting, pager = controller.pagerForTesting
+        defer { window.close() }
+        try await settle(window)
+
+        XCTAssertEqual(pager.page, .climate)
+        var shown = try await texts(in: window)
+        XCTAssertTrue(shown.contains("Jaki klimat?"), "\(shown)")
+        XCTAssertTrue(shown.contains("1 z 3"))
+        XCTAssertFalse(shown.contains("Wstecz"))
+        XCTAssertFalse(shown.contains("Start"), "the other pages are out of VoiceOver's reach")
+        XCTAssertFalse(shown.contains("Nagrywanie ekranu"))
+
+        try await press("Dalej", in: window)
+        XCTAssertEqual(pager.page, .presence)
+        shown = try await texts(in: window)
+        XCTAssertTrue(shown.contains("Jak mam być na ekranie?"), "\(shown)")
+        XCTAssertTrue(shown.contains("2 z 3"))
+
+        try await press("Dalej", in: window)
+        XCTAssertEqual(pager.page, .setup)
+        shown = try await texts(in: window)
+        for text in ["3 z 3", "Witaj w Hyperglide", "Nagrywanie ekranu", "Start", "Kontynuuj mimo to"] { XCTAssertTrue(shown.contains(text), text) }
+        XCTAssertFalse(shown.contains("Dalej"))
+        XCTAssertFalse(shown.contains("Pomiń"))
+
+        try await press("Wstecz", in: window)
+        try await press("Wstecz", in: window)
+        XCTAssertEqual(pager.page, .climate)
+        try await press("Pomiń", in: window)
+        XCTAssertEqual(pager.page, .setup, "straight to the setup")
+        XCTAssertFalse(settings.hasCompletedOnboarding)
+        XCTAssertEqual(settings.aiActivationState, .unconfigured, "skipping the look skips no AI")
+    }
+
+    func testReturnGoesOnButNeverStarts() async throws {
+        let settings = makeSettings()
+        settings.skipAI()
+        let controller = makeOnboarding(settings)
+        var finished = 0
+        controller.onFinish = { finished += 1 }
+        let window = controller.windowForTesting, pager = controller.pagerForTesting
+        defer { window.close() }
+        try await settle(window)
+        func pressReturn() async throws {
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                                                       context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
+            _ = window.performKeyEquivalent(with: event)
+            try await settle(window, milliseconds: 80)
+        }
+        try await pressReturn()
+        XCTAssertEqual(pager.page, .presence)
+        try await pressReturn()
+        XCTAssertEqual(pager.page, .setup)
+        XCTAssertTrue(controller.flowForTesting.canStart)
+        try await pressReturn()
+        XCTAssertEqual(finished, 0)
+        XCTAssertFalse(settings.hasCompletedOnboarding)
+
+        // The second click of a double click on Next lands on Start, which stands in its place. Everything else counts at once.
+        func click(_ count: Int) -> NSEvent? {
+            NSEvent.mouseEvent(with: .leftMouseUp, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                               context: nil, eventNumber: 0, clickCount: count, pressure: 0)
+        }
+        pager.back()
+        pager.next()
+        XCTAssertFalse(pager.acceptsFinish(click(2)))
+        XCTAssertTrue(pager.acceptsFinish(click(1)))
+        XCTAssertTrue(pager.acceptsFinish(nil))
+        try await press("Start", in: window)
+        XCTAssertEqual(finished, 1)
+    }
+
+    func testComingBackLandsOnTheSetupWithTheLookOneStepAway() async throws {
+        let missing = Permissions()
+        missing.states[.screenRecording] = .denied
+        for permissions in [missing, Permissions()] {
+            let settings = makeSettings()
+            settings.activateAI(model: "sonnet")
+            settings.hasCompletedOnboarding = true
+            let controller = makeOnboarding(settings, permissions: permissions)
+            let window = controller.windowForTesting
+            defer { window.close() }
+            try await settle(window)
+            XCTAssertEqual(controller.pagerForTesting.page, .setup)
+            XCTAssertEqual(controller.flowForTesting.isPermissionsOnlyReturn, permissions === missing)
+            if permissions === missing {
+                // Granted: the window is still about the permission, so Start needs nothing else.
+                missing.states[.screenRecording] = .granted
+                controller.refreshPermissionsForTesting()
+                XCTAssertTrue(controller.flowForTesting.isPermissionsOnlyReturn)
+                XCTAssertTrue(controller.flowForTesting.canStart)
+            }
+            try await press("Wstecz", in: window)
+            XCTAssertEqual(controller.pagerForTesting.page, .presence)
+        }
+    }
+
+    func testAModelTypedButNotUsedIsNotReplacedByTheOneBefore() {
+        let settings = makeSettings()
+        let controller = makeOnboarding(settings)
+        defer { controller.windowForTesting.close() }
+        let flow = controller.flowForTesting
+        flow.selectProvider(ModelPreset.openai.id)
+        flow.providerState.customModel = "my-model"
+        XCTAssertFalse(flow.commitDraftAndActivateAI())
+        XCTAssertEqual(flow.saveError, L10n.tr("onboarding.ai.model_not_used"))
+        XCTAssertFalse(settings.isAIActivated)
+        XCTAssertEqual(flow.providerState.customModel, "my-model")
+    }
+
+    func testATypedKeyAndTheQuestionAboutItSurviveTheOtherPages() async throws {
+        let settings = makeSettings()
+        let controller = makeOnboarding(settings)
+        let window = controller.windowForTesting, pager = controller.pagerForTesting, flow = controller.flowForTesting
+        defer { window.close() }
+        pager.skip()
+        try await settle(window)
+        flow.selectProvider(ModelPreset.openai.id)
+        flow.providerState.customModel = "my-model"
+        XCTAssertTrue(flow.hasUnsavedChanges)
+
+        pager.go(to: .climate)
+        try await settle(window)
+        XCTAssertTrue(flow.hasUnsavedChanges)
+        XCTAssertFalse(controller.requestClose(), "Esc on the first page asks too")
+        XCTAssertEqual(flow.pendingDiscardAction, .closeWindow)
+        flow.cancelDiscard()
+        pager.skip()
+        try await settle(window)
+        XCTAssertEqual(flow.providerState.customModel, "my-model")
+        XCTAssertEqual(flow.selectedProviderTag, ModelPreset.openai.id)
+        XCTAssertNil(flow.pendingDiscardAction)
+    }
+
+    func testChoicesAreSavedAtOnce() async throws {
+        let defaults = makeDefaults()
+        let settings = makeSettings(defaults)
+        let controller = makeOnboarding(settings)
+        let window = controller.windowForTesting
+        defer { window.close() }
+        try await settle(window)
+
+        try await press("Aurora", in: window)
+        XCTAssertEqual(settings.appearance.preset, .aurora)
+        controller.pagerForTesting.next()
+        try await settle(window)
+        try await press("Klasyczny", in: window)
+        XCTAssertFalse(settings.hybridBar)
+        try await press("Kropla", in: window)
+        XCTAssertEqual(settings.appearance.orb, .drop)
+        try await press("Kulka pod notchem", in: window)
+        XCTAssertFalse(settings.appearance.showsOrb)
+        let shown = try await texts(in: window)
+        XCTAssertFalse(shown.contains("Kropla"), "no orb, no orbs to choose from")
+
+        let saved = AppSettings(defaults: defaults, preferredLanguages: ["en-US"])
+        XCTAssertEqual(saved.appearance, settings.appearance)
+        XCTAssertFalse(saved.hybridBar)
+        XCTAssertFalse(saved.hasCompletedOnboarding)
+    }
+
+    // MARK: Calm
+
+    func testPollingRedrawsNothingUntilAPermissionChanges() async throws {
+        let permissions = Permissions()
+        permissions.states = [.screenRecording: .denied, .microphone: .notDetermined]
+        let controller = makeOnboarding(makeSettings(), permissions: permissions)
+        let window = controller.windowForTesting
+        defer { window.close() }
+        controller.pagerForTesting.skip()
+        try await settle(window, milliseconds: 500)
+
+        let before = OnboardingRedraws.total
+        for _ in 0..<5 {
+            controller.refreshPermissionsForTesting()
+            try await settle(window, milliseconds: 20)
+        }
+        XCTAssertEqual(OnboardingRedraws.total, before)
+
+        permissions.states[.screenRecording] = .granted
+        controller.refreshPermissionsForTesting()
+        try await settle(window)
+        XCTAssertGreaterThan(OnboardingRedraws.total, before)
+    }
+
+    func testNothingIsDrawnAtRestOnAnyPage() async throws {
+        let controller = makeOnboarding(makeSettings())
+        let window = controller.windowForTesting
+        defer { window.close() }
+        for page in OnboardingPage.allCases {
+            controller.pagerForTesting.go(to: page)
+            try await settle(window, milliseconds: 700)
+            let before = OrbView.drawnFrames
+            try await Task.sleep(for: .milliseconds(400))
+            XCTAssertEqual(OrbView.drawnFrames, before, "\(page)")
+        }
+    }
+
+    // MARK: The window
+
+    func testTheWindowKeepsItsTopEdgeAndStaysOnTheScreen() {
+        let visible = NSRect(x: 0, y: 80, width: 1400, height: 800)
+        let start = NSRect(x: 400, y: 300, width: 560, height: 500)
+        let taller = OnboardingWindowController.frame(start, fitting: 640.2, in: visible)
+        XCTAssertEqual(taller, NSRect(x: 400, y: 159, width: 560, height: 641))
+        let shorter = OnboardingWindowController.frame(start, fitting: 400, in: visible)
+        XCTAssertEqual(shorter.maxY, start.maxY)
+        let low = OnboardingWindowController.frame(start, fitting: 780, in: visible)
+        XCTAssertEqual(low.minY, visible.minY)
+        XCTAssertEqual(OnboardingWindowController.frame(start, fitting: 2000, in: visible).height, visible.height)
+    }
+
+    func testTheWindowTakesEachPagesHeight() async throws {
+        let controller = makeOnboarding(makeSettings())
+        let window = controller.windowForTesting, pager = controller.pagerForTesting
+        defer { window.close() }
+        for page in OnboardingPage.allCases {
+            pager.go(to: page)
+            try await settle(window)
+            let height = try XCTUnwrap(pager.heights[page])
+            XCTAssertEqual(window.frame.height, ceil(height) + OnboardingFooterBar.height, accuracy: 1, "\(page)")
+            XCTAssertFalse(pager.overflows)
+            XCTAssertEqual(window.frame.width, 560)
+        }
+    }
+
+    /// On screen, though transparent: one glide per change, from wherever the window is, with the top edge in place.
+    func testTheWindowGlidesWithThePagesAndCanBeInterrupted() async throws {
+        let controller = makeOnboarding(makeSettings())
+        let window = controller.windowForTesting, pager = controller.pagerForTesting
+        defer { window.close() }
+        window.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertNotNil(pager.heights[.climate], "known before the window is shown")
+        try await settle(window)
+        window.setFrameTopLeftPoint(NSPoint(x: 100, y: (NSScreen.main?.visibleFrame.maxY ?? 900) - 5))
+        window.orderFrontRegardless()
+        try XCTSkipIf(!window.isVisible || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        try await settle(window)
+        let top = window.frame.maxY
+        func sample(milliseconds: Int) async throws -> [CGFloat] {
+            var heights: [CGFloat] = []
+            let end = Date().addingTimeInterval(Double(milliseconds) / 1000)
+            while Date() < end {
+                try await Task.sleep(for: .milliseconds(8))
+                heights.append(window.frame.height)
+                XCTAssertEqual(window.frame.maxY, top, accuracy: 1)
+            }
+            return heights
+        }
+        func target(_ page: OnboardingPage) throws -> CGFloat { try ceil(XCTUnwrap(pager.heights[page])) + OnboardingFooterBar.height }
+
+        let short = window.frame.height
+        pager.next()
+        let growing = try await sample(milliseconds: 500)
+        XCTAssertEqual(growing, growing.sorted(), "never back and forth")
+        XCTAssertGreaterThan(Set(growing.map { $0.rounded() }).count, 5, "a glide, not a jump: \(growing)")
+        XCTAssertEqual(try XCTUnwrap(growing.last), try target(.presence), accuracy: 1)
+
+        pager.back()
+        let turned = try await sample(milliseconds: 90)
+        let middle = try XCTUnwrap(turned.last)
+        XCTAssertTrue(middle > short && middle < growing.last!, "\(turned)")
+        pager.next()
+        let again = try await sample(milliseconds: 500)
+        XCTAssertGreaterThanOrEqual(again.min()!, short + 1, "turns round where it is")
+        XCTAssertEqual(try XCTUnwrap(again.last), try target(.presence), accuracy: 1)
+    }
+
+    func testAPageTallerThanTheScreenScrolls() async throws {
+        let controller = makeOnboarding(makeSettings())
+        let window = controller.windowForTesting, pager = controller.pagerForTesting
+        defer { window.close() }
+        try await settle(window)
+        let screen = try XCTUnwrap((window.screen ?? NSScreen.main)?.visibleFrame.height)
+        pager.measured(screen + 200, of: .climate)
+        XCTAssertTrue(pager.overflows)
+        try await settle(window)
+        XCTAssertEqual(window.frame.height, screen, accuracy: 1)
+        // Hidden and shown again, or on another display: still reachable.
+        pager.overflows = false
+        controller.windowDidChangeScreen(Notification(name: NSWindow.didChangeScreenNotification))
+        XCTAssertTrue(pager.overflows)
+        pager.measured(400, of: .climate)
+        XCTAssertFalse(pager.overflows)
+    }
+
+    // MARK: The picker
+
+    func testThePickerChangesBothSettingsAndLeadsToTheOrbsLook() async throws {
+        let settings = makeSettings()
+        var opened = 0
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 420), styleMask: [.titled], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: ScreenPresencePicker(settings: settings, onOpenAppearance: { opened += 1 }))
+        defer { window.close() }
+        try await settle(window)
+        try await press("Klasyczny", in: window)
+        XCTAssertFalse(settings.hybridBar)
+        try await press("Hybrydowy", in: window)
+        XCTAssertTrue(settings.hybridBar)
+        try await press("Kulka pod notchem", in: window)
+        XCTAssertFalse(settings.appearance.showsOrb)
+        try await press("Kulka pod notchem", in: window)
+        XCTAssertTrue(settings.appearance.showsOrb)
+        try await press("Wygląd kulki…", in: window)
+        XCTAssertEqual(opened, 1)
+
+        // Turned on, it greets for about a second and rests.
+        try await Task.sleep(for: .seconds(4))
+        let before = OrbView.drawnFrames
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(OrbView.drawnFrames, before)
+    }
+
+    func testThePreviewPlacesTheOrbAndTheBarLikeTheScreen() {
+        typealias Layout = ScreenPresencePreview.Layout
+        for width in [360.0, 504, 700] {
+            for orbSize in [AppearanceStyle.orbSizes.lowerBound, 44, AppearanceStyle.orbSizes.upperBound] {
+                for hybrid in [false, true] {
+                    let size = CGSize(width: width, height: ScreenPresencePreview.height)
+                    let on = Layout(size: size, orbSize: orbSize, showsOrb: true, hybrid: hybrid)
+                    let off = Layout(size: size, orbSize: orbSize, showsOrb: false, hybrid: hybrid)
+                    XCTAssertEqual(on.scale, off.scale, "turning the orb on never zooms the desktop")
+                    let menuBar = Layout.menuBar * on.scale, stage = CGRect(origin: .zero, size: size)
+                    XCTAssertEqual(on.orb.minY, menuBar + OrbPlacement.edge * on.scale, accuracy: 0.01)
+                    XCTAssertEqual(on.orb.midX, size.width / 2, accuracy: 0.01)
+                    XCTAssertEqual(off.bar.minY, menuBar + CommandBarAnchor.topInset * on.scale, accuracy: 0.01)
+                    XCTAssertGreaterThan(on.bar.minY, on.orb.maxY)
+                    for rect in [on.bar, off.bar, on.orb] { XCTAssertTrue(stage.contains(rect), "\(rect)") }
+                }
+            }
+        }
+    }
+
+    func testSettingsLeadFromBehaviorToTheOrbsLook() async throws {
+        APIKeyStore.shared.usesKeychain = false
+        let settings = makeSettings()
+        let controller = SettingsWindowController(settings: settings, claudeStatus: { ClaudeStatus() }, permissions: Permissions(), autosavesFrame: false)
+        defer { controller.forceCloseForTesting() }
+        let window = controller.windowForTesting
+        window.alphaValue = 0
+        controller.selectSection(.behavior)
+        try await settle(window)
+        try await press("Wygląd kulki…", in: window)
+        XCTAssertEqual(controller.selectedSection, .appearance)
+    }
+
+    // MARK: Pictures
+
+    /// Pictures for a visual check in `HG_ONB_RENDERS`; skipped without it.
+    func testRendersAllPagesAndTheBehaviorSection() async throws {
+        guard let path = ProcessInfo.processInfo.environment["HG_ONB_RENDERS"], !path.isEmpty else { return }
+        let folder = URL(fileURLWithPath: path, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        func save(_ window: NSWindow, _ name: String) { XCTAssertTrue(window.uiDebugSnapshot(to: folder.appendingPathComponent("\(name).png")).hasPrefix("window ")) }
+
+        for (language, code) in [(InterfaceLanguage.polish, "pl"), (.english, "en")] {
+            let settings = makeSettings(language: language)
+            let permissions = Permissions()
+            permissions.states = [.screenRecording: .granted, .accessibility: .denied, .microphone: .notDetermined, .speechRecognition: .notDetermined]
+            let controller = makeOnboarding(settings, permissions: permissions,
+                                            claude: ClaudeStatus(cliPath: "/usr/local/bin/claude", version: "2.1.0", loggedIn: true, authMethod: "claude.ai"))
+            let window = controller.windowForTesting, pager = controller.pagerForTesting
+            defer { window.close() }
+            try await settle(window, milliseconds: 700)
+            save(window, "1-klimat-\(code)")
+            if code == "en" { settings.appearance.apply(.aurora) }
+            pager.next()
+            try await settle(window, milliseconds: 700)
+            save(window, "2-ekran-\(code)")
+            settings.appearance.showsOrb = false
+            settings.hybridBar = false
+            try await settle(window, milliseconds: 900)
+            save(window, "2-ekran-bez-kulki-\(code)")
+            settings.appearance.showsOrb = true
+            pager.next()
+            try await settle(window, milliseconds: 900)
+            save(window, "3-start-\(code)")
+            controller.flowForTesting.selectProvider(ModelPreset.openai.id)
+            try await settle(window, milliseconds: 500)
+            save(window, "3-start-openai-\(code)")
+            controller.flowForTesting.selectProvider(AppSettings.claudeProviderID)
+            permissions.states = [:]
+            controller.refreshPermissionsForTesting()
+            try await settle(window, milliseconds: 900)
+            save(window, "3-start-gotowe-\(code)")
+
+            for width in [640.0, 860] {
+                APIKeyStore.shared.usesKeychain = false
+                let controller = SettingsWindowController(settings: settings, claudeStatus: { ClaudeStatus() }, permissions: Permissions(), autosavesFrame: false)
+                defer { controller.forceCloseForTesting() }
+                let window = controller.windowForTesting
+                window.alphaValue = 0
+                window.setContentSize(NSSize(width: width, height: 960))
+                controller.selectSection(.behavior)
+                for (shows, hybrid) in [(true, true), (false, false)] {
+                    settings.appearance.showsOrb = shows
+                    settings.hybridBar = hybrid
+                    try await settle(window, milliseconds: 900)
+                    save(window, "zachowanie-\(Int(width))-\(shows ? "kulka" : "pasek")-\(code)")
+                }
+            }
+        }
+    }
+}

@@ -147,7 +147,7 @@ final class CommandBarComposerSnapshotTests: XCTestCase {
         panel.agentPhaseChanged(.idle)
         panel.model.historyExpanded = true
         try await shot("history-long")
-        // Only the latest reply has orange step numbers in this column, outside the toolbar.
+        // Only the latest reply has step numbers in the accent, blue in the default look, in this column, outside the toolbar.
         let png = try Data(contentsOf: folder.appendingPathComponent("hybrid-history-long.png"))
         let bitmap = try XCTUnwrap(NSBitmapImageRep(data: png))
         let scale = CGFloat(bitmap.pixelsWide) / panel.model.width
@@ -156,7 +156,7 @@ final class CommandBarComposerSnapshotTests: XCTestCase {
         let rows = (skip..<(bitmap.pixelsHigh - skip)).filter { y in
             (Int(21 * scale)..<Int(39 * scale)).contains { x in
                 guard let c = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { return false }
-                return c.redComponent - c.blueComponent > 0.3
+                return c.blueComponent - c.redComponent > 0.3
             }
         }
         XCTAssertGreaterThan((rows.last ?? 0) - (rows.first ?? 0), Int(19 * scale), "Both steps should be visible below the question")

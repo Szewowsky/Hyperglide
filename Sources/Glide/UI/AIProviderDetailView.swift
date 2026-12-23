@@ -316,11 +316,11 @@ struct AIProviderDetailView: View {
         HStack(spacing: 6) {
             Image(systemName: center.hasUnsavedChanges ? "pencil.circle.fill" : "hand.raised")
                 .font(.system(size: 11.5))
-                .foregroundStyle(center.hasUnsavedChanges ? Color.uiAccent : SettingsTheme.inkSecondary)
+                .foregroundStyle(center.hasUnsavedChanges ? Color.uiNotice : SettingsTheme.inkSecondary)
                 .accessibilityHidden(true)
             Text(l10n.tr(center.hasUnsavedChanges ? "provider.detail.unsaved_changes" : "provider.detail.manual_save"))
                 .font(.system(size: 11.5, weight: center.hasUnsavedChanges ? .medium : .regular))
-                .foregroundStyle(center.hasUnsavedChanges ? Color.uiAccent : .secondary)
+                .foregroundStyle(center.hasUnsavedChanges ? Color.uiNotice : .secondary)
         }
         .accessibilityElement(children: .combine)
     }

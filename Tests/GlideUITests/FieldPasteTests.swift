@@ -322,6 +322,70 @@ final class FieldPasteTests: XCTestCase {
         }
     }
 
+    // MARK: An app without a process number
+
+    /// Discord in front, reported with the process -1. Its place is read, and the front app looked up again at each look
+    /// and right before ⌘V, as the app does.
+    private func openDiscord() -> (desktop: FakeDesktop, target: CommandTargetReading?) {
+        reset()
+        let desktop = FakeDesktop()
+        desktop.show(desktop.launch("com.hnc.Discord", process: Self.notes), window: Self.notes)
+        app.onLook = { [unowned self] _ in self.app.look.frontPID = FrontApp.pid(desktop.probe) }
+        app.onFocus = { [unowned self] in self.app.look.frontPID = FrontApp.pid(desktop.probe) }
+        let target = CommandTargetReader.read(front: desktop.probe, probe: CommandTargetProbe(
+            focusedElement: { AXUIElementCreateApplication($0) }, windowNumber: { _ in 5 },
+            selection: { _ in NSRange(location: 3, length: 0) }))
+        return (desktop, target)
+    }
+
+    func testAppWithoutAProcessNumberTakesTheTextInItsRealProcess() async {
+        let (_, target) = openDiscord()
+        await run("Wklej tekst 1", target: target)
+        assertPasted("Nowszy tekst")
+    }
+
+    func testSwitchBetweenAppsWithoutAProcessNumberIsRefused() async {
+        // The window number stays the same, so that only the process can tell.
+        let steamWindow: pid_t = 72
+        for (label, window, atLook) in [("Steam", steamWindow, FieldPasteError.changedPlace),
+                                        ("Steam, Discord's window still in front", Self.notes, FieldPasteError.unreadable)] {
+            let (desktop, target) = openDiscord()
+            let steam = desktop.launch("com.valvesoftware.steam", process: steamWindow)
+            app.onLook = { [unowned self] in
+                if $0 == 2 { desktop.show(steam, window: window) }
+                self.app.look.frontPID = FrontApp.pid(desktop.probe)
+            }
+            await run("Wklej tekst 1", target: target, label)
+            XCTAssertEqual(app.looks, 2, label)
+            assertRefused(atLook, "\(label), last look")
+
+            let (later, laterTarget) = openDiscord()
+            let laterSteam = later.launch("com.valvesoftware.steam", process: steamWindow)
+            app.onFocus = { [unowned self] in
+                later.show(laterSteam, window: window)
+                self.app.look.frontPID = FrontApp.pid(later.probe)
+            }
+            await run("Wklej tekst 1", target: laterTarget, label)
+            XCTAssertEqual(app.looks, 2, label)
+            assertRefused(.changedPlace, "\(label), after the last look")
+        }
+    }
+
+    /// Never -1 == -1: such a place is refused before anything is looked at, and ⌘V can't even be prepared.
+    func testPlaceWithoutARealProcessIsRefused() async {
+        for pid in [-1, 0] as [pid_t] {
+            reset()
+            var unknown = place
+            unknown.pid = pid
+            app.look.frontPID = pid
+            await run("Wklej tekst 1", target: finished(unknown))
+            assertRefused(.unknownPlace)
+            XCTAssertEqual(app.looks, 0)
+            XCTAssertThrowsError(try FieldPaste.checkPlace(unknown, for: .image(Data())))
+            XCTAssertNil(FieldPaste.preparePaste(pid: pid, post: { _, _ in XCTFail("sent") }))
+        }
+    }
+
     /// A key, a click or a scroll since the last look began, although the focus looks the same.
     func testUserInputSinceTheLastLookIsRefused() async {
         app.onLook = { [unowned self] in if $0 == 2 { self.app.inputs += 1 } }

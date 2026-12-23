@@ -503,7 +503,11 @@ final class CommandPanelModel: ObservableObject {
     @Published private(set) var messages: [Message] = [] { didSet { refreshSurface() } }
     /// The reply the model is still writing. Never part of `messages`, so a reply that is given up halfway
     /// leaves nothing behind; the complete one takes over its place and id.
-    @Published private var replyPreview: (message: Message, joinReply: Bool)?
+    @Published private var replyPreview: (message: Message, joinReply: Bool)? {
+        didSet {
+            if oldValue != nil && replyPreview == nil { onReplyWritingEnded?() }
+        }
+    }
     @Published var activity: String?
     /// The pending confirmation question, if any.
     @Published var confirmation: String? { didSet { refreshSurface() } }
@@ -598,6 +602,8 @@ final class CommandPanelModel: ObservableObject {
     var onTextEdited: () -> Void = {}
     var onFieldCreated: () -> Void = {}
     var onCancelClip: () -> Void = {}
+    /// Called once when a streamed reply preview ends (committed, dropped or cleared).
+    var onReplyWritingEnded: (() -> Void)?
 
     /// The live text field, so the controller can focus it.
     weak var textField: NSTextField?
@@ -643,6 +649,8 @@ final class CommandPanelModel: ObservableObject {
         replyPreview = (message, joinReply)
     }
 
+    var isWritingReply: Bool { replyPreview != nil }
+
     /// The conversation as the bar shows it: with the reply being written, laid out as it will be once complete.
     var shownMessages: [Message] {
         guard let replyPreview else { return messages }
@@ -655,6 +663,7 @@ final class CommandPanelModel: ObservableObject {
         historyExpanded = false
         replyPreview = nil
         messages.removeAll()
+        CommandPanelCommandText.clearCache()
         if let instruction { append(.user, instruction) }
     }
 
@@ -928,10 +937,65 @@ final class CommandBarPointer: ObservableObject {
 /// Splits text into plain and command-like runs: anything in backticks, plus a few known
 /// Claude Code / npm commands, so they can be shown in selectable monospace.
 enum CommandPanelCommandText {
+    static let cacheLimit = 200
+
+    private struct CacheKey: Hashable {
+        let text: String
+        let baseSize: CGFloat
+    }
+
+    private struct Cache {
+        var entries: [CacheKey: AttributedString] = [:]
+        var order: [CacheKey] = []
+
+        mutating func get(_ key: CacheKey) -> AttributedString? {
+            entries[key]
+        }
+
+        mutating func set(_ value: AttributedString, for key: CacheKey) {
+            if entries[key] != nil {
+                entries[key] = value
+                return
+            }
+            if entries.count >= cacheLimit, !order.isEmpty {
+                let oldest = order.removeFirst()
+                entries.removeValue(forKey: oldest)
+            }
+            entries[key] = value
+            order.append(key)
+        }
+
+        mutating func clear() {
+            entries.removeAll(keepingCapacity: false)
+            order.removeAll(keepingCapacity: false)
+        }
+    }
+
     private static let commandPattern: NSRegularExpression? = try? NSRegularExpression(
         pattern: #"\bclaude (?:auth (?:login|logout|status)|login|logout|update|doctor|setup-token)\b|\bnpm (?:install|i) -g @anthropic-ai/claude-code\b"#)
+    private static let cacheLock = NSLock()
+    private nonisolated(unsafe) static var cache = Cache()
 
-    static func attributed(_ text: String, baseSize: CGFloat) -> AttributedString {
+    /// Parses backticks and known commands into selectable monospace runs.
+    /// Pass `cached: true` only for finished text (never streaming chunks); cleared by `resetConversation`.
+    static func attributed(_ text: String, baseSize: CGFloat, cached: Bool = false) -> AttributedString {
+        guard cached else { return build(text, baseSize: baseSize) }
+        let key = CacheKey(text: text, baseSize: baseSize)
+        if let hit = cacheLock.withLock({ cache.get(key) }) { return hit }
+        let built = build(text, baseSize: baseSize)
+        cacheLock.withLock { cache.set(built, for: key) }
+        return built
+    }
+
+    static func clearCache() {
+        cacheLock.withLock { cache.clear() }
+    }
+
+    static var cachedCountForTesting: Int {
+        cacheLock.withLock { cache.entries.count }
+    }
+
+    private static func build(_ text: String, baseSize: CGFloat) -> AttributedString {
         var result = AttributedString()
         for (index, part) in text.components(separatedBy: "`").enumerated() {
             if index % 2 == 1 {

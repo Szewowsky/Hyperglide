@@ -17,7 +17,12 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
     private let permissionMonitor: UIPermissionMonitor
     private let claudeStatus: UIClaudeStatusModel
     private let flow: OnboardingFlowState
+    private let pager: OnboardingPager
+    /// Where a running height change ends; the same height again never restarts it.
+    private var heightTarget: CGFloat?
+    private var heightRun = 0
     private var localizationCancellable: AnyCancellable?
+    private var screenCancellable: AnyCancellable?
 
     /// `claudeCheck` checks Claude Code at the saved path (`""` = found automatically) and wins over `claudeStatus`,
     /// which doesn't look at the path (test doubles).
@@ -49,6 +54,9 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
             codexStatusProvider: codexStatusProvider,
             codexAccount: codexAccount)
         self.flow = flow
+        flow.windowWillOpen()
+        let pager = OnboardingPager(page: Self.firstPage(settings))
+        self.pager = pager
         window = UIEditableWindow(
             contentRect: NSRect(x: 0, y: 0, width: 560, height: 640),
             styleMask: [.titled, .closable, .fullSizeContentView],
@@ -79,40 +87,87 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
             claude: claude,
             providerState: providerState,
             hotKeyName: hotKeyName,
-            onHeightChange: { [weak self] height in self?.fitHeight(height) }))
-        // The window follows the content's height (step 1 grows with an API provider's rows) instead.
+            pager: pager))
+        // The window follows the page's height (step 1 grows with an API provider's rows) instead.
         host.sizingOptions = []
         window.contentView = host
+        pager.onHeightChange = { [weak self] in self?.fitHeight() }
+        screenCancellable = NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
+            .sink { [weak self] _ in MainActor.assumeIsolated { self?.fitHeight() } }
+        pager.willLeave = { [weak self] in _ = self?.window.makeFirstResponder(nil) }
+    }
+
+    /// The look comes first only until setup was finished once; coming back is about the setup itself.
+    private static func firstPage(_ settings: AppSettings) -> OnboardingPage {
+        settings.hasCompletedOnboarding ? .setup : .climate
     }
 
     var windowForTesting: NSWindow { window }
     var draftSettingsForTesting: AppSettings { draftSettings }
     var flowForTesting: OnboardingFlowState { flow }
+    var pagerForTesting: OnboardingPager { pager }
     func refreshPermissionsForTesting() { permissionMonitor.refresh() }
 
-    /// Resizes the window to the content's ideal height, keeping its top edge (within the screen).
-    private func fitHeight(_ height: CGFloat) {
-        let target = ceil(height)
-        guard target > 0, abs(window.frame.height - target) > 0.5 else { return }
-        DispatchQueue.main.async { [weak self] in
+    /// The window for a page of `height`: the top edge stays, unless the screen ends below.
+    static func frame(_ frame: NSRect, fitting height: CGFloat, in visible: NSRect?) -> NSRect {
+        var fitted = frame
+        fitted.size.height = min(ceil(height), visible?.height ?? .greatestFiniteMagnitude)
+        fitted.origin.y = frame.maxY - fitted.height
+        if let visible, fitted.minY < visible.minY { fitted.origin.y = visible.minY }
+        return fitted
+    }
+
+    /// Where the window belongs for the current page. A page taller than the screen scrolls from now on.
+    private func fittedFrame() -> NSRect? {
+        guard let page = pager.heights[pager.page] else { return nil }
+        let height = page + OnboardingFooterBar.height
+        let target = Self.frame(window.frame, fitting: height, in: (window.screen ?? NSScreen.main)?.visibleFrame)
+        let overflows = ceil(height) > target.height
+        if pager.overflows != overflows { pager.overflows = overflows }
+        return target
+    }
+
+    /// Follows the current page's height, with the pages' own duration and curve, from wherever the window is now.
+    private func fitHeight() {
+        guard let target = fittedFrame(), abs((heightTarget ?? window.frame.height) - target.height) > 0.5 else { return }
+        guard window.isVisible, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            // Never from inside the layout that measured the page.
+            DispatchQueue.main.async { [weak self] in MainActor.assumeIsolated { self?.fitHeightNow() } }
+            return
+        }
+        heightTarget = target.height
+        heightRun += 1
+        let run = heightRun
+        NSAnimationContext.runAnimationGroup { context in
+            let curve = OnboardingMotion.curve
+            context.duration = OnboardingMotion.duration
+            context.timingFunction = CAMediaTimingFunction(controlPoints: Float(curve.0), Float(curve.1), Float(curve.2), Float(curve.3))
+            window.animator().setFrame(target, display: true)
+        } completionHandler: { [weak self] in
             MainActor.assumeIsolated {
-                guard let self else { return }
-                var frame = self.window.frame
-                let maxHeight = (self.window.screen ?? NSScreen.main)?.visibleFrame.height ?? target
-                let newHeight = min(target, maxHeight)
-                frame.origin.y += frame.height - newHeight
-                frame.size.height = newHeight
-                if let visible = (self.window.screen ?? NSScreen.main)?.visibleFrame, frame.minY < visible.minY {
-                    frame.origin.y = visible.minY
-                }
-                self.window.setFrame(frame, display: true, animate: false)
+                guard let self, self.heightRun == run else { return }
+                self.heightTarget = nil
+                self.fitHeight()
             }
         }
     }
 
+    private func fitHeightNow() {
+        guard let target = fittedFrame(), abs(target.height - window.frame.height) > 0.5 else { return }
+        window.setFrame(target, display: true)
+    }
+
+    var isOpen: Bool { window.isVisible || window.isMiniaturized }
+
     func show() {
         NSApp.activate()
-        if !window.isVisible { window.center() }
+        if !window.isVisible {
+            flow.windowWillOpen()
+            pager.go(to: Self.firstPage(settings))
+            window.contentView?.layoutSubtreeIfNeeded()
+            fitHeightNow()
+            window.center()
+        }
         window.makeKeyAndOrderFront(nil)
         permissionMonitor.setActive(true)
         if settings.usesClaudeCode, !claudeStatus.isChecking { claudeStatus.recheck() }
@@ -158,6 +213,9 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
     func windowDidChangeOcclusionState(_ notification: Notification) {
         permissionMonitor.setActive(window.isVisible && window.occlusionState.contains(.visible))
     }
+
+    /// Another display may be shorter than the page, or tall enough again.
+    func windowDidChangeScreen(_ notification: Notification) { fitHeight() }
 
     /// Coming back from Terminal (after `claude auth login`) re-checks automatically.
     func windowDidBecomeKey(_ notification: Notification) {
@@ -275,9 +333,15 @@ final class OnboardingFlowState: ObservableObject {
         PermissionKind.allCases.contains { $0.isRequired && permissions.state($0) != .granted }
     }
 
+    /// The window was opened for a missing permission. It stays about that when the permission is granted: Start must not
+    /// ask for a ready AI then.
+    private var cameForPermissions = false
+
     var isPermissionsOnlyReturn: Bool {
-        settings.onboardingReturnsForPermissionsOnly(missingRequiredPermissions: missingRequiredPermissions)
+        settings.onboardingReturnsForPermissionsOnly(missingRequiredPermissions: missingRequiredPermissions || cameForPermissions)
     }
+
+    func windowWillOpen() { cameForPermissions = missingRequiredPermissions }
 
     var codexDisplay: CodexAccountDisplay {
         codexStatus.map(CodexAccountDisplay.status) ?? .notChecked
@@ -639,6 +703,12 @@ final class OnboardingFlowState: ObservableObject {
                 return false
             }
             if refuseWhileActivationBusy() { return false }
+            // A model id typed but not taken with "Use": the one before it would be activated in its place.
+            guard providerState.presetID != preset.id
+                    || providerState.customModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                saveError = L10n.tr("onboarding.ai.model_not_used")
+                return false
+            }
             // Before anything is written: an address typed but not in the draft yet, or another service, would
             // save the previous configuration under what the screen shows.
             guard draftMatchesEditor(preset) else {
@@ -764,59 +834,41 @@ final class OnboardingFlowState: ObservableObject {
 
 private struct OnboardingView: View {
     @ObservedObject var flow: OnboardingFlowState
-    @ObservedObject var settings: AppSettings
-    @ObservedObject var draftSettings: AppSettings
-    @ObservedObject var keys: APIKeyStore
-    @ObservedObject var permissions: UIPermissionMonitor
-    @ObservedObject var claude: UIClaudeStatusModel
-    @ObservedObject var providerState: UIProviderSetupState
+    let settings: AppSettings
+    let draftSettings: AppSettings
+    let keys: APIKeyStore
+    let permissions: UIPermissionMonitor
+    let claude: UIClaudeStatusModel
+    let providerState: UIProviderSetupState
     let hotKeyName: String
-    let onHeightChange: (CGFloat) -> Void
+    @ObservedObject var pager: OnboardingPager
     @State private var isDiscardDialogPresented = false
     @ObservedObject private var l10n = AppLocalization.shared
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    header
-                        .padding(.top, 32)
-                        .padding(.bottom, 22)
-                    VStack(alignment: .leading, spacing: 0) {
-                        OnboardingStep(number: 1, title: step1Title,
-                                       state: flow.aiState, isBusy: flow.selectedProviderTag == AppSettings.claudeProviderID && claude.isChecking) {
-                            aiStepContent
-                        }
-                        Divider().overlay(SettingsTheme.hairline).padding(.leading, 44)
-                        permissionStep(number: 2, kinds: [.screenRecording], title: l10n.tr("onboarding.step2.title")) {
-                            Text(l10n.tr("onboarding.step2.detail"))
-                        }
-                        Divider().overlay(SettingsTheme.hairline).padding(.leading, 44)
-                        permissionStep(number: 3, kinds: [.accessibility], title: l10n.tr("onboarding.step3.title")) {
-                            Text(PermissionKind.accessibility.purpose)
-                        }
-                        Divider().overlay(SettingsTheme.hairline).padding(.leading, 44)
-                        permissionStep(number: 4, kinds: [.microphone, .speechRecognition],
-                                       title: l10n.tr("onboarding.step4.title"), optional: true) {
-                            Text(l10n.tr("onboarding.step4.detail"))
-                        }
-                    }
-                    .padding(.horizontal, 4)
-                    .background(SettingsCardBackground(cornerRadius: 12))
+        VStack(spacing: 0) {
+            ZStack(alignment: .top) {
+                OnboardingPageSlot(page: .climate, pager: pager) {
+                    OnboardingClimatePage(settings: settings, isCurrent: pager.page == .climate)
                 }
-                .padding(.bottom, 16)
+                OnboardingPageSlot(page: .presence, pager: pager) {
+                    OnboardingPresencePage(settings: settings)
+                }
+                OnboardingPageSlot(page: .setup, pager: pager) {
+                    setup
+                }
             }
-            .scrollIndicators(.automatic)
-
-            Divider().overlay(SettingsTheme.hairline)
-            footer
-                .padding(.top, 14)
+            .frame(maxHeight: .infinity)
+            .clipped()
+            OnboardingFooter(pager: pager) {
+                OnboardingSetupActions(flow: flow, settings: settings, draftSettings: draftSettings, keys: keys, permissions: permissions,
+                                       claude: claude, providerState: providerState, pager: pager)
+            }
         }
-        .padding(.horizontal, 32)
-        .padding(.bottom, 22)
         .frame(width: 560)
-        .frame(minHeight: 620)
-        .background(SettingsTheme.canvas)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .ignoresSafeArea(.container, edges: .top)
+        .background(SettingsTheme.canvas.ignoresSafeArea())
         .background {
             Button(action: handleEscape) {
                 EmptyView()
@@ -829,17 +881,13 @@ private struct OnboardingView: View {
             .accessibilityHidden(true)
             .keyboardShortcut(.cancelAction)
         }
-        .background(GeometryReader { proxy in
-            Color.clear.preference(key: OnboardingHeightKey.self, value: proxy.size.height)
-        })
-        .onPreferenceChange(OnboardingHeightKey.self) { onHeightChange($0) }
-        .frame(maxHeight: .infinity, alignment: .top)
+        .background(OnboardingDraftSync(flow: flow, settings: settings, draftSettings: draftSettings))
+        .environmentObject(pager)
+        .followsLook()
         .onAppear {
             flow.onAppear()
             isDiscardDialogPresented = flow.pendingDiscardAction != nil
         }
-        .onChange(of: draftSettings.providerID) { _, _ in flow.resetProviderState() }
-        .onChange(of: settings.aiActivationState) { _, _ in flow.syncFromSettings() }
         .onChange(of: flow.pendingDiscardAction) { _, action in
             isDiscardDialogPresented = action != nil
         }
@@ -878,6 +926,172 @@ private struct OnboardingView: View {
             flow.cancelDiscard()
         } else {
             _ = flow.requestClose()
+        }
+    }
+
+    private var setup: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            OnboardingWelcome(settings: settings).padding(.bottom, 8)
+            OnboardingAIStep(flow: flow, settings: settings, draftSettings: draftSettings, keys: keys, permissions: permissions,
+                             claude: claude, providerState: providerState)
+                .background(SettingsCardBackground())
+            VStack(alignment: .leading, spacing: 0) {
+                OnboardingPermissionStep(number: 2, kinds: [.screenRecording], title: l10n.tr("onboarding.step2.title"),
+                                         detail: l10n.tr("onboarding.step2.detail"), permissions: permissions)
+                Divider().overlay(SettingsTheme.hairline).padding(.leading, 48).padding(.trailing, 14)
+                OnboardingPermissionStep(number: 3, kinds: [.accessibility], title: l10n.tr("onboarding.step3.title"),
+                                         detail: PermissionKind.accessibility.purpose, permissions: permissions)
+                Divider().overlay(SettingsTheme.hairline).padding(.leading, 48).padding(.trailing, 14)
+                OnboardingPermissionStep(number: 4, kinds: [.microphone, .speechRecognition], title: l10n.tr("onboarding.step4.title"),
+                                         detail: l10n.tr("onboarding.step4.detail"), optional: true, permissions: permissions)
+            }
+            .background(SettingsCardBackground())
+            Text(l10n.format("onboarding.footer.shortcut", hotKeyName))
+                .font(.system(size: 12))
+                .foregroundStyle(SettingsTheme.inkSecondary)
+                .frame(maxWidth: .infinity)
+                .padding(.top, 4)
+        }
+    }
+}
+
+/// Keeps the draft in step with the choices, without redrawing the pages for every change of the settings.
+private struct OnboardingDraftSync: View {
+    let flow: OnboardingFlowState
+    @ObservedObject var settings: AppSettings
+    @ObservedObject var draftSettings: AppSettings
+
+    var body: some View {
+        Color.clear
+            .onChange(of: draftSettings.providerID) { _, _ in flow.resetProviderState() }
+            .onChange(of: settings.aiActivationState) { _, _ in flow.syncFromSettings() }
+    }
+}
+
+/// The step on the left, the ways on the right. On the setup page `finish` takes the place of Skip and Next.
+struct OnboardingFooter<Finish: View>: View {
+    @ObservedObject var pager: OnboardingPager
+    @ViewBuilder let finish: Finish
+    @ObservedObject private var l10n = AppLocalization.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            Text(l10n.format("onboarding.look.step", String(pager.page.rawValue + 1), String(OnboardingPage.allCases.count)))
+                .font(.system(size: 12.5).monospacedDigit())
+                .foregroundStyle(SettingsTheme.inkSecondary)
+                .contentTransition(.opacity)
+            Spacer(minLength: 0)
+            if pager.page != .climate {
+                Button(l10n.tr("onboarding.look.back")) { pager.back() }
+                    .buttonStyle(.borderless)
+                    .transition(.opacity)
+            }
+            if pager.page == .setup {
+                finish.transition(.opacity)
+            } else {
+                Button(l10n.tr("onboarding.look.skip")) { pager.skip() }
+                    .buttonStyle(.borderless)
+                    .transition(.opacity)
+                Button { pager.next() } label: {
+                    Text(l10n.tr("onboarding.look.next")).frame(minWidth: 64)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Color.uiAccent)
+                .controlSize(.large)
+                .keyboardShortcut(.defaultAction)
+                .transition(.opacity)
+            }
+        }
+        .animation(.easeOut(duration: 0.18), value: pager.page)
+        .padding(.horizontal, 28)
+        .frame(height: OnboardingFooterBar.height)
+        .overlay(alignment: .top) { Rectangle().fill(SettingsTheme.hairline).frame(height: 1) }
+    }
+}
+
+enum OnboardingFooterBar {
+    static let height: CGFloat = 66
+}
+
+/// Continue anyway and Start, with their rules.
+private struct OnboardingSetupActions: View {
+    @ObservedObject var flow: OnboardingFlowState
+    @ObservedObject var settings: AppSettings
+    @ObservedObject var draftSettings: AppSettings
+    @ObservedObject var keys: APIKeyStore
+    @ObservedObject var permissions: UIPermissionMonitor
+    @ObservedObject var claude: UIClaudeStatusModel
+    @ObservedObject var providerState: UIProviderSetupState
+    let pager: OnboardingPager
+    @ObservedObject private var l10n = AppLocalization.shared
+
+    var body: some View {
+        let _ = OnboardingRedraws.count()
+        if !settings.isAISkipped && !flow.isPermissionsOnlyReturn {
+            Button(l10n.tr("onboarding.footer.continue_anyway")) {
+                if pager.acceptsFinish(NSApp.currentEvent) { flow.continueAnyway() }
+            }
+            .buttonStyle(.borderless)
+            .disabled(!flow.canContinueAnyway)
+        }
+        Button(action: {
+            if pager.acceptsFinish(NSApp.currentEvent) { flow.start() }
+        }) {
+            Text(l10n.tr("onboarding.footer.start")).frame(minWidth: 64)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(Color.uiAccent)
+        .controlSize(.large)
+        .disabled(!flow.canStart)
+    }
+}
+
+/// How many times the parts of the setup page were evaluated, for tests.
+enum OnboardingRedraws {
+    nonisolated(unsafe) static var total = 0
+    static func count() { total += 1 }
+}
+
+private struct OnboardingWelcome: View {
+    @ObservedObject var settings: AppSettings
+    @ObservedObject private var l10n = AppLocalization.shared
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 16) {
+            OrbView(style: settings.appearance, size: 52)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(l10n.tr("onboarding.window_title"))
+                    .font(.system(size: 21, weight: .semibold))
+                    .tracking(-0.2)
+                    .foregroundStyle(SettingsTheme.ink)
+                    .modifier(OnboardingSpokenTitle(page: .setup))
+                Text(l10n.tr("onboarding.header_subtitle"))
+                    .font(.system(size: 13))
+                    .foregroundStyle(SettingsTheme.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.leading, 2)
+    }
+}
+
+/// Step 1: the AI provider, with its draft.
+private struct OnboardingAIStep: View {
+    @ObservedObject var flow: OnboardingFlowState
+    @ObservedObject var settings: AppSettings
+    @ObservedObject var draftSettings: AppSettings
+    @ObservedObject var keys: APIKeyStore
+    @ObservedObject var permissions: UIPermissionMonitor
+    @ObservedObject var claude: UIClaudeStatusModel
+    @ObservedObject var providerState: UIProviderSetupState
+    @ObservedObject private var l10n = AppLocalization.shared
+
+    var body: some View {
+        let _ = OnboardingRedraws.count()
+        OnboardingStep(number: 1, title: step1Title,
+                       state: flow.aiState, isBusy: flow.selectedProviderTag == AppSettings.claudeProviderID && claude.isChecking) {
+            aiStepContent
         }
     }
 
@@ -948,7 +1162,7 @@ private struct OnboardingView: View {
                         ForEach(ModelPreset.all) { Text($0.localizedTitle).tag($0.id) }
                     }
                     .labelsHidden()
-                    .frame(maxWidth: 280, alignment: .leading)
+                    .fixedSize()
                     .accessibilityLabel(l10n.tr("voice.model.a11y"))
 
                     Button(l10n.tr("onboarding.ai.skip")) {
@@ -975,9 +1189,10 @@ private struct OnboardingView: View {
                                         state: providerState, compact: true,
                                         onUseOpenAIAPI: { flow.selectProvider(ModelPreset.openai.id) })
                         Text(draftSettings.privacyNote(for: preset))
-                            .font(.system(size: 11))
-                            .foregroundStyle(.tertiary)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(SettingsTheme.inkSecondary)
                             .fixedSize(horizontal: false, vertical: true)
+                            .padding(.top, 2)
                         if flow.offersUseModel {
                             Button(l10n.tr("onboarding.ai.use_model")) {
                                 _ = flow.commitDraftAndActivateAI()
@@ -997,21 +1212,6 @@ private struct OnboardingView: View {
                         .accessibilityLabel(saveError)
                 }
             }
-        }
-    }
-
-    private var header: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Image(systemName: "cursorarrow.rays")
-                .font(.system(size: 30, weight: .regular))
-                .foregroundStyle(Color.uiAccent)
-                .accessibilityHidden(true)
-            Text(l10n.tr("onboarding.window_title"))
-                .font(.system(size: 24, weight: .semibold))
-            Text(l10n.tr("onboarding.header_subtitle"))
-                .font(.system(size: 13.5))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -1040,16 +1240,25 @@ private struct OnboardingView: View {
             }
         }
     }
+}
 
-    private func permissionStep<Detail: View>(number: Int, kinds: [PermissionKind], title: String,
-                                              optional: Bool = false,
-                                              @ViewBuilder detail: () -> Detail) -> some View {
+/// A macOS permission. Only its own row is drawn again when it is granted.
+private struct OnboardingPermissionStep: View {
+    let number: Int
+    let kinds: [PermissionKind]
+    let title: String
+    let detail: String
+    var optional = false
+    @ObservedObject var permissions: UIPermissionMonitor
+    @ObservedObject private var l10n = AppLocalization.shared
+
+    var body: some View {
+        let _ = OnboardingRedraws.count()
         let state = PermissionState.uiCombined(kinds.map(permissions.state))
         let requesting = kinds.contains { permissions.requesting.contains($0) }
-        let detailView = detail()
-        return OnboardingStep(number: number, title: title, optional: optional, state: state, isBusy: requesting) {
+        OnboardingStep(number: number, title: title, optional: optional, state: state, isBusy: requesting) {
             VStack(alignment: .leading, spacing: 8) {
-                detailView
+                Text(detail)
                 if state != .granted {
                     HStack(spacing: 10) {
                         Button(l10n.tr("onboarding.grant")) { permissions.requestInOrder(kinds) }
@@ -1060,41 +1269,11 @@ private struct OnboardingView: View {
                         }
                         .buttonStyle(.link)
                     }
+                    .transition(.opacity)
                 }
             }
         }
     }
-
-    private var footer: some View {
-        HStack(alignment: .center, spacing: 12) {
-            Text(l10n.format("onboarding.footer.shortcut", hotKeyName))
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-            Spacer()
-            if !settings.isAISkipped && !flow.isPermissionsOnlyReturn {
-                Button(l10n.tr("onboarding.footer.continue_anyway")) {
-                    flow.continueAnyway()
-                }
-                .buttonStyle(.borderless)
-                .disabled(!flow.canContinueAnyway)
-            }
-            Button(action: {
-                flow.start()
-            }) {
-                Text(l10n.tr("onboarding.footer.start")).frame(minWidth: 64)
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(Color.uiAccent)
-            .controlSize(.large)
-            .disabled(!flow.canStart)
-        }
-    }
-}
-
-/// The onboarding content's ideal height, so the window can fit it.
-private struct OnboardingHeightKey: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
 }
 
 /// One numbered checklist row with a live status icon.
@@ -1106,6 +1285,7 @@ private struct OnboardingStep<Detail: View>: View {
     let isBusy: Bool
     @ViewBuilder let detail: () -> Detail
     @ObservedObject private var l10n = AppLocalization.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
@@ -1114,6 +1294,7 @@ private struct OnboardingStep<Detail: View>: View {
                     ProgressView().controlSize(.small)
                 } else if state == .granted {
                     UIStateIcon(state: .granted)
+                        .transition(reduceMotion ? .opacity : .scale(scale: 0.3).combined(with: .opacity))
                 } else {
                     Text("\(number)")
                         .font(.system(size: 12, weight: .semibold).monospacedDigit())
@@ -1123,6 +1304,7 @@ private struct OnboardingStep<Detail: View>: View {
                 }
             }
             .frame(width: 22, height: 20)
+            .animation(reduceMotion ? .easeOut(duration: 0.18) : .spring(response: 0.36, dampingFraction: 0.56), value: state)
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
                     Text(title).font(.system(size: 13.5, weight: .semibold))
@@ -1136,8 +1318,8 @@ private struct OnboardingStep<Detail: View>: View {
             }
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 14)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 13)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(l10n.format("onboarding.step.a11y", String(number), title, l10n.tr(state == .granted ? "onboarding.step.done" : "onboarding.step.not_done")))
     }

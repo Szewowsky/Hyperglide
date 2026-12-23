@@ -113,6 +113,7 @@ struct CommandPanelView: View {
         .frame(maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: model.displayAnchor.alignment)
         .coordinateSpace(name: CommandBarPointer.space)
         .environmentObject(pointer)
+        .followsLook()
         .environment(\.colorScheme, .dark)
         .environment(\.commandBarAnimates, model.isOnScreen)
     }
@@ -494,7 +495,7 @@ private struct CommandBarGlyph: View {
             case .arc:
                 CommandBarArc()
             case .hand:
-                Image(systemName: "hand.raised.fill").font(.system(size: 12)).foregroundStyle(Color.uiAccent)
+                Image(systemName: "hand.raised.fill").font(.system(size: 12)).foregroundStyle(Color.uiNotice)
             case .check:
                 Image(systemName: "checkmark.circle.fill").font(.system(size: 14)).foregroundStyle(Color.uiAccent)
             case .stopped:
@@ -834,14 +835,13 @@ private struct CommandBarButtonStyle: ButtonStyle {
     let prominent: Bool
     var hovered = false
     @Environment(\.isEnabled) private var isEnabled
-    private static let prominentText = Color(nsColor: OverlayDrawing.legibleTextColor(on: Brand.accent))
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.system(size: 13, weight: prominent ? .semibold : .medium))
             .padding(.horizontal, 12)
             .frame(height: 28)
-            .foregroundStyle(!isEnabled ? Color.secondary : (prominent ? Self.prominentText : Color.primary))
+            .foregroundStyle(!isEnabled ? Color.secondary : (prominent ? Color.uiOnAccent : Color.primary))
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(!isEnabled ? Color.primary.opacity(0.05) : (prominent ? Color.uiAccent : Color.primary.opacity(hovered ? 0.13 : 0.07)))
@@ -959,7 +959,8 @@ private struct CommandBarSheet: View {
                             }
                             .padding(.horizontal, 18)
                             .frame(height: 34)
-                            CommandBarReply(message: message, isClip: model.outcome == .described)
+                            CommandBarReply(message: message, isClip: model.outcome == .described,
+                                            isStreaming: model.isWritingReply && message.id == model.latestReply?.id)
                                 .padding(.bottom, CommandPanelView.sheetBottom)
                         }
                         .background(Color(white: 0.095), in: RoundedRectangle(cornerRadius: 17))
@@ -969,7 +970,8 @@ private struct CommandBarSheet: View {
                     if model.latestReply != nil || (model.surface == .finished && model.setupHint != nil && model.checkingModelID == nil) {
                         VStack(alignment: .leading, spacing: CommandPanelView.sheetSpacing) {
                             if let reply = model.latestReply {
-                                CommandBarReply(message: reply, isClip: model.outcome == .described)
+                                CommandBarReply(message: reply, isClip: model.outcome == .described,
+                                                isStreaming: model.isWritingReply)
                             }
                             if model.surface == .finished, model.checkingModelID == nil, let hint = model.setupHint {
                                 CommandBarHint(text: hint, actionTitle: model.setupHintActionTitle,
@@ -1030,7 +1032,7 @@ private struct CommandBarHint: View {
                     .frame(width: CommandPanelView.glyphWidth)
                     .padding(.leading, CommandPanelView.leadingPadding)
                     .padding(.trailing, CommandPanelView.glyphGap)
-                Text(CommandPanelCommandText.attributed(text, baseSize: 12.5))
+                Text(CommandPanelCommandText.attributed(text, baseSize: 12.5, cached: true))
                     .font(.system(size: 12.5))
                     .foregroundStyle(.secondary)
                     .lineSpacing(2)
@@ -1084,11 +1086,12 @@ struct CommandBarCopyReply: View {
 private struct CommandBarReply: View {
     let message: CommandPanelModel.Message
     let isClip: Bool
+    var isStreaming = false
 
     var body: some View {
         CommandBarFadingScroll(maxHeight: CommandPanelView.replyMaxHeight, fade: 16, pinnedID: nil) {
             let body = isClip && message.text.hasPrefix("Astra: ") ? String(message.text.dropFirst(7)) : message.text
-            Text(CommandPanelCommandText.attributed(body, baseSize: 15))
+            Text(CommandPanelCommandText.attributed(body, baseSize: 15, cached: !isStreaming))
                 .font(.system(size: 15))
                 .foregroundStyle(.primary)
                 .lineSpacing(4)
@@ -1131,6 +1134,7 @@ private struct CommandBarHistory: View {
     var body: some View {
         let messages = model.shownMessages
         let newestErrorID = model.newestError?.id
+        let streamingID = model.isWritingReply ? messages.last?.id : nil
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Text(l10n.tr("bar.history.title"))
@@ -1147,11 +1151,14 @@ private struct CommandBarHistory: View {
                     ForEach(Array(messages.enumerated()), id: \.element.id) { index, message in
                         CommandBarHistoryItem(
                             message: message,
+                            isStreaming: message.id == streamingID,
+                            l10nRevision: l10n.revision,
                             actions: message.id == newestErrorID
                                 ? CommandBarErrorActions(retryInstruction: model.retryInstruction,
                                                          retryEnabled: model.checkingModelID == nil,
                                                          onRetry: { model.onRetry() }, onSettings: { model.onSettings() })
                                 : nil)
+                            .equatable()
                             .padding(.top, index == 0 ? 0 : Self.spacing(after: messages[index - 1], before: message))
                             .id(message.id)
                     }
@@ -1167,27 +1174,35 @@ private struct CommandBarHistory: View {
 }
 
 /// Buttons on the newest error: run the task again, or open Settings (or the matching repair) to fix the provider.
-private struct CommandBarErrorActions {
+private struct CommandBarErrorActions: Equatable {
     let retryInstruction: String?
     let retryEnabled: Bool
     var settingsTitle: String? = nil
     var settingsHintKey: String? = nil
     let onRetry: () -> Void
     let onSettings: () -> Void
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.retryInstruction == rhs.retryInstruction
+            && lhs.retryEnabled == rhs.retryEnabled
+            && lhs.settingsTitle == rhs.settingsTitle
+            && lhs.settingsHintKey == rhs.settingsHintKey
+    }
 }
 
-private struct CommandBarHistoryItem: View {
+private struct CommandBarHistoryItem: View, Equatable {
     let message: CommandPanelModel.Message
+    let isStreaming: Bool
+    let l10nRevision: UInt64
     let actions: CommandBarErrorActions?
-    @ObservedObject private var l10n = AppLocalization.shared
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
             Group {
                 switch message.role {
-                case .user: Text(l10n.tr(message.isSteer ? "bar.message.you_steer" : "bar.message.you")).foregroundStyle(.secondary)
+                case .user: Text(L10n.tr(message.isSteer ? "bar.message.you_steer" : "bar.message.you")).foregroundStyle(.secondary)
                 case .agent: Text("Hyperglide").foregroundStyle(Color.uiAccent)
-                case .error: Text(l10n.tr("bar.message.error")).foregroundStyle(Color.red)
+                case .error: Text(L10n.tr("bar.message.error")).foregroundStyle(Color.red)
                 }
             }
             .font(.system(size: 12, weight: .semibold))
@@ -1213,12 +1228,12 @@ private struct CommandBarHistoryItem: View {
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(.secondary)
         case .agent:
-            Text(CommandPanelCommandText.attributed(message.text, baseSize: 14))
+            Text(CommandPanelCommandText.attributed(message.text, baseSize: 14, cached: !isStreaming))
                 .font(.system(size: 14))
                 .foregroundStyle(.primary)
                 .lineSpacing(3)
         case .error:
-            Text(CommandPanelCommandText.attributed(message.text, baseSize: 13))
+            Text(CommandPanelCommandText.attributed(message.text, baseSize: 13, cached: !isStreaming))
                 .font(.system(size: 13))
                 .foregroundStyle(.primary)
                 .lineSpacing(2)
@@ -1268,7 +1283,7 @@ private struct CommandBarErrorBody: View {
     var body: some View {
         let repair = repairAction
         VStack(alignment: .leading, spacing: 0) {
-            Text(CommandPanelCommandText.attributed(message.text, baseSize: 13))
+            Text(CommandPanelCommandText.attributed(message.text, baseSize: 13, cached: true))
                 .font(.system(size: 13))
                 .foregroundStyle(.primary)
                 .lineSpacing(2)
@@ -1406,11 +1421,11 @@ private struct CommandBarConfirm: View {
             Text(l10n.tr("bar.confirm.one_time_badge"))
                 .font(.system(size: 11, weight: .semibold))
         }
-        .foregroundStyle(Color.uiAccent)
+        .foregroundStyle(Color.uiNotice)
         .padding(.horizontal, 7)
         .padding(.vertical, 3)
-        .background(Color.uiAccent.opacity(0.15), in: Capsule())
-        .overlay(Capsule().strokeBorder(Color.uiAccent.opacity(0.35), lineWidth: 0.6))
+        .background(Color.uiNotice.opacity(0.15), in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.uiNotice.opacity(0.35), lineWidth: 0.6))
         .accessibilityElement(children: .combine)
     }
 
@@ -1563,11 +1578,11 @@ private struct CommandBarAppleSpeechConsentCard: View {
     private var recipientBadge: some View {
         Text(l10n.tr("speech.consent.recipient_badge"))
             .font(.system(size: 11, weight: .semibold))
-            .foregroundStyle(Color.uiAccent)
+            .foregroundStyle(Color.uiNotice)
             .padding(.horizontal, 7)
             .padding(.vertical, 3)
-            .background(Color.uiAccent.opacity(0.15), in: Capsule())
-            .overlay(Capsule().strokeBorder(Color.uiAccent.opacity(0.35), lineWidth: 0.6))
+            .background(Color.uiNotice.opacity(0.15), in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.uiNotice.opacity(0.35), lineWidth: 0.6))
     }
 
     private var localOnlyButton: some View {
@@ -1595,13 +1610,24 @@ private struct CommandBarAppleSpeechConsentCard: View {
 /// A scroll area that grows with its content up to `maxHeight`, fades edges with more to read, and
 /// optionally stays pinned to the newest item.
 struct CommandBarFadingScroll<Content: View>: View {
+    struct Edges: Equatable {
+        var top = false
+        var bottom = false
+    }
+
     let maxHeight: CGFloat
     let fade: CGFloat
     let pinnedID: UUID?
     @ViewBuilder let content: () -> Content
     @State private var contentHeight: CGFloat = 0
-    @State private var offset: CGFloat = 0
+    @State private var showTopFade = false
+    @State private var showBottomFade = false
     private let space = "commandBarScroll"
+
+    static func edges(offset: CGFloat, contentHeight: CGFloat, maxHeight: CGFloat) -> Edges {
+        guard contentHeight > maxHeight else { return Edges() }
+        return Edges(top: offset < -0.5, bottom: contentHeight + offset > maxHeight + 0.5)
+    }
 
     var body: some View {
         let overflows = contentHeight > maxHeight
@@ -1612,7 +1638,15 @@ struct CommandBarFadingScroll<Content: View>: View {
                     // Measured directly: a preference key from inside the scroll view never arrived in this panel,
                     // which left the conversation 1 pt tall (messages, errors included, cut off to a sliver).
                     .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { contentHeight = $0 }
-                    .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .named(space)).minY }) { offset = $0 }
+                    // Store only edge booleans so scrolling inside the middle rebuilds nothing.
+                    .onGeometryChange(for: Edges.self, of: { proxy in
+                        Self.edges(offset: proxy.frame(in: .named(space)).minY,
+                                   contentHeight: proxy.size.height,
+                                   maxHeight: maxHeight)
+                    }) { edges in
+                        if showTopFade != edges.top { showTopFade = edges.top }
+                        if showBottomFade != edges.bottom { showBottomFade = edges.bottom }
+                    }
             }
             .coordinateSpace(name: space)
             .scrollIndicators(overflows ? .automatic : .never)
@@ -1620,12 +1654,12 @@ struct CommandBarFadingScroll<Content: View>: View {
             .frame(height: min(max(contentHeight, 1), maxHeight))
             .mask {
                 VStack(spacing: 0) {
-                    if overflows && offset < -0.5 {
+                    if overflows && showTopFade {
                         LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
                             .frame(height: fade)
                     }
                     Color.black
-                    if overflows && contentHeight + offset > maxHeight + 0.5 {
+                    if overflows && showBottomFade {
                         LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
                             .frame(height: fade)
                     }

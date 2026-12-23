@@ -5,7 +5,8 @@ import Foundation
 /// anything outward-facing or destructive, and when that line is missing the agent loop asks the
 /// user itself. Covers clicking a Send / Delete / Publish / Buy-style button (English and Polish)
 /// or a button that accepts a warning dialog, ⌘Return / ⌃Return (send or submit in most apps),
-/// ⇧⌘D in Mail, and Return or a `\n` in a messaging app, where Return sends. Right before a Return,
+/// ⇧⌘D in Mail, and Return or a `\n` in a messaging app, where Return sends. The executor adds Return in a
+/// web chat (`KnownApps.isBrowserChat`), because the page's address is only read live. Right before a Return,
 /// Space, shortcut, click, drag, type, set or open, the executor checks the live target and
 /// significant fields (`LiveKeyCheck`, `ConsentGuard`).
 ///
@@ -50,8 +51,12 @@ public enum RiskGate {
             return nil
 
         case let .drag(_, to):
-            guard let screen, let element = element(at: to, in: screen, roles: nil),
-                  isTrash(element.label) else { return nil }
+            guard let screen else { return nil }
+            // Releasing the mouse on a button it was pressed on, or on a menu item, activates it.
+            if let label = element(at: to, in: screen).flatMap(riskyLabel), !isTrash(label) {
+                return RiskQuestion(text: L10n.format("risk.click_label", label, screen.appName), waiverWords: [])
+            }
+            guard let element = element(at: to, in: screen, roles: nil), isTrash(element.label) else { return nil }
             return RiskQuestion(text: L10n.format("risk.drag_trash", ObservationFormatter.clean(element.label, max: 40), screen.appName),
                                 waiverWords: [])
 
@@ -113,16 +118,21 @@ public enum RiskGate {
     }
 
     /// Classifies a shortcut that sends, submits, deletes, quits, locks or logs out regardless of focus.
-    public static func riskyShortcutOperation(_ combo: KeyCombo, bundleID: String?, appName: String?) -> ConsentOperation? {
+    /// `inBrowserChat`: the keys go to a web chat (`KnownApps.isBrowserChat`).
+    public static func riskyShortcutOperation(_ combo: KeyCombo, bundleID: String?, appName: String?,
+                                              inBrowserChat: Bool = false) -> ConsentOperation? {
         let modifiers = Set(combo.modifiers)
         if combo.key == "return" || combo.key == "keypadenter" {
             if modifiers.contains(.command) || modifiers.contains(.control) {
                 return .send
             }
-            if modifiers.isDisjoint(with: [.shift, .option]), isMessagingApp(bundleID: bundleID, appName: appName) {
+            if isTerminal(bundleID: bundleID) { return .shortcut }
+            if modifiers.isDisjoint(with: [.shift, .option]),
+               inBrowserChat || isMessagingApp(bundleID: bundleID, appName: appName) {
                 return .send
             }
         }
+        if runsTerminalLine(combo, bundleID: bundleID) { return .shortcut }
         if isMailApp(bundleID: bundleID, appName: appName),
            combo.key == "d", modifiers == [.command, .shift] {
             return .send
@@ -226,6 +236,24 @@ public enum RiskGate {
         ["anuluj", "subskrypcje"], ["uniewaznij"], ["usun", "na", "stale"], ["nadpisz"],
     ]
 
+    /// Beginnings that mean something else in a longer label: "Reply to Anna's message from Monday" only opens a field to
+    /// write in. Longer beginnings, such as "Place your order", stay what they are.
+    private static let ambiguousInLongLabels: Set<[String]> = [["reply"], ["forward"], ["odpowiedz"], ["odpisz"], ["place"], ["post"]]
+    private static let paymentWords: Set<String> = ["pay", "payment", "order", "cart", "basket", "card", "purchase", "buy"]
+
+    private static func isRiskyLongLabel(_ words: [String]) -> Bool {
+        guard words.count <= 12 else { return false }
+        // "Check out our latest product updates" sells nothing.
+        if words.starts(with: ["check", "out"]), paymentWords.isDisjoint(with: words) { return false }
+        return riskyPhrases.contains { !ambiguousInLongLabels.contains($0) && words.starts(with: $0) }
+    }
+
+    /// Buttons that run code nobody has looked at. "Run" alone is a workout or a report, too.
+    private static let runPhrases: [[String]] = [
+        ["run", "script"], ["run", "this", "script"], ["execute", "script"], ["run", "command"], ["execute", "command"],
+        ["uruchom", "skrypt"], ["uruchom", "ten", "skrypt"], ["wykonaj", "skrypt"], ["uruchom", "polecenie"], ["wykonaj", "polecenie"],
+    ]
+
     /// Label beginnings (whole words, diacritic-folded) of buttons that send, publish, pay or delete.
     private static let riskyPhrases: [[String]] = sendPhrases + publishPhrases + paymentPhrases + deletePhrases
 
@@ -254,8 +282,12 @@ public enum RiskGate {
     public static func riskyLabel(_ element: UIElementInfo) -> String? {
         guard committingRoles.contains(element.role), !element.isTextInput else { return nil }
         let words = words(element.label)
-        // Short labels only: a long link text that merely mentions "delete" is not a Delete button.
-        guard !words.isEmpty, words.count <= 5, riskyPhrases.contains(where: { words.starts(with: $0) }) else { return nil }
+        // Short labels only: a long link text that merely mentions "delete" is not a Delete button. A real button may say
+        // more about what it deletes or pays: "Delete all messages in this conversation".
+        let isButton = element.role != "AXLink"
+        guard !words.isEmpty, words.count <= 5 && riskyPhrases.contains(where: { words.starts(with: $0) })
+                || isButton && isRiskyLongLabel(words)
+                || isButton && runPhrases.contains(where: { words.starts(with: $0) }) else { return nil }
         return ObservationFormatter.clean(element.label, max: 40)
     }
 
@@ -384,6 +416,32 @@ public enum RiskGate {
         return nil
     }
 
+    // MARK: Terminals (Return runs)
+
+    /// A list of dangerous commands can't be complete (`/bin/rm`, `find -delete`, a script, a line typed in
+    /// pieces), so in a terminal every key that runs the line asks, whatever was typed.
+    public static func isTerminal(bundleID: String?) -> Bool {
+        bundleID.map(KnownApps.terminalBundleIDs.contains) ?? false
+    }
+
+    /// Return with any modifiers, and the control characters a shell reads as Return.
+    public static func runsTerminalLine(_ combo: KeyCombo, bundleID: String?) -> Bool {
+        guard isTerminal(bundleID: bundleID) else { return false }
+        if combo.key == "return" || combo.key == "keypadenter" { return true }
+        return combo.modifiers.contains(.control) && ["j", "m", "o"].contains(combo.key)
+    }
+
+    /// C0, DEL and C1 characters other than a tab and the plain line breaks. In a terminal they act as keys (ESC, ⌃C, ⌃O).
+    public static func hasControlCharacters(_ text: String) -> Bool {
+        let allowed: Set<Unicode.Scalar> = ["\t", "\n", "\r"]
+        return text.unicodeScalars.contains { $0.properties.generalCategory == .control && !allowed.contains($0) }
+    }
+
+    // MARK: Drags that open a menu
+
+    /// Pressing one of these opens a menu, and letting go on an item chooses it.
+    public static let menuOpenerRoles: Set<String> = ["AXMenuBarItem", "AXMenuButton", "AXPopUpButton"]
+
     // MARK: Messaging apps (Return sends)
 
     private static let messagingBundleIDs: Set<String> = [
@@ -402,6 +460,11 @@ public enum RiskGate {
         if let bundleID, messagingBundleIDs.contains(bundleID) { return true }
         guard let appName else { return false }
         return messagingAppNames.contains(normalizedAppName(appName))
+    }
+
+    /// Whether `combo` is a Return that would send in a chat; ⇧Return and ⌥Return add a line break.
+    public static func returnSendsInChat(_ combo: KeyCombo) -> Bool {
+        riskyShortcutOperation(combo, bundleID: nil, appName: nil, inBrowserChat: true) == .send
     }
 
     public static func isMessagingApp(screen: ScreenObservation?, openedApp: String?) -> Bool {
@@ -502,6 +565,12 @@ public enum LiveKeyCheck {
             self.defaultButton = defaultButton
             self.containerText = containerText
         }
+    }
+
+    /// Of the texts around the keys, the one that warns. Each is judged on its own: joined, a long window would push a
+    /// dialog's warning past the length that is looked at.
+    public static func decisiveText(_ texts: [String]) -> String? {
+        texts.first { RiskGate.warning(in: $0) != nil } ?? texts.first
     }
 
     /// A question for the user before the key, and which approvals already cover it.

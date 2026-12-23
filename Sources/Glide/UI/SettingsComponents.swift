@@ -2,17 +2,22 @@ import AppKit
 import SwiftUI
 import GlideCore
 
-/// Fixed graphite palette: the Settings window is always dark (see `SettingsWindowController`).
+/// Graphite palette with a hint of the look's color: the Settings window is always dark (see `SettingsWindowController`).
 enum SettingsTheme {
     /// Window and detail pane, near-black graphite.
-    static let nsCanvas = NSColor(srgbRed: 0.055, green: 0.059, blue: 0.067, alpha: 1)
-    static let canvas = Color(nsColor: nsCanvas)
+    static let canvas = Color(LookSurface.canvas)
+    /// The canvas for a window's background. `followsLook()` renews it when the look changes.
+    static var nsCanvas: NSColor {
+        NSColor(name: canvasName) { _ in NSColor(LookSurface.canvas.color(in: AppearanceStore.current)) }
+    }
+    static func isCanvas(_ color: NSColor) -> Bool { color.type == .catalog && color.colorNameComponent == canvasName }
+    private static let canvasName = "HyperglideCanvas"
     /// Sidebar, one step lighter than the canvas.
-    static let sidebar = Color(red: 0.074, green: 0.078, blue: 0.088)
+    static let sidebar = Color(LookSurface.sidebar)
     /// Cards and grouped rows.
-    static let card = Color(red: 0.098, green: 0.102, blue: 0.114)
+    static let card = Color(LookSurface.card)
     /// Floating surfaces (toasts).
-    static let elevated = Color(red: 0.14, green: 0.145, blue: 0.16)
+    static let elevated = Color(LookSurface.elevated)
     static let hairline = Color.white.opacity(0.07)
     static let rowActive = Color.white.opacity(0.075)
     static let rowHover = Color.white.opacity(0.04)

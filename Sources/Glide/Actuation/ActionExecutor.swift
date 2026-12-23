@@ -41,7 +41,8 @@ final class ActionExecutor: ActionExecuting {
 
     var isPaused = false {
         didSet {
-            if !isPaused { resumePauseWaiters() }
+            // The user has taken over and may have edited a terminal line.
+            if isPaused { forgetTerminalLines() } else { resumePauseWaiters() }
         }
     }
 
@@ -126,6 +127,36 @@ final class ActionExecutor: ActionExecuting {
     /// The running action has already sent some text, to say so when it stops halfway.
     private var hasSentText = false
 
+    /// What a key or a piece of text was judged by. `confirmPlace` looks at it again right before the event.
+    private struct KeyPlace {
+        var app: (pid: Int32, name: String, bundleID: String?)?
+        /// Read only in a terminal, and in a browser for what may send a message. Elsewhere the app is enough.
+        var focus: ActuationAX.KeyFocus?
+
+        var isTerminal: Bool { RiskGate.isTerminal(bundleID: app?.bundleID) }
+        /// Nil outside a browser.
+        var page: FocusedPage.Kind? { focus?.page?.kind }
+    }
+
+    /// A key that may be pressed at `place`, and only there.
+    private struct JudgedKey {
+        var place: KeyPlace
+        var isRisky = false
+        /// The user's yes, still to be checked against the screen right before the key (`confirmApproval`).
+        var approval: ApprovedConsent?
+        /// The clipboard the user approved for a terminal.
+        var clipboard: ActuationClipboard?
+    }
+
+    /// What Hyperglide typed in one terminal since the last Return there. `text` is nil once something happened to the line that
+    /// it can't follow. Tabs and windows of one app differ by their element.
+    private struct TerminalLine {
+        let pid: Int32
+        let element: AXUIElement?
+        var text: String?
+    }
+    private var terminalLines: [TerminalLine] = []
+
     private static let logger = Logger(subsystem: "app.hyperglide", category: "executor")
     /// How long a single live-consent approval stays valid before it expires.
     static let approvalWindow: TimeInterval = 15
@@ -136,7 +167,11 @@ final class ActionExecutor: ActionExecuting {
 
     private static let clickSettle: Duration = .milliseconds(35)
     private static let keySettle: Duration = .milliseconds(15)
+    /// After a key that brings another app, window or tab forward, before the next key is judged.
+    private static let switchSettle: Duration = .milliseconds(250)
     private static let typeSettle: Duration = .milliseconds(10)
+    /// Before reading a web chat for a question: browsers report text typed just now a little later.
+    private static let chatSettle: Duration = .milliseconds(150)
     /// After the command panel gives keyboard focus back, before keys are posted.
     private static let focusSettle: Duration = .milliseconds(40)
     /// Around a pointer action whose target was under one of Glide's windows.
@@ -234,6 +269,7 @@ final class ActionExecutor: ActionExecuting {
 
     func taskEnded() {
         focusBeforeKey = nil
+        forgetTerminalLines() // the user may use the terminal before the next task
     }
 
     // MARK: - Queue
@@ -401,21 +437,34 @@ final class ActionExecutor: ActionExecuting {
             try announce(action, L10n.format("executor.activity.drag", phrase(for: from), phrase(for: to)))
             let start = try resolve(from)
             let end = try resolve(to)
-            let isRisky = await isRiskyDrag(to: end)
+            // Moving a slider or a window drops nothing, so what is under the end point doesn't matter.
+            let grip = try await refuseMenuDrag(from: start, target: from)
+            var dropsOnTrash = false
+            var release = ClickRisk()
+            var drop: DropLook?
+            if grip == nil {
+                dropsOnTrash = await isTrashDrop(end)
+                release = await liveClickRisk(for: end, originalTarget: to, button: .left)
+                drop = await lookAtDrop(end, target: to)
+            }
+            if drop?.risk == "trash" { dropsOnTrash = true }
+            let isRisky = dropsOnTrash || release.isRisky || drop?.isRisky == true
+            let landing = drop?.landing.flatMap { $0.info.label.isEmpty || drop?.risk == "menu" ? nil : $0 }
+            let landingOperation = landing.map { RiskGate.classifyOperation(label: $0.info.label) } ?? .drag
             var approved: ApprovedConsent?
             if ConsentGuard.shouldConfirm(action: action, isRisky: isRisky, confirmEveryChange: settings.confirmEveryChange) {
                 let targetID: Int?
                 if case let .element(id) = to { targetID = id } else { targetID = nil }
                 let request = ConsentCaptureRequest(
-                    operation: isRisky ? .delete : .drag,
-                    operationDetail: phrase(for: to),
+                    operation: dropsOnTrash ? .delete : (release.isRisky ? release.operation : landingOperation),
+                    operationDetail: landing.map { "“\($0.info.label.truncatedForDisplay(32))”" } ?? phrase(for: to),
                     rawOperationPayload: "drag:\(phrase(for: from))->\(phrase(for: to))",
                     isRisky: isRisky,
                     salt: ConsentGuard.newSalt(),
                     elementID: targetID,
-                    axElement: end.element?.axElement,
-                    point: end.element?.axElement == nil ? end.point : nil,
-                    allowMissingWindow: isRisky
+                    axElement: end.element?.axElement ?? landing?.element,
+                    point: end.element?.axElement == nil && landing == nil ? end.point : nil,
+                    allowMissingWindow: dropsOnTrash
                 )
                 approved = try await requestLiveConsent(request, generation: gen)
             }
@@ -425,9 +474,35 @@ final class ActionExecutor: ActionExecuting {
                 if let approved {
                     try await verifyLiveConsent(approved, generation: gen)
                 }
+                // Right before the button goes down: both ends are where they were, and still what they were.
+                let gripNow = try await refuseMenuDrag(from: start, target: from)
+                if let drop {
+                    try await confirmDrop(end, target: to, isStill: drop, isReleasing: false)
+                } else if gripNow != grip {
+                    throw ExecutorError.consentStopped(.changed) // it would carry something after all
+                }
+                for (target, old) in [(from, start), (to, end)] {
+                    guard let now = try? resolve(target), now.point == old.point else { throw ExecutorError.consentStopped(.changed) }
+                }
+                try Task.checkCancellation()
                 let duration = max(0.2, settings.mouseSpeed.glideDuration * 1.5)
                 overlay.moveAgentCursor(to: end.point, duration: duration)
-                await dragInput(from: start.point, to: end.point, duration: duration)
+                var stop: Error?
+                await dragInput(from: start.point, to: end.point, duration: duration) {
+                    do {
+                        try Task.checkCancellation()
+                        if isRisky, let approved { try await self.verifyLiveConsent(approved, generation: gen) }
+                        // Last, because reading the consent takes a while and something may cover the target meanwhile.
+                        if let drop { try await self.confirmDrop(end, target: to, isStill: drop, isReleasing: true) }
+                        try Task.checkCancellation()
+                        return end.point
+                    } catch {
+                        stop = error
+                        return await self.harmlessPoint(near: start.point)
+                    }
+                }
+                breakTerminalLines(ofApp: env.frontmostApp()?.pid)
+                if let stop { throw stop }
                 await settle(Self.clickSettle)
             }
 
@@ -468,6 +543,7 @@ final class ActionExecutor: ActionExecuting {
         case .type(let text):
             await prepareKeyboard()
             try await ensureKeyboardTarget()
+            try refuseControlCharacters(in: text, bundleID: env.frontmostApp()?.bundleID)
             let field = try await focusForText(generation: gen)
             try refusePassword(field)
             try announce(action, Self.typeDescription(Self.firstPart(of: text), into: field))
@@ -482,9 +558,6 @@ final class ActionExecutor: ActionExecuting {
             guard unknown.isEmpty else {
                 throw ExecutorError.failed("unknown key " + unknown.map { "\"\($0)\"" }.joined(separator: ", "))
             }
-            await prepareKeyboard()
-            try await ensureKeyboardTarget()
-            try Task.checkCancellation()
             try await pressCheckingLiveTargets(combos, byUser: byUser, generation: gen)
             await settle(Self.keySettle)
             try Task.checkCancellation()
@@ -603,19 +676,27 @@ final class ActionExecutor: ActionExecuting {
         var approved: ApprovedConsent?
         let action = Action.click(originalTarget, button: button, count: count, modifiers: modifiers)
         let riskInfo = await liveClickRisk(for: target, originalTarget: originalTarget, button: button)
+        var seen = ClickLook(isRisky: riskInfo.isRisky, hit: riskInfo.hit)
+        if let element = target.element {
+            seen.risks = Set([clickRisk(element.info), riskInfo.isRisky ? riskInfo.operation.rawValue : nil].compactMap { $0 })
+            if riskInfo.isRisky, riskInfo.operation == .submit { seen.risks.insert("warning") }
+        } else {
+            if button != .left { seen.hit = await env.hitElement(target.point) }
+            seen.frontPID = env.frontmostApp()?.pid
+        }
         if ConsentGuard.shouldConfirm(action: action, isRisky: riskInfo.isRisky, confirmEveryChange: settings.confirmEveryChange) {
             guard count == 1 else { throw ExecutorError.consentStopped(.unverifiable) }
             let elementID: Int?
             if case let .element(id) = originalTarget { elementID = id } else { elementID = nil }
             let request = ConsentCaptureRequest(
                 operation: riskInfo.operation,
-                operationDetail: nil,
+                operationDetail: riskInfo.enclosing.map { "“\($0.info.label.truncatedForDisplay(32))”" },
                 rawOperationPayload: "click:\(button.rawValue)|\(count)|\(modifiers.map(\.rawValue).sorted().joined(separator: "+"))|\(originalTarget.shortDescription)",
                 isRisky: riskInfo.isRisky,
                 salt: ConsentGuard.newSalt(),
                 elementID: elementID,
-                axElement: target.element?.axElement,
-                point: target.element?.axElement == nil ? target.point : nil
+                axElement: target.element?.axElement ?? riskInfo.enclosing?.element,
+                point: target.element?.axElement == nil && riskInfo.enclosing == nil ? target.point : nil
             )
             approved = try await requestLiveConsent(request, generation: gen)
         }
@@ -629,7 +710,8 @@ final class ActionExecutor: ActionExecuting {
             }
             try verifyClickPoint(originalTarget, resolved: target, requireHit: approved != nil)
 
-            // Menu items respond reliably to AXPress (no hover/timing issues); fall back to clicking.
+            // Menu items respond reliably to AXPress (no hover/timing issues); fall back to clicking. The press goes to the
+            // element that was just checked, whatever is under the point.
             if button == .left, count == 1, modifiers.isEmpty,
                let element = target.element, let axElement = element.axElement,
                element.info.isMenuBarItem || element.info.role == "AXMenuItem" || element.info.role == "AXMenuBarItem" {
@@ -643,7 +725,24 @@ final class ActionExecutor: ActionExecuting {
                 }
             }
 
-            await clickInput(at: target.point, button: button, count: count, modifiers: modifiers)
+            seen.isWhole = seen.hit.map { !$0.missesControls } ?? false
+            // Last, because reading the consent takes a while and moving the pointer can bring up a button.
+            var answered = try await confirmClick(target, button: button, isStill: &seen)
+            var stop: Error?
+            await clickInput(at: target.point, button: button, count: count, modifiers: modifiers) {
+                do {
+                    // Nothing else has checked a named element since the click before this one.
+                    let answers = try await self.confirmClick(target, button: button, isStill: &seen)
+                    guard answers || !answered else { throw ExecutorError.consentStopped(.unverifiable) }
+                    answered = answers
+                    return true
+                } catch {
+                    stop = error
+                    return false
+                }
+            }
+            breakTerminalLines(ofApp: env.frontmostApp()?.pid)
+            if let stop { throw stop }
             try Task.checkCancellation() // a click cut short by a Stop shows no ripple
             overlay.showClickRipple(at: target.point)
             await settle(Self.clickSettle)
@@ -679,10 +778,103 @@ final class ActionExecutor: ActionExecuting {
         }
     }
 
-    /// Evaluates click risk against live element metadata (and hit-testing for coordinate clicks).
-    private func liveClickRisk(for resolved: ResolvedTarget, originalTarget: Target,
-                               button: MouseButton) async -> (isRisky: Bool, operation: ConsentOperation) {
-        guard button == .left else { return (false, .click) }
+    /// What a click was judged by before the pointer moved. The handles are kept only for one click.
+    private struct ClickLook {
+        /// The user was asked about it.
+        var isRisky: Bool
+        /// What was at the coordinates; always nil for a named element.
+        var hit: ActuationAX.HitElement?
+        /// The buttons around the point could be read, so they have to be readable at the next look, too.
+        var isWhole = false
+        /// The risks already known about a named element (`clickRisk`).
+        var risks: Set<String> = []
+        var frontPID: pid_t?
+    }
+
+    /// What a click on `info` sets off, or nil. Unlike a drop, a click on a row or a text that mentions the Trash is harmless,
+    /// and so is opening a menu.
+    private func clickRisk(_ info: UIElementInfo) -> String? {
+        if let label = RiskGate.riskyLabel(info) { return RiskGate.classifyOperation(label: label).rawValue }
+        if RiskGate.confirmsWarning(info, in: resolver.lastObservation) != nil { return "warning" }
+        if info.role == "AXMenuItem" { return "menu" }
+        let isNamedAfterIt = ["AXDockItem", "AXButton", "AXMenuButton"].contains(info.role) && RiskGate.words(info.label).count <= 5
+        return isNamedAfterIt && RiskGate.isTrash(info.label) ? "trash" : nil
+    }
+
+    /// Like `riskyLanding`, for a click. An item of a submenu comes before the item that opened it.
+    private func clickLanding(_ hit: ActuationAX.HitElement) -> (control: ActuationAX.HitElement.Control, risk: String)? {
+        for control in [.init(element: hit.element, info: hit.info)] + hit.controls {
+            if let risk = clickRisk(control.info) { return (control, risk) }
+        }
+        return nil
+    }
+
+    /// The last look right before the button goes down, one hit test. Stops when the click would land on something risky that
+    /// wasn't there, or wasn't risky, when the target was judged. Any harmless change passes, and so does an app that was
+    /// unreadable all along. Returns whether the app said what is at the point.
+    private func confirmClick(_ target: ResolvedTarget, button: MouseButton, isStill before: inout ClickLook) async throws -> Bool {
+        var hit = await env.hitElement(target.point)
+        if hit == nil ? before.hit != nil : hit?.missesControls == true && before.isWhole {
+            hit = await env.hitElement(target.point) // a slow app gets one more try
+        }
+        try Task.checkCancellation()
+        guard let hit else {
+            if target.element != nil { return false } // `verifyClickPoint` has just checked it, as far as it can be read
+            guard before.hit == nil, !before.isRisky else { throw ExecutorError.consentStopped(.unverifiable) }
+            guard env.frontmostApp()?.pid == before.frontPID else { throw ExecutorError.consentStopped(.changed) }
+            return false
+        }
+        let now = clickLanding(hit)
+        // What came up may be a button whose icon is all that can be read yet.
+        if before.isWhole, hit.missesControls, now == nil { throw ExecutorError.consentStopped(.unverifiable) }
+        if !hit.missesControls { before.isWhole = true }
+        if let named = target.element {
+            guard let now else { return true }
+            // Only the named element, with a risk that was known. `verifyClickPoint` has compared its label.
+            let isNamed: Bool
+            if let axElement = named.axElement {
+                // Some apps nest one button in two elements: the inner one counts when it says the same.
+                let outer = hit.controls.first { CFEqual($0.element, axElement) }
+                isNamed = CFEqual(now.control.element, axElement)
+                    || outer.map { $0.info.label == now.control.info.label && clickRisk($0.info) == now.risk } == true
+            } else {
+                isNamed = now.control.info.role == named.info.role && now.control.info.label == named.info.label
+            }
+            guard isNamed, button != .left || before.risks.contains(now.risk) else { throw ExecutorError.consentStopped(.changed) }
+            return true
+        }
+        let was = before.hit.flatMap(clickLanding)
+        guard let now else {
+            // The yes was for a button that is gone, or can't be seen any more.
+            if before.isRisky, was != nil { throw ExecutorError.consentStopped(hit.missesControls ? .unverifiable : .changed) }
+            return true
+        }
+        // Apps rebuild an open menu, so its item is known by its name.
+        guard let was, was.risk == now.risk, CFEqual(was.control.element, now.control.element) || now.risk == "menu",
+              now.risk != "menu" || was.control.info.label == now.control.info.label
+        else { throw ExecutorError.consentStopped(.changed) }
+        return true
+    }
+
+    private struct ClickRisk {
+        var isRisky = false
+        var operation = ConsentOperation.click
+        /// What is at the coordinates; nil for a named element.
+        var hit: ActuationAX.HitElement?
+        /// The risky button around it, for the question: the icon alone wouldn't say what the click does.
+        var enclosing: ActuationAX.HitElement.Control?
+    }
+
+    /// Evaluates click risk against live element metadata, and for coordinate clicks against what is under the point and the
+    /// buttons around that. Buttons that can't be read (`missesControls`) are unknown here, which stops no ordinary click.
+    private func liveClickRisk(for resolved: ResolvedTarget, originalTarget: Target, button: MouseButton) async -> ClickRisk {
+        guard button == .left else { return ClickRisk() }
+        var result = ClickRisk()
+        func risky(_ operation: ConsentOperation) -> ClickRisk {
+            result.isRisky = true
+            result.operation = operation
+            return result
+        }
         var info: UIElementInfo?
         if let element = resolved.element {
             info = element.info
@@ -697,32 +889,38 @@ final class ActionExecutor: ActionExecuting {
                 }
             }
         } else if let hit = await env.hitElement(resolved.point) {
+            result.hit = hit
             info = hit.info
+            if let landing = clickLanding(hit), landing.risk != "menu", landing.risk != "trash",
+               !CFEqual(landing.control.element, hit.element) {
+                info = landing.control.info
+                result.enclosing = landing.control
+            }
         }
         if info == nil || info.flatMap(RiskGate.riskyLabel) == nil {
             // A hit on an icon inside a risky button must not lower the observed risk.
             if let screen = resolver.lastObservation,
                let observed = RiskGate.element(at: originalTarget, in: screen) {
                 if let label = RiskGate.riskyLabel(observed) {
-                    return (true, RiskGate.classifyOperation(label: label))
+                    return risky(RiskGate.classifyOperation(label: label))
                 }
                 if RiskGate.confirmsWarning(observed, in: screen) != nil {
-                    return (true, .submit)
+                    return risky(.submit)
                 }
             }
         }
-        guard let info else { return (false, .click) }
+        guard let info else { return result }
         if let label = RiskGate.riskyLabel(info) {
-            return (true, RiskGate.classifyOperation(label: label))
+            return risky(RiskGate.classifyOperation(label: label))
         }
         if RiskGate.confirmsWarning(info, in: resolver.lastObservation) != nil {
-            return (true, .submit)
+            return risky(.submit)
         }
-        return (false, .click)
+        return result
     }
 
-    /// Evaluates drag risk live (destination element or hit-tested drop point is Trash/Kosz).
-    private func isRiskyDrag(to end: ResolvedTarget) async -> Bool {
+    /// Whether the live destination element or hit-tested drop point is Trash/Kosz.
+    private func isTrashDrop(_ end: ResolvedTarget) async -> Bool {
         if let element = end.element {
             if let axElement = element.axElement, let live = env.elementIdentity(axElement), let label = live.label {
                 if RiskGate.isTrash(label) { return true }
@@ -734,11 +932,161 @@ final class ActionExecutor: ActionExecuting {
         return false
     }
 
+    /// What a drag lets go on: the element the model named, or whatever is at the point. The handle is kept only for one drag.
+    private struct DropLook {
+        /// It could be read now.
+        var isRead = false
+        var pid: pid_t?
+        var element: AXUIElement?
+        var role: String?
+        var label: String?
+        /// The label and operation of a button that commits something, "trash", or "menu" for any item of an open menu.
+        var risk: String?
+        /// A risky button, a menu item or the Trash covers the named element, or sits inside it: the drop would land there, not on what was
+        /// named, so it is refused from the start and at every later look. What is dragged may cover it too; that is no risk.
+        var isCovered = false
+        /// What is around the end point could not be read, so it may be inside a risky button.
+        var isUncertain = false
+        /// Something was found at the end point.
+        var hasHit = false
+        /// The risky button at a bare point, for the question: the point alone wouldn't say what the drop does.
+        var landing: ActuationAX.HitElement.Control?
+        var frontPID: pid_t?
+
+        /// An open menu alone needs no question; one that opens during the drag stops it.
+        var isRisky: Bool { risk != nil && risk != "menu" }
+
+        func isSameTarget(as other: DropLook) -> Bool {
+            pid == other.pid && Self.same(element, other.element) && role == other.role && label == other.label && risk == other.risk
+        }
+
+        static func same(_ one: AXUIElement?, _ two: AXUIElement?) -> Bool {
+            guard let one, let two else { return one == nil && two == nil }
+            return CFEqual(one, two)
+        }
+    }
+
+    private func lookAtDrop(_ end: ResolvedTarget, target: Target) async -> DropLook {
+        let known = await liveClickRisk(for: end, originalTarget: target, button: .left)
+        let hit = await env.hitElement(end.point)
+        var look = DropLook(risk: known.isRisky ? known.operation.rawValue : nil, isUncertain: hit?.missesControls ?? false, hasHit: hit != nil,
+                            frontPID: env.frontmostApp()?.pid)
+        if case .element(let id) = target, let named = end.element {
+            look.pid = named.pid
+            look.element = named.axElement
+            if let axElement = named.axElement {
+                let live = env.elementIdentity(axElement)
+                look.isRead = live != nil
+                look.role = live?.role
+                look.label = live?.label
+            } else if let info = resolver.resolve(elementID: id)?.info {
+                look.isRead = true
+                look.role = info.role
+                look.label = info.label
+            }
+            if RiskGate.isTrash(look.label ?? named.info.label) { look.risk = "trash" }
+            if look.risk == nil, look.role == "AXMenuItem" || look.role == "AXMenuBarItem" { look.risk = "menu" }
+            if let landing = hit.flatMap(Self.riskyLanding) {
+                // Only the named element itself may be there: a Send button inside a named window or list, or another button
+                // inside a risky one, is not what was named. Without a handle, the same role and label count as it.
+                look.isCovered = !(named.axElement.map { CFEqual($0, landing.element) }
+                    ?? (landing.info.role == look.role && landing.info.label == look.label))
+            }
+            return look
+        }
+        guard let hit else { return look }
+        let landing = Self.riskyLanding(hit)
+        look.landing = landing
+        look.isRead = true
+        look.pid = hit.pid
+        look.element = landing?.element ?? hit.element
+        look.role = (landing?.info ?? hit.info).role
+        look.label = (landing?.info ?? hit.info).label
+        look.risk = landing.map { RiskGate.isTrash($0.info.label) ? "trash" : Self.dropRisk($0.info) } ?? look.risk
+        return look
+    }
+
+    /// The risky button, menu item or Trash a drop on `hit` lands on: the element itself, or one it is a part of.
+    private static func riskyLanding(_ hit: ActuationAX.HitElement) -> ActuationAX.HitElement.Control? {
+        if RiskGate.isTrash(hit.info.label) || dropRisk(hit.info) != nil { return .init(element: hit.element, info: hit.info) }
+        return hit.controls.first { control in
+            // A long link around an icon that only mentions the Trash later on, "How to delete a file", is no Trash.
+            let words = RiskGate.words(control.info.label)
+            let namesTrash = control.info.role != "AXLink" || words.count <= 3 || words.first.map(RiskGate.isTrash) == true
+            return dropRisk(control.info) != nil || (RiskGate.isTrash(control.info.label) && namesTrash)
+        }
+    }
+
+    private static func dropRisk(_ info: UIElementInfo) -> String? {
+        if let label = RiskGate.riskyLabel(info) { return "\(RiskGate.classifyOperation(label: label).rawValue)|\(label)" }
+        if let warning = RiskGate.confirmsWarning(info, in: nil) { return "warning|\(info.label)|\(warning)" }
+        return info.role == "AXMenuItem" || info.role == "AXMenuBarItem" ? "menu" : nil
+    }
+
+    /// Stops when the drop would no longer land on what was looked at `before`.
+    /// Until the button goes down everything must be the same. From then on, a harmless target may change into another harmless
+    /// one, because a window, a slider's knob or a list row moves along with the pointer. A risky one must stay itself.
+    private func confirmDrop(_ end: ResolvedTarget, target: Target, isStill before: DropLook, isReleasing: Bool) async throws {
+        let now = await lookAtDrop(end, target: target)
+        if now.isCovered { throw ExecutorError.consentStopped(.changed) }
+        // Some apps never say what is at a point; one that did and no longer does hides what covers the target now.
+        if now.isUncertain || (before.hasHit && !now.hasHit) { throw ExecutorError.consentStopped(.unverifiable) }
+        guard now.isRead else {
+            // Unreadable from the start, with nothing risky known there, and still in the same known app.
+            guard !before.isRead, before.risk == nil, now.risk == nil, let pid = before.frontPID, pid > 0, now.frontPID == pid
+            else { throw ExecutorError.consentStopped(.unverifiable) }
+            return
+        }
+        let isHarmless = before.risk == nil && now.risk == nil
+        if before.isRead ? !now.isSameTarget(as: before) : !isHarmless {
+            guard isReleasing, isHarmless else { throw ExecutorError.consentStopped(.changed) }
+        }
+        if !isHarmless, case .element = target, let axElement = end.element?.axElement {
+            switch env.currentFrame(axElement) {
+            case .frame(let frame): guard frame.contains(end.point) else { throw ExecutorError.consentStopped(.changed) }
+            case .gone: throw ExecutorError.consentStopped(.changed)
+            case .unavailable: throw ExecutorError.consentStopped(.unverifiable)
+            }
+        }
+    }
+
+    /// Where a cancelled drag lets go: at its start, or beside it when a button or menu is there.
+    private func harmlessPoint(near start: CGPoint) async -> CGPoint {
+        for (dx, dy) in [(0, 0), (0, -60), (0, 60), (-120, 0), (120, 0)] as [(CGFloat, CGFloat)] {
+            let point = CGPoint(x: start.x + dx, y: start.y + dy)
+            guard let hit = await env.hitElement(point), !RiskGate.committingRoles.contains(hit.info.role), hit.controls.isEmpty, !hit.missesControls,
+                  !RiskGate.menuOpenerRoles.contains(hit.info.role), !RiskGate.isTrash(hit.info.label) else { continue }
+            return point
+        }
+        return start
+    }
+
+    /// Pressing the mouse on a menu opens it under the drag, and letting go chooses an item nobody has looked at.
+    /// Returns what the drag would move, when that is a slider or a window.
+    private func refuseMenuDrag(from start: ResolvedTarget, target: Target) async throws -> ActuationAX.HitElement.Grip? {
+        var roles = [start.element?.info.role]
+        if let axElement = start.element?.axElement { roles.append(env.elementIdentity(axElement)?.role) }
+        let hit = await env.hitElement(start.point)
+        roles.append(hit?.info.role)
+        if start.element == nil, let screen = resolver.lastObservation {
+            roles.append(RiskGate.element(at: target, in: screen, roles: RiskGate.menuOpenerRoles)?.role)
+        }
+        try Task.checkCancellation()
+        guard start.element?.info.isMenuBarItem == true || roles.contains(where: { $0.map(RiskGate.menuOpenerRoles.contains) == true })
+        else {
+            // An icon the model named in a title bar is not the window, whatever the app reports there.
+            let mayBeGrip = start.element.map { ["AXSlider", "AXValueIndicator", "AXStaticText"].contains($0.info.role) } ?? true
+            return mayBeGrip ? hit?.grip : nil
+        }
+        throw ExecutorError.failed("a drag can't start on a menu or pop-up button; click it, look, then click the item")
+    }
+
     /// Focuses the target, checks that the focus landed on it, selects all, then types the text
     /// (or deletes when empty). A target that can never take text, or a focus that stays elsewhere
     /// (the click hit a label or padding), is refused before ⌘A, so a document or page around the
     /// field is never selected and replaced.
     private func set(_ target: Target, to text: String, action: Action, generation gen: Int) async throws {
+        try refuseControlCharacters(in: text, bundleID: env.frontmostApp()?.bundleID)
         let info = elementInfo(for: target)
         if case .element(let id) = target, let refusal = SetFocusCheck.preflight(targetRole: info?.role, id: id) {
             throw ExecutorError.failed(refusal)
@@ -825,6 +1173,7 @@ final class ActionExecutor: ActionExecuting {
         try checkCurrent(gen)
         focusBeforeKey = nil // this target has the focus now
         try await ensureKeyboardTarget()
+        let place = KeyPlace(app: env.frontmostApp())
 
         // The element list may not have flagged it (e.g. a coordinate target): check what got focus.
         try refusePassword(field)
@@ -846,13 +1195,16 @@ final class ActionExecutor: ActionExecuting {
         await prepareKeyboard()
         if let approvedSet { try await verifyLiveConsent(approvedSet, generation: gen) }
         try await requireSameFocus(field)
+        try confirmProcess(of: place)
         await pressInput([KeyCombo(modifiers: [.command], key: "a")])
         await settle(Self.keySettle)
         try Task.checkCancellation()
         if text.isEmpty {
             if let approvedSet { try await verifyLiveConsent(approvedSet, generation: gen) }
             try await requireSameFocus(field)
+            try confirmProcess(of: place)
             await pressInput([KeyCombo(key: "delete")])
+            breakTerminalLines(ofApp: env.frontmostApp()?.pid)
             await settle(Self.keySettle)
         } else {
             try await typeGuarded(text, firstField: field, action: action,
@@ -924,24 +1276,28 @@ final class ActionExecutor: ActionExecuting {
     }
 
     /// The last look right before text goes in: the focus may have moved, or the field changed its kind,
-    /// since `field` was read, also between two chunks of the text. The app in front must still be
-    /// `appPID`. `isBound` text (`set`, anything the user approved, a sensitive field or one of unknown
+    /// since `field` was read, also between two chunks of the text. `place` must still be the same, and its app a
+    /// known process. `isBound` text (`set`, anything the user approved, a sensitive field or one of unknown
     /// kind, a paste) must land in `field` itself.
-    private func validateText(into field: ActuationAX.FocusedField, isBound: Bool, pastes: Bool, appPID: Int32?,
+    private func validateText(into field: ActuationAX.FocusedField, isBound: Bool, pastes: Bool, place: KeyPlace,
                               generation gen: Int) async throws {
         let live = await env.focusedField()
         try checkCurrent(gen)
         try refusePassword(live)
         if live.security == .unknown, field.security != .unknown { throw ExecutorError.consentStopped(.unverifiable) }
-        guard env.frontmostApp()?.pid == appPID else { throw ExecutorError.consentStopped(.changed) }
+        // A code, PIN or card field that came up since: this text was not judged for it.
+        if Self.isSensitive(live), !Self.isSensitive(field) { throw ExecutorError.consentStopped(.changed) }
+        guard let pid = place.app?.pid, pid > 0 else { throw ExecutorError.consentStopped(.unverifiable) }
+        guard env.frontmostApp()?.pid == pid else { throw ExecutorError.consentStopped(.changed) }
         if isBound || pastes || Self.isSensitive(field) {
             // Without an element there is nothing to compare; that is not a change.
             guard field.element != nil, live.element != nil else { throw ExecutorError.consentStopped(.unverifiable) }
             guard field.isSameElement(as: live) else { throw ExecutorError.consentStopped(.changed) }
         }
         if pastes {
-            guard let element = field.element, ActuationAX.pid(of: element) == appPID else { throw ExecutorError.consentStopped(.changed) }
+            guard let element = field.element, ActuationAX.pid(of: element) == pid else { throw ExecutorError.consentStopped(.changed) }
         }
+        try await confirmPlace(place)
         focusBeforeKey = nil
     }
 
@@ -1081,31 +1437,65 @@ final class ActionExecutor: ActionExecuting {
     private func moveMouseInput(to point: CGPoint, duration: TimeInterval) async {
         if let move = hooks.moveMouse { await move(point, duration) } else { await input.moveMouse(to: point, duration: duration) }
     }
-    private func clickInput(at point: CGPoint, button: MouseButton, count: Int, modifiers: [KeyModifier]) async {
-        if let click = hooks.click { await click(point, button, count, modifiers) } else { await input.click(at: point, button: button, count: count, modifiers: modifiers) }
+    private func clickInput(at point: CGPoint, button: MouseButton, count: Int, modifiers: [KeyModifier],
+                            goOn: @MainActor () async -> Bool = { true }) async {
+        if let click = hooks.click {
+            for n in 1...max(count, 1) where n > 1 { guard await goOn() else { return } }
+            await click(point, button, count, modifiers)
+        } else {
+            await input.click(at: point, button: button, count: count, modifiers: modifiers, goOn: goOn)
+        }
     }
-    private func dragInput(from start: CGPoint, to end: CGPoint, duration: TimeInterval) async {
-        if let drag = hooks.drag { await drag(start, end, duration) } else { await input.drag(from: start, to: end, duration: duration) }
+    private func dragInput(from start: CGPoint, to end: CGPoint, duration: TimeInterval,
+                           release: @MainActor () async -> CGPoint) async {
+        if let drag = hooks.drag {
+            await drag(start, end, duration, release)
+        } else {
+            await input.drag(from: start, to: end, duration: duration, release: release)
+        }
     }
     private func scrollInput(at point: CGPoint?, dx: Int, dy: Int) async {
         if let scroll = hooks.scroll { await scroll(point, dx, dy) } else { await input.scroll(at: point, dx: dx, dy: dy) }
     }
-    private func typeInput(_ text: String, field: ActuationAX.FocusedField, isBound: Bool, appPID: Int32?, generation gen: Int) async throws {
+    /// `approval` is the yes to this very paste or Return; it is checked once more right before the event. Typed text goes in
+    /// pieces that change the field, so its yes is checked before the first one.
+    private func typeInput(_ text: String, field: ActuationAX.FocusedField, isBound: Bool, place: KeyPlace,
+                           approval: ApprovedConsent? = nil, generation gen: Int) async throws {
         let pastes = willPaste(text)
+        // Until all of the text is in, the line in a terminal is not known.
+        let line = place.isTerminal ? typedText(at: place, or: "") : nil
+        if place.isTerminal { setTerminalLine(nil, at: place) }
         if let type = hooks.type {
-            if pastes || Self.hasText(text) { try await validateText(into: field, isBound: isBound, pastes: pastes, appPID: appPID, generation: gen) }
+            if pastes || Self.hasText(text) {
+                try await validateText(into: field, isBound: isBound, pastes: pastes, place: place, generation: gen)
+            } else {
+                try await confirmPlace(place)
+            }
+            try await confirmApproval(approval, at: place, generation: gen)
             await type(text)
             if Self.hasText(text) { hasSentText = true }
         } else {
             do {
-                try await input.type(text) {
-                    try await self.validateText(into: field, isBound: isBound, pastes: pastes, appPID: appPID, generation: gen)
-                } entered: { self.hasSentText = true }
+                try await input.type(text, validate: {
+                    try await self.validateText(into: field, isBound: isBound, pastes: pastes, place: place, generation: gen)
+                }, validatePaste: {
+                    try await self.validateText(into: field, isBound: isBound, pastes: pastes, place: place, generation: gen)
+                    try await self.confirmApproval(approval, at: place, generation: gen)
+                }, validateKey: {
+                    try await self.confirmPlace(place)
+                    try await self.confirmApproval(approval, at: place, generation: gen)
+                }, entered: { self.hasSentText = true })
             } catch is NoteError {
                 throw ExecutorError.consentStopped(.unverifiable)
             }
         }
         try Task.checkCancellation()
+        guard place.isTerminal else { return }
+        if text.allSatisfy(\.isNewline) {
+            endTerminalLine(at: place)
+        } else if let line, !text.contains("\t"), !Self.isSensitive(field) {
+            setTerminalLine(line + text, at: place)
+        }
     }
     private func pressInput(_ combos: [KeyCombo]) async {
         if let press = hooks.press { await press(combos) } else { await input.press(combos) }
@@ -1190,6 +1580,7 @@ final class ActionExecutor: ActionExecuting {
         }
         await prepareKeyboard()
         try Task.checkCancellation()
+        guard env.frontmostApp()?.pid == browser.pid else { throw ExecutorError.consentStopped(.changed) }
         await pressInput([KeyCombo(modifiers: [.command], key: "l")])
         await settle(Self.keySettle)
         let deadline = ContinuousClock.now + Self.focusLandTimeout
@@ -1200,13 +1591,15 @@ final class ActionExecutor: ActionExecuting {
             await settle(Self.focusLandPoll)
         }
         try Task.checkCancellation()
-        guard env.frontmostApp()?.pid == browser.pid else {
+        let place = KeyPlace(app: env.frontmostApp())
+        guard place.app?.pid == browser.pid else {
             throw ExecutorError.consentStopped(.changed)
         }
         let addressField = await env.focusedField()
         guard await isAddressBarFocused(browserPID: browser.pid) else { throw ExecutorError.consentStopped(.changed) }
-        try await typeInput(url.absoluteString, field: addressField, isBound: false, appPID: browser.pid, generation: gen)
+        try await typeInput(url.absoluteString, field: addressField, isBound: true, place: place, generation: gen)
         try await requireSameFocus(addressField)
+        guard env.frontmostApp()?.pid == browser.pid else { throw ExecutorError.consentStopped(.changed) }
         await pressInput([KeyCombo(key: "return")])
         await settle(Self.keySettle)
         return true
@@ -1219,7 +1612,7 @@ final class ActionExecutor: ActionExecuting {
         let pidMatches = ActuationAX.pid(of: element) == browserPID
         // Only walk the parents of something that could be an address bar.
         guard pidMatches, let role = field.role, AddressBarCheck.roles.contains(role) else { return false }
-        let inWebArea = await ActuationAX.isInsideWebArea(element)
+        let inWebArea = await env.isInsideWebArea(element)
         return AddressBarCheck.accepts(role: role, inWebArea: inWebArea, pidMatches: pidMatches)
     }
 
@@ -1278,7 +1671,14 @@ final class ActionExecutor: ActionExecuting {
                 try refusePassword(field)
                 if Self.hasText(part) { try announce(action, Self.typeDescription(part, into: field)) }
             }
-            let front = env.frontmostApp()
+            let hasNewline = part.contains(where: { $0 == "\n" || $0 == "\r" || $0 == "\r\n" })
+            // Without a paste, the Return at the end of the part is judged on its own (`approveKey`).
+            var place = await lookAtPlace { bundleID in
+                RiskGate.isTerminal(bundleID: bundleID) || (pastes && hasNewline && Self.isBrowser(bundleID))
+            }
+            try Task.checkCancellation()
+            let front = place.app
+            try refuseControlCharacters(in: part, bundleID: front?.bundleID)
             var textBefore: ActuationAX.TextState?
             if !pastes, part.hasSuffix("\t") { textBefore = await textBeforeTab(in: field) }
             // Set when the user approved this part.
@@ -1286,19 +1686,23 @@ final class ActionExecutor: ActionExecuting {
             // A further Tab or Return on its own puts nothing into a field of unknown kind.
             let isSensitive = field.security != .notSecure && (index == 0 || Self.hasText(part))
             let isShell = RiskGate.dangerousShellText(part) != nil
-            let hasNewline = part.contains(where: { $0 == "\n" || $0 == "\r" || $0 == "\r\n" })
-            let isMessagingSend = hasNewline && RiskGate.isMessagingApp(bundleID: front?.bundleID, appName: front?.name)
-            let isRiskyPart = isSensitive || isShell || isMessagingSend
+            let isMessagingSend = place.page == .chat
+                || (hasNewline && RiskGate.isMessagingApp(bundleID: front?.bundleID, appName: front?.name))
+            let runsInTerminal = hasNewline && place.isTerminal
+            let isRiskyPart = isSensitive || isShell || isMessagingSend || runsInTerminal || place.page == .unknown
+            if !isRiskyPart, place.focus?.isRead == false { place.focus = nil } // nothing was judged by it
 
             if pastes {
-                if let approvedSet, !(isSensitive && approvedSet.snapshot.operation != .password) {
+                var approval: ApprovedConsent?
+                if let approvedSet, place.page != .chat, place.page != .unknown, !(isSensitive && approvedSet.snapshot.operation != .password) {
                     await prepareKeyboard()
                     try await ensureKeyboardTarget()
                     try await verifyLiveAppMatches(approvedSet.snapshot)
-                    try await verifyLiveConsent(approvedSet, generation: gen)
+                    approval = approvedSet
                 } else if ConsentGuard.shouldConfirm(action: action, isRisky: isRiskyPart,
                                                      confirmEveryChange: settings.confirmEveryChange) {
-                    let op: ConsentOperation = isSensitive ? .password : (isMessagingSend ? .send : .type)
+                    let op: ConsentOperation = isSensitive ? .password
+                        : (isMessagingSend ? .send : (place.page == .unknown ? .submit : .type))
                     let request = ConsentCaptureRequest(
                         operation: op,
                         operationDetail: L10n.format("risk.consent.type_into", front?.name ?? L10n.tr("risk.app_fallback")),
@@ -1308,21 +1712,25 @@ final class ActionExecutor: ActionExecuting {
                         axElement: field.element,
                         typedText: part,
                         typedTextIsSensitive: isSensitive,
-                        isKeyAction: true
+                        isKeyAction: true,
+                        isBrowserChatSend: place.page == .chat && op == .send,
+                        replacesFieldText: isSet,
+                        leavesWindowUnread: place.isTerminal,
+                        notes: questionNotes(at: place)
                     )
                     let approved = try await requestLiveConsent(request, generation: gen)
                     isBound = true
                     await prepareKeyboard()
                     try await ensureKeyboardTarget()
                     try await verifyLiveAppMatches(approved.snapshot)
-                    try await verifyLiveConsent(approved, generation: gen)
+                    approval = approved
                 } else {
                     await prepareKeyboard()
                     try await ensureKeyboardTarget()
                 }
                 try Task.checkCancellation()
                 if isSet, index == 0 { try await requireSameFocus(field) }
-                try await typeInput(part, field: field, isBound: isBound, appPID: front?.pid, generation: gen)
+                try await typeInput(part, field: field, isBound: isBound, place: place, approval: approval, generation: gen)
                 continue
             }
 
@@ -1352,7 +1760,9 @@ final class ActionExecutor: ActionExecuting {
                             axElement: field.element,
                             typedText: before,
                             typedTextIsSensitive: isSensitive,
-                            isKeyAction: true
+                            isKeyAction: true,
+                            leavesWindowUnread: place.isTerminal,
+                            notes: questionNotes(at: place)
                         )
                         let approved = try await requestLiveConsent(request, generation: gen)
                         isBound = true
@@ -1366,7 +1776,7 @@ final class ActionExecutor: ActionExecuting {
                     }
                     try Task.checkCancellation()
                     if isSet, index == 0 { try await requireSameFocus(field) }
-                    try await typeInput(before, field: field, isBound: isBound, appPID: front?.pid, generation: gen)
+                    try await typeInput(before, field: field, isBound: isBound, place: place, generation: gen)
                     await settle(Self.keySettle)
                 }
                 await prepareKeyboard()
@@ -1376,9 +1786,9 @@ final class ActionExecutor: ActionExecuting {
                 // newly-enabled default buttons, warning dialogs, and confirmEveryChange).
                 for key in part[newline...] {
                     let name = key == "\t" ? "tab" : "return"
-                    try await checkLiveKeyTarget(name, typedTail: String(key), isSensitiveField: isSensitive, generation: gen)
+                    let judged = try await approveKey(KeyCombo(key: name), typedTail: String(key), isSensitiveField: isSensitive, generation: gen)
                     try Task.checkCancellation()
-                    try await typeInput(String(key), field: field, isBound: isBound, appPID: front?.pid, generation: gen)
+                    try await typeInput(String(key), field: field, isBound: isBound, place: judged.place, approval: judged.approval, generation: gen)
                     await settle(Self.keySettle)
                 }
             } else {
@@ -1415,7 +1825,7 @@ final class ActionExecutor: ActionExecuting {
                 }
                 try Task.checkCancellation()
                 if isSet, index == 0 { try await requireSameFocus(field) }
-                try await typeInput(part, field: field, isBound: isBound, appPID: front?.pid, generation: gen)
+                try await typeInput(part, field: field, isBound: isBound, place: place, generation: gen)
             }
             // Text went in with the user's yes: that field needs no further question about an earlier Tab.
             if Self.hasText(part), field.security == .unknown { field.security = .notSecure }
@@ -1435,13 +1845,6 @@ final class ActionExecutor: ActionExecuting {
         text.contains { $0 != "\t" && !$0.isNewline }
     }
 
-    /// Presses keys that need no check of their own.
-    private func pressKeys(_ combos: [KeyCombo], generation gen: Int) async throws {
-        try await noteFocus(before: combos, generation: gen)
-        try checkInstantKeyTarget()
-        await pressInput(combos)
-    }
-
     /// The activity line for `key`. Characters that go (or, after a Tab or Return, may go) into a password field
     /// or a field of unknown kind are never shown.
     private func keyDescription(_ combos: [KeyCombo], areKnown: Bool, generation gen: Int) async throws -> String {
@@ -1454,146 +1857,264 @@ final class ActionExecutor: ActionExecuting {
         return hides ? L10n.tr("executor.activity.type_unknown") : names
     }
 
-    /// Presses `combos` in order, checking the live target and significant fields right before
-    /// every guarded key (`return`, `keypadenter`, `space`), every risky shortcut (`⌘Return`,
-    /// `⌃Return`, Mail `⇧⌘D`, quit/logout/lock/force-quit, Finder delete/empty trash, messaging
-    /// Return), and every combo when `confirmEveryChange` is enabled.
+    /// Presses `combos` in order, each one on its own: the key before it has landed, `approveKey` judges where this one would
+    /// go now, and `confirmPlace` looks once more right before it.
     /// Every key that enters text (a character or a paste) reads the focused field first: a password field
     /// stops the action, a field of unknown kind asks, and the field is read once more right before the key.
     /// The user's own instant commands (`byUser`, "paste") are not the model's keys and skip that.
     /// Every consecutive risky shortcut gets its own fresh capture, approval, and re-verification.
     private func pressCheckingLiveTargets(_ combos: [KeyCombo], byUser: Bool, generation gen: Int) async throws {
-        var pending: [KeyCombo] = []
-        for combo in combos {
+        for (index, combo) in combos.enumerated() {
+            if index > 0 {
+                // What the previous key changed (app, window, tab, focus) has to show before this one is judged.
+                await settle(Self.switchesPlace(combos[index - 1]) ? Self.switchSettle : Self.keySettle)
+                try Task.checkCancellation()
+            }
             let entersText = combo.entersText && !byUser
             // Every Tab of the model, each repeat too, is pressed on its own: the next key or action first
             // sees where it went.
             let tabs = combo.tabsToAnotherField && !byUser
-            let front = env.frontmostApp()
-            let shortcutOp = RiskGate.riskyShortcutOperation(combo, bundleID: front?.bundleID, appName: front?.name)
-            let needsLiveCheck = LiveKeyCheck.isGuarded(combo) || shortcutOp != nil || settings.confirmEveryChange
-                || entersText || tabs
-            if needsLiveCheck {
-                if !pending.isEmpty {
-                    try await pressKeys(pending, generation: gen)
-                    pending.removeAll()
-                    await settle(Self.keySettle) // let the focus follow the keys before reading it
-                    try Task.checkCancellation()
-                }
-                await prepareKeyboard()
-                try await ensureKeyboardTarget()
-                try Task.checkCancellation()
-                // Before the checks, so that nothing comes between them and the key.
-                try await noteFocus(before: [combo], generation: gen)
-                var textField: ActuationAX.FocusedField?
-                if entersText {
-                    let field = try await focusForText(generation: gen)
-                    try refusePassword(field)
-                    textField = field
-                }
-                let kindUnknown = textField?.security == .unknown
-                let refreshedFront = env.frontmostApp()
-                let liveOp = RiskGate.riskyShortcutOperation(combo, bundleID: refreshedFront?.bundleID, appName: refreshedFront?.name)
-                let keyQuestion: LiveKeyCheck.Question?
-                if LiveKeyCheck.isGuarded(combo) {
-                    guard let target = await env.keyTarget(combo.key) else {
-                        throw ExecutorError.consentStopped(.unverifiable)
-                    }
-                    try Task.checkCancellation()
-                    keyQuestion = LiveKeyCheck.question(key: combo.key, target: target,
-                                                        appName: refreshedFront?.name ?? L10n.tr("risk.app_fallback"))
-                } else {
-                    keyQuestion = nil
-                }
-                let isRisky = liveOp != nil || keyQuestion != nil || kindUnknown
-                var isBound = false
-                if ConsentGuard.shouldConfirm(action: .key([combo]), isRisky: isRisky,
-                                              confirmEveryChange: settings.confirmEveryChange) {
-                    let operation = keyQuestion?.operation ?? liveOp ?? (kindUnknown ? .password : .shortcut)
-                    let displayCombo = KeyCombo(modifiers: combo.modifiers, key: combo.key).displayName
-                    // The character itself may be part of a secret: the question names only the app.
-                    let detail = kindUnknown && combo.typesCharacter
-                        ? L10n.format("risk.consent.type_into", refreshedFront?.name ?? L10n.tr("risk.app_fallback"))
-                        : L10n.format("risk.consent.shortcut_key", displayCombo)
-                    let request = ConsentCaptureRequest(
-                        operation: operation,
-                        operationDetail: detail,
-                        rawOperationPayload: "key:\(combo.modifiers.map(\.rawValue).sorted().joined(separator: "+"))+\(combo.key)",
-                        isRisky: isRisky,
-                        salt: ConsentGuard.newSalt(),
-                        isKeyAction: true,
-                        keyName: combo.key
-                    )
-                    let approved = try await requestLiveConsent(request, generation: gen)
-                    isBound = true
-                    await prepareKeyboard()
-                    try await ensureKeyboardTarget()
-                    try await verifyLiveAppMatches(approved.snapshot)
-                    try await verifyLiveConsent(approved, generation: gen)
-                }
-                if let textField {
-                    try await validateText(into: textField, isBound: isBound, pastes: combo.pastes, appPID: refreshedFront?.pid,
-                                           generation: gen)
-                }
-                try checkInstantKeyTarget()
-                if combo.repeatCount > 1 {
-                    let single = KeyCombo(modifiers: combo.modifiers, key: combo.key, repeatCount: 1)
-                    await pressInput([single])
-                    if entersText, combo.typesCharacter { hasSentText = true }
-                    for _ in 1..<combo.repeatCount {
-                        await settle(Self.keySettle)
-                        try Task.checkCancellation()
-                        try await pressCheckingLiveTargets([single], byUser: byUser, generation: gen)
-                    }
-                } else {
-                    await pressInput([combo])
-                    if entersText, combo.typesCharacter { hasSentText = true }
-                }
-            } else {
-                pending.append(combo)
+            await prepareKeyboard()
+            try await ensureKeyboardTarget()
+            try Task.checkCancellation()
+            // Before the checks, so that nothing comes between them and the key.
+            try await noteFocus(before: [combo], generation: gen)
+            var textField: ActuationAX.FocusedField?
+            if entersText {
+                let field = try await focusForText(generation: gen)
+                try refusePassword(field)
+                textField = field
             }
-        }
-        if !pending.isEmpty {
-            try await pressKeys(pending, generation: gen)
+            let judged = try await approveKey(combo, textField: textField, byUser: byUser, generation: gen)
+            if let clipboard = judged.clipboard, env.clipboard() != clipboard { throw ExecutorError.consentStopped(.changed) }
+            if let textField {
+                try await validateText(into: textField, isBound: judged.approval != nil, pastes: combo.pastes, place: judged.place,
+                                       generation: gen)
+            } else {
+                try await confirmPlace(judged.place)
+            }
+            try await confirmApproval(judged.approval, at: judged.place, clipboard: judged.clipboard, generation: gen)
+            // Nothing is awaited from here until the key.
+            let pressesEachRepeat = combo.repeatCount > 1
+                && (judged.isRisky || judged.place.focus?.page != nil || LiveKeyCheck.isGuarded(combo) || entersText || tabs
+                    || settings.confirmEveryChange)
+            let single = KeyCombo(modifiers: combo.modifiers, key: combo.key, repeatCount: 1)
+            await pressInput([pressesEachRepeat ? single : combo])
+            if entersText, combo.typesCharacter { hasSentText = true }
+            noteTerminalKey(combo, field: textField, at: judged.place)
+            if pressesEachRepeat {
+                for _ in 1..<combo.repeatCount {
+                    await settle(Self.keySettle)
+                    try Task.checkCancellation()
+                    try await pressCheckingLiveTargets([single], byUser: byUser, generation: gen)
+                }
+            }
         }
     }
 
-    /// Asks before pressing Return / KeypadEnter / Space (including the Return emitted by `\n` in `type`)
-    /// when it would press a risky button, accept a warning dialog, send a message, or when
-    /// `confirmEveryChange` is enabled. Stops without acting when the live target cannot be verified.
-    private func checkLiveKeyTarget(_ key: String, typedTail: String? = nil, isSensitiveField: Bool = false,
-                                    generation gen: Int) async throws {
-        guard let target = await env.keyTarget(key) else {
-            throw ExecutorError.consentStopped(.unverifiable)
+    /// Whether `combo` may bring another app, window or tab forward (⌘Tab, ⌘`, ⌃Tab, ⌘1, ⇧⌘], ⌘W). That takes longer than a key.
+    private static func switchesPlace(_ combo: KeyCombo) -> Bool {
+        guard combo.modifiers.contains(.command) || combo.modifiers.contains(.control) else { return false }
+        return ["tab", "`", "[", "]", "n", "t", "w"].contains(combo.key) || (combo.key.count == 1 && combo.key.allSatisfy(\.isNumber))
+    }
+
+    /// Judges one key, also the Return for a line break in typed text (`typedTail`), by where it would go now, and asks before
+    /// it presses a risky button, accepts a warning dialog, sends a message, runs or pastes into a terminal line, is a guarded
+    /// shortcut (quit, log out, Finder delete), goes to a web page without a readable address or a field of unknown kind, or
+    /// when `confirmEveryChange` is on. Stops when the live target can't be verified. The key may go only to the returned place,
+    /// and only after `confirmPlace` and `confirmApproval`.
+    private func approveKey(_ combo: KeyCombo, textField: ActuationAX.FocusedField? = nil, byUser: Bool = false,
+                            typedTail: String? = nil, isSensitiveField: Bool = false, generation gen: Int) async throws -> JudgedKey {
+        var place = await lookAtPlace { bundleID in
+            RiskGate.isTerminal(bundleID: bundleID) || (Self.isBrowser(bundleID) && RiskGate.returnSendsInChat(combo))
         }
         try Task.checkCancellation()
-        let front = env.frontmostApp()
-        let appName = front?.name ?? L10n.tr("risk.app_fallback")
-        let keyQuestion = LiveKeyCheck.question(key: key, target: target, appName: appName)
-        let isMessagingSend = (key == "return" || key == "keypadenter")
-            && RiskGate.isMessagingApp(bundleID: front?.bundleID, appName: front?.name)
-        let isRisky = keyQuestion != nil || isMessagingSend
-        guard ConsentGuard.shouldConfirm(action: .key([KeyCombo(key: key)]), isRisky: isRisky,
-                                         confirmEveryChange: settings.confirmEveryChange) else {
-            return
+        let bundleID = place.app?.bundleID
+        let appName = place.app?.name ?? L10n.tr("risk.app_fallback")
+        let kindUnknown = textField?.security == .unknown
+        let runsLine = RiskGate.runsTerminalLine(combo, bundleID: bundleID)
+        let pastesInTerminal = combo.pastes && !byUser && place.isTerminal
+        let riskyOperation = RiskGate.riskyShortcutOperation(combo, bundleID: bundleID, appName: place.app?.name,
+                                                             inBrowserChat: place.page == .chat)
+        let pageUnknown = place.page == .unknown && !byUser
+        // The browser answered, but reports no focused element.
+        let hasNoFocus = pageUnknown && place.focus?.isRead == true && place.focus?.element == nil
+        var keyQuestion: LiveKeyCheck.Question?
+        if LiveKeyCheck.isGuarded(combo) {
+            // Also in a terminal and without a focus: a yes to "run the line" must not press a dialog's Delete unseen.
+            guard let target = await env.keyTarget(combo.key) else { throw ExecutorError.consentStopped(.unverifiable) }
+            keyQuestion = LiveKeyCheck.question(key: combo.key, target: target, appName: appName)
+            try Task.checkCancellation()
         }
-        let op = keyQuestion?.operation ?? (isMessagingSend ? .send : .shortcut)
+        let isRisky = riskyOperation != nil || keyQuestion != nil || kindUnknown || pastesInTerminal || pageUnknown
+        if !isRisky, place.focus?.isRead == false { place.focus = nil } // nothing was judged by it
+        // ⌃Y inserts what the terminal itself has cut, not the clipboard.
+        let clipboard = pastesInTerminal && combo.key == "v" ? env.clipboard() : nil
+        guard ConsentGuard.shouldConfirm(action: .key([combo]), isRisky: isRisky,
+                                         confirmEveryChange: settings.confirmEveryChange) else {
+            return JudgedKey(place: place)
+        }
+
+        let operation = keyQuestion?.operation ?? riskyOperation
+            ?? (kindUnknown ? .password : (pastesInTerminal ? .type : (pageUnknown ? .submit : .shortcut)))
+        let detail: String
+        if kindUnknown, combo.typesCharacter {
+            // The character itself may be part of a secret: the question names only the app.
+            detail = L10n.format("risk.consent.type_into", appName)
+        } else if clipboard != nil {
+            detail = L10n.format("risk.consent.terminal_paste", appName)
+        } else if runsLine {
+            detail = L10n.format("risk.consent.terminal_run", appName)
+        } else {
+            detail = L10n.format("risk.consent.shortcut_key", KeyCombo(modifiers: combo.modifiers, key: combo.key).displayName)
+        }
+        // Only for what runs or pastes a line; quit, close and other shortcuts keep the strict rules. A risky button in a
+        // terminal's dialog is judged like one anywhere else.
+        let leavesWindowUnread = keyQuestion == nil && (runsLine || pastesInTerminal || hasNoFocus)
+        var notes = leavesWindowUnread || pageUnknown ? questionNotes(at: place) : []
+        if let clipboard {
+            let hides = textField.map(Self.isSensitive) ?? false
+            notes = (hides ? [L10n.tr("risk.consent.note.clipboard_secret")] : clipboard.notes) + notes
+        } else if pastesInTerminal {
+            notes.insert(L10n.tr("risk.consent.note.yank_unknown"), at: 0)
+        }
+        let modifiers = combo.modifiers.map(\.rawValue).sorted().joined(separator: "+")
         let request = ConsentCaptureRequest(
-            operation: op,
-            operationDetail: L10n.format("risk.consent.shortcut_key", KeyCombo(key: key).displayName),
-            rawOperationPayload: "key:\(key)|\(typedTail ?? "")",
+            operation: operation,
+            operationDetail: detail,
+            rawOperationPayload: ["key:\(modifiers)+\(combo.key)", typedTail ?? "", typedText(at: place) ?? "",
+                                  clipboard.map { "\($0.changeCount):\($0.digest?.base64EncodedString() ?? "")" } ?? ""].joined(separator: "|"),
             isRisky: isRisky,
             salt: ConsentGuard.newSalt(),
+            axElement: place.focus?.element,
             typedText: typedTail,
             typedTextIsSensitive: isSensitiveField,
             isKeyAction: true,
-            keyName: key
+            keyName: combo.key,
+            // ⌘Return and ⌃Return send in any app and always needed a readable recipient and message.
+            isBrowserChatSend: place.page == .chat && operation == .send && !isSensitiveField
+                && Set(combo.modifiers).isDisjoint(with: [.command, .control]),
+            leavesWindowUnread: leavesWindowUnread,
+            notes: notes
         )
         let approved = try await requestLiveConsent(request, generation: gen)
         await prepareKeyboard()
         try await ensureKeyboardTarget()
         try await verifyLiveAppMatches(approved.snapshot)
-        try await verifyLiveConsent(approved, generation: gen)
+        return JudgedKey(place: place, isRisky: isRisky, approval: approved, clipboard: clipboard)
+    }
+
+    // MARK: Where the keys go
+
+    /// The app in front, and with `readsFocus` for its bundle also the window, the focused element and the pages around it.
+    private func lookAtPlace(readsFocus: (String?) -> Bool) async -> KeyPlace {
+        var place = KeyPlace(app: env.frontmostApp())
+        let bundleID = place.app?.bundleID
+        if readsFocus(bundleID) { place.focus = await env.keyFocus(Self.isBrowser(bundleID)) }
+        return place
+    }
+
+    /// The last look right before a key or text, whether or not there was a question: `place` must still be what is in front.
+    /// The app is read last, and the caller posts the event without another `await`.
+    private func confirmPlace(_ place: KeyPlace) async throws {
+        if let focus = place.focus {
+            let now = await env.keyFocus(focus.page != nil)
+            try Task.checkCancellation()
+            guard focus.isRead, now.isRead else { throw ExecutorError.consentStopped(.unverifiable) }
+            guard now.isSame(as: focus) else { throw ExecutorError.consentStopped(.changed) }
+        }
+        try confirmApp(of: place)
+    }
+
+    /// After `confirmPlace`, the last step before a key or paste the user approved: what the question showed (conversation,
+    /// recipients, draft) is read again and must be the same. Then only checks that need no `await`, and the event.
+    private func confirmApproval(_ approval: ApprovedConsent?, at place: KeyPlace, clipboard: ActuationClipboard? = nil,
+                                 generation gen: Int) async throws {
+        if let approval {
+            try await verifyLiveConsent(approval, generation: gen)
+            try confirmApp(of: place)
+        }
+        if let clipboard, env.clipboardChangeCount() != clipboard.changeCount { throw ExecutorError.consentStopped(.changed) }
+    }
+
+    /// `confirmApp` for keys that select or delete what is there: like text, they need a known process.
+    private func confirmProcess(of place: KeyPlace) throws {
+        try confirmApp(of: place)
+        guard let pid = place.app?.pid, pid > 0 else { throw ExecutorError.consentStopped(.unverifiable) }
+    }
+
+    private func confirmApp(of place: KeyPlace) throws {
+        try checkInstantKeyTarget()
+        guard let was = place.app, let now = env.frontmostApp() else { throw ExecutorError.consentStopped(.unverifiable) }
+        guard now.pid == was.pid, now.bundleID == was.bundleID else { throw ExecutorError.consentStopped(.changed) }
+        // Two apps without a process number look the same. Their bundle is enough for a harmless key; text and everything
+        // risky is refused there (`validateText`, the consent snapshot).
+        guard now.pid > 0 || (place.focus == nil && now.bundleID != nil) else { throw ExecutorError.consentStopped(.unverifiable) }
+    }
+
+    /// Only a tab and plain line breaks may be among the characters typed into a terminal: the others act as keys there.
+    private func refuseControlCharacters(in text: String, bundleID: String?) throws {
+        guard RiskGate.isTerminal(bundleID: bundleID), RiskGate.hasControlCharacters(text) else { return }
+        throw ExecutorError.failed("text for a terminal must not contain control characters (only tab and line breaks); use `key` for keys such as escape or ctrl+c")
+    }
+
+    /// What the question says about a terminal line that can't be checked, or a page without a readable address.
+    private func questionNotes(at place: KeyPlace) -> [String] {
+        if place.page == .unknown { return [L10n.tr("risk.consent.note.page_unknown")] }
+        guard place.isTerminal else { return [] }
+        guard let typed = typedText(at: place) else { return [L10n.tr("risk.consent.note.terminal_unknown")] }
+        return [L10n.format("risk.consent.note.terminal_typed", ConsentGuard.preview(typed)), L10n.tr("risk.consent.note.terminal_rest")]
+    }
+
+    // MARK: What Hyperglide typed in a terminal
+
+    private func terminalLineIndex(at place: KeyPlace) -> Int? {
+        terminalLines.firstIndex { line in
+            guard line.pid == place.app?.pid else { return false }
+            guard let element = line.element, let other = place.focus?.element else {
+                return line.element == nil && place.focus?.element == nil
+            }
+            return CFEqual(element, other)
+        }
+    }
+
+    /// Nil when it isn't known; `fallback` when nothing was typed there since the last Return.
+    private func typedText(at place: KeyPlace, or fallback: String? = nil) -> String? {
+        guard let index = terminalLineIndex(at: place) else { return fallback }
+        return terminalLines[index].text
+    }
+
+    private func setTerminalLine(_ text: String?, at place: KeyPlace) {
+        if let index = terminalLineIndex(at: place) {
+            terminalLines[index].text = text
+        } else if let pid = place.app?.pid {
+            terminalLines.append(TerminalLine(pid: pid, element: place.focus?.element, text: text))
+        }
+    }
+
+    private func endTerminalLine(at place: KeyPlace) {
+        if let index = terminalLineIndex(at: place) { terminalLines.remove(at: index) }
+    }
+
+    private func noteTerminalKey(_ combo: KeyCombo, field: ActuationAX.FocusedField?, at place: KeyPlace) {
+        guard place.isTerminal else { return }
+        let isReturn = combo.modifiers.isEmpty && (combo.key == "return" || combo.key == "keypadenter")
+        if isReturn || (combo.modifiers == [.control] && (combo.key == "j" || combo.key == "m")) {
+            endTerminalLine(at: place)
+        } else if combo.modifiers.isEmpty, combo.typesCharacter, let field, !Self.isSensitive(field),
+                  let line = typedText(at: place, or: "") {
+            setTerminalLine(line + (combo.key == "space" ? " " : combo.key), at: place)
+        } else if !(combo.modifiers == [.command] && ["c", "n", "t", "tab", "`"].contains(combo.key)) { // these leave the line alone
+            setTerminalLine(nil, at: place)
+        }
+    }
+
+    private func breakTerminalLines(ofApp pid: Int32?) {
+        for index in terminalLines.indices where terminalLines[index].pid == pid { terminalLines[index].text = nil }
+    }
+
+    private func forgetTerminalLines() {
+        for index in terminalLines.indices { terminalLines[index].text = nil }
     }
 
     /// The focus after the Tab or Return in `note`. When the key probably moved focus (a Tab, or Return in
@@ -1889,6 +2410,10 @@ final class ActionExecutor: ActionExecuting {
 
     // MARK: - Live consent
 
+    private static func isBrowser(_ bundleID: String?) -> Bool {
+        bundleID.map(KnownApps.browserBundleIDs.contains) ?? false
+    }
+
     /// True when the immediately following queued action is guaranteed to run its own live-consent
     /// prompt, so showing a separate static/model `.confirm` first would ask the user twice.
     /// Never waives live consent: the next action unconditionally captures, asks, and re-verifies.
@@ -1898,7 +2423,8 @@ final class ActionExecutor: ActionExecuting {
         if RiskGate.riskQuestion(for: next, screen: resolver.lastObservation, openedApp: nil) != nil { return true }
         if case let .key(combos) = next {
             let front = env.frontmostApp()
-            if combos.contains(where: { RiskGate.riskyShortcutOperation($0, bundleID: front?.bundleID, appName: front?.name) != nil }) {
+            if combos.contains(where: { RiskGate.riskyShortcutOperation($0, bundleID: front?.bundleID, appName: front?.name) != nil
+                || ($0.pastes && RiskGate.isTerminal(bundleID: front?.bundleID)) }) {
                 return true
             }
         }
@@ -1907,6 +2433,7 @@ final class ActionExecutor: ActionExecuting {
 
     /// Captures the live target & fields, fails closed when unverifiable, and asks the user once.
     private func requestLiveConsent(_ request: ConsentCaptureRequest, generation gen: Int) async throws -> ApprovedConsent {
+        if request.isBrowserChatSend { await settle(Self.chatSettle) }
         let initial = await env.captureSnapshot(request)
         try Task.checkCancellation()
         guard gen == generation else { throw CancellationError() }

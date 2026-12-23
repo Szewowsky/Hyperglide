@@ -31,11 +31,10 @@ enum NoteCapture {
         case .text: return Contents()
         case .clipboard: return try await clipboard(.general)
         case .selection:
-            guard AXIsProcessTrusted(), let target = NSWorkspace.shared.frontmostApplication,
-                  target.processIdentifier != ProcessInfo.processInfo.processIdentifier else { throw NoteError.noSelection }
-            let pid = target.processIdentifier
+            guard AXIsProcessTrusted(), let pid = FrontApp.pid(),
+                  pid != ProcessInfo.processInfo.processIdentifier else { throw NoteError.noSelection }
             let quote = await Task.detached(priority: .utility) { selectedText(pid: pid) }.value
-            guard let quote, !quote.isEmpty, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+            guard let quote, !quote.isEmpty, FrontApp.pid() == pid
             else { throw NoteError.noSelection }
             return Contents(quote: quote)
         case .screen:

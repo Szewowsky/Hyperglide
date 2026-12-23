@@ -9,16 +9,17 @@ final class NoteShelf: NSObject, ObservableObject {
 
     @Published private(set) var notes: [ClipNote] = []
     @Published var filter: Filter = .all {
-        didSet {
-            if selectedID == nil { selectedID = filtered.first?.id }
-        }
+        didSet { settleSelection() }
     }
     @Published var query = "" {
-        didSet {
-            if selectedID == nil { selectedID = filtered.first?.id }
-        }
+        didSet { settleSelection() }
     }
-    @Published var selectedID: UUID?
+    @Published private(set) var selection = ShelfSelection()
+    /// The one selected entry. Nil while several are selected, so that nothing about “the selected entry” picks one of them.
+    var selectedID: UUID? {
+        get { selection.single }
+        set { selection = ShelfSelection(newValue) }
+    }
     @Published var problem: String?
     @Published var copiedID: UUID?
     var onAttachToT3: (() -> Void)?
@@ -86,11 +87,45 @@ final class NoteShelf: NSObject, ObservableObject {
 
     var filtered: [ClipNote] { visibleRows.map(\.note) }
 
+    /// The row in the detail pane. Nil while several are selected.
     func selection(in rows: [NoteArchive.ResolvedEntry]) -> NoteArchive.ResolvedEntry? {
-        rows.first { $0.note.id == selectedID } ?? rows.first
+        guard !selection.isMultiple else { return nil }
+        return rows.first { $0.note.id == selectedID } ?? rows.first
     }
 
     var selected: ClipNote? { selection(in: visibleRows)?.note }
+
+    // MARK: Selecting several entries
+
+    private var visibleIDs: [UUID] { filtered.map(\.id) }
+
+    /// Several selected entries, in the order of the list. Empty with one: that one has its own path (`remove(_: ClipNote)`).
+    var severalSelected: [UUID] { selection.isMultiple ? visibleIDs.filter(selection.ids.contains) : [] }
+
+    func toggleSelection(of id: UUID) { selection.toggle(id, in: visibleIDs) }
+
+    func extendSelection(to id: UUID) { selection.extend(to: id, in: visibleIDs) }
+
+    func selectAllVisible() { selection.selectAll(in: visibleIDs) }
+
+    /// Back from several entries to one. False when there was nothing to clear.
+    @discardableResult
+    func clearSeveralSelected() -> Bool {
+        guard selection.isMultiple else { return false }
+        selection.collapse(in: visibleIDs)
+        return true
+    }
+
+    func moveSelection(by delta: Int, extending: Bool) -> UUID? {
+        selection.move(by: delta, extending: extending, in: visibleIDs)
+    }
+
+    /// After a filter or search change: what is no longer visible leaves a selection of several, so it can't be deleted
+    /// unseen. A single selection stays, as the first row stands in for it.
+    private func settleSelection() {
+        if selection.isMultiple { selection.keep(visibleIDs) }
+        if selection.ids.isEmpty { selectedID = filtered.first?.id }
+    }
 
     private func approvalPositionLabel(_ row: NoteArchive.ResolvedEntry, scope: Filter) -> String {
         if scope == .all && row.position == row.typePosition { return String(row.position) }
@@ -382,6 +417,7 @@ final class NoteShelf: NSObject, ObservableObject {
             _ = try NoteArchive.resolve(in: notes, at: requested, content: .entry, scope: scope)
             return requested
         }
+        guard !selection.isMultiple else { throw NoteError.severalSelectedEntries }
         guard selectedID != nil, let id = selected?.id, let index = notes.firstIndex(where: { $0.id == id }) else {
             throw NoteError.noSelectedEntry
         }
@@ -394,12 +430,19 @@ final class NoteShelf: NSObject, ObservableObject {
         publish(entries, select: id)
     }
 
+    /// Without `id` a selection of several stays, less the entries that are gone.
     private func publish(_ entries: [ClipNote], select id: UUID?) {
+        var several = id == nil && selection.isMultiple ? selection : ShelfSelection()
+        several.keep(entries.map(\.id))
         notes = entries
         filter = .all
         query = ""
         copiedID = nil
-        selectedID = notes.first { $0.id == id }?.id ?? notes.first?.id
+        if several.ids.isEmpty {
+            selectedID = notes.first { $0.id == id }?.id ?? notes.first?.id
+        } else {
+            selection = several
+        }
     }
 
     func save(_ note: ClipNote) async throws {
@@ -415,6 +458,27 @@ final class NoteShelf: NSObject, ObservableObject {
         try await archive.trash(note.id)
         notes.removeAll { $0.id == note.id }
         selectedID = filtered.first?.id
+    }
+
+    /// Moves exactly these entries to the Trash, whatever is selected by now. Those that fail stay on the list, selected,
+    /// and `problem` says how many. An entry that is already gone counts as removed.
+    func remove(_ ids: [UUID]) async {
+        var removed: Set<UUID> = [], failed: Set<UUID> = []
+        for id in ids {
+            do {
+                try await archive.trash(id)
+                removed.insert(id)
+            } catch {
+                if await archive.contains(id) { failed.insert(id) } else { removed.insert(id) }
+            }
+        }
+        let before = visibleIDs
+        let start = before.firstIndex(where: removed.contains) ?? 0
+        let neighbor = before[start...].first { !removed.contains($0) } ?? before[..<start].last
+        notes.removeAll { removed.contains($0.id) }
+        let stillSelected = failed.intersection(before)
+        selection = stillSelected.isEmpty ? ShelfSelection(neighbor) : ShelfSelection(ids: stillSelected)
+        if !failed.isEmpty { problem = L10n.plural("notes.error.trash_several", failed.count) }
     }
 
     /// A cancelled task (a voice command after Stop or a mode change) stops after the image has loaded,
@@ -505,6 +569,10 @@ struct NoteShelfView: View {
     @ObservedObject var shelf: NoteShelf
     @State private var editing: ClipNote?
     @State private var deleting: ClipNote?
+    /// The entries the open question is about, fixed when it opened. Kept afterwards: the closing alert still shows the count.
+    @State private var deletingSeveral: [UUID] = []
+    @State private var asksToDeleteSeveral = false
+    @FocusState private var listFocused: Bool
     @ObservedObject private var l10n = AppLocalization.shared
 
     static func positionLabel(position: Int, typePosition: Int, hasImage: Bool, l10n: AppLocalization) -> String {
@@ -517,7 +585,7 @@ struct NoteShelfView: View {
         let visible = shelf.visibleRows
         let selectedRow = shelf.selection(in: visible)
         HStack(spacing: 0) {
-            sidebar(visible: visible, selectedID: selectedRow?.note.id).frame(width: 266)
+            sidebar(visible: visible, selectedIDs: shelf.selection.shown(in: visible.map(\.note.id))).frame(width: 266)
             Rectangle().fill(SettingsTheme.hairline).frame(width: 1)
             Group {
                 if let selectedRow {
@@ -525,6 +593,8 @@ struct NoteShelfView: View {
                                position: selectedRow.position, typePosition: selectedRow.typePosition,
                                edit: { editing = selectedRow.note }, remove: { deleting = selectedRow.note })
                         .id(selectedRow.note.id)
+                } else if shelf.selection.isMultiple {
+                    severalSelected
                 } else {
                     empty
                 }
@@ -535,6 +605,7 @@ struct NoteShelfView: View {
         .background(SettingsTheme.canvas)
         .foregroundStyle(.white)
         .environment(\.colorScheme, .dark)
+        .followsLook()
         .sheet(item: $editing) { note in
             NoteEditor(shelf: shelf, draft: note)
         }
@@ -547,19 +618,92 @@ struct NoteShelfView: View {
                 }
             }
         }
+        .alert(l10n.plural("notes.alert.trash_several_title", deletingSeveral.count), isPresented: $asksToDeleteSeveral) {
+            Button(l10n.tr("notes.alert.cancel"), role: .cancel) {}
+            Button(l10n.tr("notes.alert.trash_confirm"), role: .destructive) {
+                let ids = deletingSeveral
+                Task { await shelf.remove(ids) }
+            }
+        }
         .alert(l10n.tr("notes.alert.error_title"), isPresented: Binding(get: { shelf.problem != nil }, set: { if !$0 { shelf.problem = nil } })) {
             Button(l10n.tr("notes.ok")) {}
         } message: { Text(shelf.problem ?? "") }
         .onChange(of: selectedRow?.note.id) { _, _ in shelf.copiedID = nil }
-        .onExitCommand { NSApp.keyWindow?.performClose(nil) }
+        .onChange(of: shelf.selection.ids.count) { old, new in
+            guard new > 0, max(old, new) > 1 else { return }
+            AccessibilityNotification.Announcement(l10n.plural("notes.selection.count", new)).post()
+        }
+        // ⌘A while typing goes to the text field, which is asked first.
+        .onCommand(#selector(NSText.selectAll(_:))) { shelf.selectAllVisible() }
+        .onExitCommand {
+            if !shelf.clearSeveralSelected() { NSApp.keyWindow?.performClose(nil) }
+        }
     }
 
-    private func sidebar(visible: [NoteArchive.ResolvedEntry], selectedID: UUID?) -> some View {
+    private func askToDeleteSeveral() {
+        let ids = shelf.severalSelected
+        guard !ids.isEmpty else { return }
+        deletingSeveral = ids
+        asksToDeleteSeveral = true
+    }
+
+    /// A click as in Finder: ⌘ adds or takes away, ⇧ selects a range, a plain one selects a single entry.
+    private func pick(_ id: UUID) {
+        let modifiers = NSEvent.modifierFlags
+        if modifiers.contains(.shift) {
+            shelf.extendSelection(to: id)
+        } else if modifiers.contains(.command) {
+            shelf.toggleSelection(of: id)
+        } else {
+            shelf.selectedID = id
+        }
+        listFocused = true
+    }
+
+    private var severalSelected: some View {
+        VStack(spacing: 16) {
+            Image(systemName: "checkmark.circle")
+                .font(.system(size: 30)).foregroundStyle(Color.uiAccent)
+                .accessibilityHidden(true)
+            Text(l10n.plural("notes.selection.count", shelf.selection.ids.count))
+                .font(.title3.weight(.semibold)).monospacedDigit()
+            HStack(spacing: 10) {
+                Button(l10n.tr("notes.selection.clear")) { shelf.clearSeveralSelected() }
+                Button(role: .destructive, action: askToDeleteSeveral) {
+                    Label(l10n.tr("notes.detail.delete_help"), systemImage: "trash")
+                }
+                // Only for the list: while typing, ⌘⌫ deletes text.
+                .keyboardShortcut(listFocused ? KeyboardShortcut(.delete, modifiers: .command) : nil)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.large)
+        }
+        .padding(24)
+    }
+
+    private func sidebar(visible: [NoteArchive.ResolvedEntry], selectedIDs: Set<UUID>) -> some View {
         VStack(alignment: .leading, spacing: 11) {
-            HStack {
-                Text(l10n.tr("notes.sidebar.title")).font(.system(size: 21, weight: .semibold))
-                Text("\(shelf.notes.count)").foregroundStyle(.secondary).monospacedDigit()
-                Spacer()
+            HStack(spacing: 6) {
+                Text(l10n.tr("notes.sidebar.title")).font(.system(size: 21, weight: .semibold)).fixedSize()
+                Text("\(shelf.notes.count)").foregroundStyle(.secondary).monospacedDigit().fixedSize()
+                Spacer(minLength: 0)
+                if visible.count > 1 {
+                    Button {
+                        shelf.selectAllVisible()
+                        listFocused = true
+                    } label: {
+                        ViewThatFits(in: .horizontal) {
+                            Text(l10n.tr("notes.selection.all")).fixedSize()
+                            Image(systemName: "checklist")
+                        }
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                        .frame(height: 28).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .layoutPriority(1)
+                    .help(l10n.tr("notes.selection.all_help"))
+                    .accessibilityLabel(l10n.tr("notes.selection.all"))
+                }
                 Button { editing = ClipNote(kind: .text, source: "", caption: "") } label: {
                     Image(systemName: "square.and.pencil").font(.system(size: 15)).foregroundStyle(Color.uiAccent)
                         .frame(width: 28, height: 28).contentShape(Rectangle())
@@ -592,46 +736,72 @@ struct NoteShelfView: View {
             .controlSize(.small)
             .frame(maxWidth: .infinity)
             .padding(.horizontal, 4)
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 3) {
-                    ForEach(visible, id: \.note.id) { row in
-                        let note = row.note
-                        let isSelected = selectedID == note.id
-                        let badge = Self.positionLabel(position: row.position, typePosition: row.typePosition,
-                                                       hasImage: note.hasImage, l10n: l10n)
-                        let sourceLabel = note.source.isEmpty ? note.kind.name : note.source
-                        Button { shelf.selectedID = note.id } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: note.kind.symbol)
-                                    .foregroundStyle(isSelected ? Color.uiAccent : Color.secondary)
-                                    .frame(width: 30, height: 30)
-                                    .background(.white.opacity(0.05), in: Circle())
-                                    .accessibilityHidden(true)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(badge)
-                                        .font(.system(size: 11, weight: .medium))
-                                        .monospacedDigit()
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 3) {
+                        ForEach(visible, id: \.note.id) { row in
+                            let note = row.note
+                            let isSelected = selectedIDs.contains(note.id)
+                            let badge = Self.positionLabel(position: row.position, typePosition: row.typePosition,
+                                                           hasImage: note.hasImage, l10n: l10n)
+                            let sourceLabel = note.source.isEmpty ? note.kind.name : note.source
+                            Button { pick(note.id) } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: note.kind.symbol)
                                         .foregroundStyle(isSelected ? Color.uiAccent : Color.secondary)
-                                        .lineLimit(1)
-                                    Text(note.title)
-                                        .font(.system(size: 13, weight: .medium))
-                                        .lineLimit(2)
-                                    Text(sourceLabel)
-                                        .lineLimit(1)
-                                        .font(.system(size: 11))
-                                        .foregroundStyle(.secondary)
+                                        .frame(width: 30, height: 30)
+                                        .background(.white.opacity(0.05), in: Circle())
+                                        .accessibilityHidden(true)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(badge)
+                                            .font(.system(size: 11, weight: .medium))
+                                            .monospacedDigit()
+                                            .foregroundStyle(isSelected ? Color.uiAccent : Color.secondary)
+                                            .lineLimit(1)
+                                        Text(note.title)
+                                            .font(.system(size: 13, weight: .medium))
+                                            .lineLimit(2)
+                                        Text(sourceLabel)
+                                            .lineLimit(1)
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer(minLength: 0)
                                 }
-                                Spacer(minLength: 0)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 8)
+                                .background(isSelected ? SettingsTheme.rowActive : Color.clear,
+                                            in: RoundedRectangle(cornerRadius: 12))
+                                .overlay {
+                                    if isSelected && listFocused {
+                                        RoundedRectangle(cornerRadius: 12).strokeBorder(Color.uiAccent.opacity(0.4))
+                                    }
+                                }
+                                .contentShape(Rectangle())
                             }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 8)
-                            .background(isSelected ? SettingsTheme.rowActive : Color.clear,
-                                        in: RoundedRectangle(cornerRadius: 12))
-                            .contentShape(Rectangle())
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(isSelected ? .isSelected : [])
+                            .accessibilityAction(named: l10n.tr(isSelected ? "notes.selection.remove_a11y" : "notes.selection.add_a11y")) {
+                                shelf.toggleSelection(of: note.id)
+                            }
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityAddTraits(isSelected ? .isSelected : [])
                     }
+                }
+                .focusable()
+                .focusEffectDisabled()
+                .focused($listFocused)
+                .onKeyPress(keys: [.upArrow, .downArrow]) { press in
+                    if let id = shelf.moveSelection(by: press.key == .upArrow ? -1 : 1,
+                                                    extending: press.modifiers.contains(.shift)) {
+                        proxy.scrollTo(id)
+                    }
+                    return .handled
+                }
+                // ⌫ arrives as U+007F, which isn't `.delete` (U+0008).
+                .onKeyPress(keys: [.delete, "\u{7F}", .deleteForward], phases: .down) { _ in
+                    guard shelf.selection.isMultiple else { return .ignored }
+                    askToDeleteSeveral()
+                    return .handled
                 }
             }
             Label(l10n.tr("notes.local_only"), systemImage: "lock")

@@ -451,6 +451,38 @@ public enum KnownApps {
     public static let tabbedBundleIDs: Set<String> = browserBundleIDs.union([
         "com.apple.finder", "com.apple.Terminal", "com.googlecode.iterm2",
     ])
+
+    /// Apps where a line break runs what was typed.
+    public static let terminalBundleIDs: Set<String> = [
+        "com.apple.Terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty", "net.kovidgoyal.kitty",
+        "org.alacritty", "io.alacritty", "com.github.wez.wezterm", "dev.warp.Warp-Stable", "dev.warp.Warp-Preview",
+        "co.zeit.hyper", "org.tabby", "com.raphaelamorim.rio", "dev.commandline.waveterm",
+    ]
+
+    /// Web chats where Return sends, by exact host. An empty list means every page of the host; otherwise only
+    /// these paths and what is under them.
+    private static let browserChatPages: [String: [String]] = [
+        "web.whatsapp.com": [], "web.telegram.org": [], "app.slack.com": [], "chat.google.com": [],
+        "teams.microsoft.com": [], "teams.live.com": [], "teams.cloud.microsoft": [],
+        "messenger.com": [], "www.messenger.com": [],
+        "discord.com": ["/channels", "/app"],
+        "facebook.com": ["/messages"], "www.facebook.com": ["/messages"],
+        "messages.google.com": ["/web"],
+        "mail.google.com": ["/chat"],
+        "instagram.com": ["/direct"], "www.instagram.com": ["/direct"],
+        "x.com": ["/messages", "/i/chat"],
+        "linkedin.com": ["/messaging"], "www.linkedin.com": ["/messaging"],
+    ]
+
+    /// Whether `url` is a page of a known web chat. The host must match exactly, so a chat's address inside
+    /// another host, a path or a query doesn't count.
+    public static func isBrowserChat(_ url: URL) -> Bool {
+        guard ["https", "http"].contains(url.scheme?.lowercased()), let host = url.host?.lowercased(),
+              let paths = browserChatPages[host] else { return false }
+        // Gmail keeps its address and shows the open chat after the #.
+        if host == "mail.google.com", let fragment = url.fragment, fragment == "chat" || fragment.hasPrefix("chat/") { return true }
+        return paths.isEmpty || paths.contains { url.path == $0 || url.path.hasPrefix($0 + "/") }
+    }
 }
 
 /// Short tips about an app's quirks, shown to the model in the `<screen>` block while that app is in front.

@@ -921,13 +921,13 @@ final class AIProviderCenterTests: XCTestCase {
                 let contentBounds = contentView.convert(contentView.bounds, to: nil).insetBy(dx: -1, dy: -1)
                 let topNodes = accessibleLayoutNodes(in: window)
 
-                // 1. Sidebar: seven evenly spaced rows of comfortable click height, plus a separated footer.
+                // 1. Sidebar: eight evenly spaced rows of comfortable click height, plus a separated footer.
                 let sidebarButtons = topNodes.filter { $0.role == "AXButton" && $0.frame.maxX <= sidebarWidth + 1 }
                 let rowNodes = try sectionTitles.map { title -> AccessibleLayoutNode in
                     try XCTUnwrap(sidebarButtons.first(where: { $0.matchesText(title) }),
                                   "Missing sidebar row '\(title)' (\(place))")
                 }
-                XCTAssertEqual(rowNodes.count, 7, place)
+                XCTAssertEqual(rowNodes.count, 8, place)
                 let rowHeights = rowNodes.map(\.frame.height)
                 let minRowHeight = try XCTUnwrap(rowHeights.min())
                 let maxRowHeight = try XCTUnwrap(rowHeights.max())

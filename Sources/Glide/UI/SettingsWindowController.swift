@@ -358,6 +358,7 @@ struct SettingsView: View {
                 containerWidth = width
             }
         }
+        .followsLook()
     }
 
     private func switchSection(_ section: SettingsSection) {
@@ -373,12 +374,15 @@ struct SettingsView: View {
 
     private var detailPane: some View {
         VStack(spacing: 0) {
-            SettingsDetailHeader(
-                section: navigation.selectedSection,
-                badgeText: headerBadge?.text,
-                badgeTone: headerBadge?.tone ?? .neutral,
-                compact: isCompactWidth
-            )
+            // The look starts with its live preview; the sidebar names the section.
+            if navigation.selectedSection != .appearance {
+                SettingsDetailHeader(
+                    section: navigation.selectedSection,
+                    badgeText: headerBadge?.text,
+                    badgeTone: headerBadge?.tone ?? .neutral,
+                    compact: isCompactWidth
+                )
+            }
             sectionContent
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .tint(Color.uiAccent)
@@ -389,6 +393,8 @@ struct SettingsView: View {
     @ViewBuilder
     private var sectionContent: some View {
         switch navigation.selectedSection {
+        case .appearance:
+            SettingsAppearanceView(settings: settings, compact: isCompactWidth)
         case .ai:
             SettingsAISectionView(
                 settings: settings,
@@ -422,7 +428,7 @@ struct SettingsView: View {
                 }
             )
         case .behavior:
-            SettingsBehaviorSectionView(settings: settings, loginItem: loginItem)
+            SettingsBehaviorSectionView(settings: settings, loginItem: loginItem, onOpenAppearance: { switchSection(.appearance) })
         case .permissions:
             SettingsPermissionsSectionView(permissions: permissions)
         }
@@ -445,7 +451,7 @@ struct SettingsView: View {
             let grantedCount = all.filter { permissions.state($0) == .granted }.count
             let missingRequired = all.contains { $0.isRequired && permissions.state($0) != .granted }
             return (L10n.format("permissions.header.badge", String(grantedCount), String(all.count)), missingRequired ? .warning : .positive)
-        case .ai, .voice, .shortcuts, .commands, .behavior:
+        case .appearance, .ai, .voice, .shortcuts, .commands, .behavior:
             return nil
         }
     }

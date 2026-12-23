@@ -374,7 +374,7 @@ def main():
               "permissionMode": "default", "apiKeySource": "none"})
         sys.stdout.write('{"type":"rate_limit')
         sys.stdout.flush()
-    if os.environ.get("FAKE_CLAUDE_CLOSE_STDIN_ON_INIT") == "1":
+    if os.environ.get("FAKE_CLAUDE_CLOSE_STDIN_ON_INIT") in ("1", "hang"):
         try:
             os.close(0)
         except OSError:
@@ -382,7 +382,11 @@ def main():
         emit({"type": "system", "subtype": "init", "cwd": cwd, "session_id": SESSION_ID,
               "tools": [], "mcp_servers": [], "model": arg_value("--model") or "fake-model",
               "permissionMode": "default", "apiKeySource": "none"})
+        if os.environ["FAKE_CLAUDE_CLOSE_STDIN_ON_INIT"] == "hang":
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
         log_event({"event": "stdin_closed_early", "cwd": cwd})
+        while os.environ["FAKE_CLAUDE_CLOSE_STDIN_ON_INIT"] == "hang":
+            time.sleep(0.1)
         time.sleep(0.3)
         return 0
     if os.environ.get("FAKE_CLAUDE_NO_READ_STDIN") != "1":

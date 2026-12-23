@@ -17,6 +17,14 @@ struct ConsentCaptureRequest: @unchecked Sendable {
     var isKeyAction: Bool
     var keyName: String?
     var allowMissingWindow: Bool
+    /// A send in a web chat (`KnownApps.isBrowserChat`). In the chat's message field it may ask after an incomplete read.
+    var isBrowserChatSend: Bool
+    /// The window's contents are not read, and `notes` say so (`ConsentSnapshot.leavesWindowUnread`).
+    var leavesWindowUnread: Bool
+    /// Finished lines that the question shows (`ConsentSnapshot.notes`).
+    var notes: [String]
+    /// `typedText` replaces what is in the field, so the field's own text is not part of the message.
+    var replacesFieldText: Bool
     /// Live handle kept only for the duration of a single action (never stored across actions).
     var axElement: AXUIElement?
 
@@ -24,7 +32,9 @@ struct ConsentCaptureRequest: @unchecked Sendable {
          isRisky: Bool, salt: Data, elementID: Int? = nil, axElement: AXUIElement? = nil,
          point: CGPoint? = nil, typedText: String? = nil, typedTextIsSensitive: Bool = false,
          expectedApp: (pid: Int32, name: String, bundleID: String?)? = nil,
-         isKeyAction: Bool = false, keyName: String? = nil, allowMissingWindow: Bool = false) {
+         isKeyAction: Bool = false, keyName: String? = nil, allowMissingWindow: Bool = false,
+         isBrowserChatSend: Bool = false, replacesFieldText: Bool = false,
+         leavesWindowUnread: Bool = false, notes: [String] = []) {
         self.operation = operation
         self.operationDetail = operationDetail
         self.rawOperationPayload = rawOperationPayload
@@ -39,6 +49,47 @@ struct ConsentCaptureRequest: @unchecked Sendable {
         self.isKeyAction = isKeyAction
         self.keyName = keyName
         self.allowMissingWindow = allowMissingWindow
+        self.isBrowserChatSend = isBrowserChatSend
+        self.replacesFieldText = replacesFieldText
+        self.leavesWindowUnread = leavesWindowUnread
+        self.notes = notes
+    }
+}
+
+/// What a paste shortcut would insert, without the text itself: only its digest and the lines for the question. Compared
+/// again before the key, never kept longer than one action.
+struct ActuationClipboard: Equatable {
+    let changeCount: Int
+    /// Nil when there is no plain text (an image, files) or it was not read.
+    let digest: Data?
+    /// The lines about it for the question in a terminal.
+    let notes: [String]
+
+    /// Marked by a password manager, or by an app that put it there for a moment: never read.
+    private static let unreadTypes: Set<String> = ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType",
+                                                   "com.agilebits.onepassword"]
+
+    init(changeCount: Int, types: [String] = [], text read: () -> String?) {
+        self.changeCount = changeCount
+        guard Self.unreadTypes.isDisjoint(with: types) else {
+            digest = nil
+            notes = [L10n.tr("risk.consent.note.clipboard_secret")]
+            return
+        }
+        guard let text = read(), !text.isEmpty else {
+            digest = nil
+            notes = [L10n.tr("risk.consent.note.clipboard_no_text")]
+            return
+        }
+        digest = ConsentGuard.digest(text, salt: Data())
+        let isHidden = !text.trimmingCharacters(in: .whitespacesAndNewlines).contains(where: \.isWhitespace) || ConsentGuard.looksSecret(text)
+        notes = [isHidden ? L10n.tr("risk.consent.note.clipboard_secret") : L10n.format("risk.consent.note.clipboard", ConsentGuard.preview(text))]
+            + (text.contains(where: \.isNewline) ? [L10n.tr("risk.consent.note.clipboard_lines")] : [])
+    }
+
+    @MainActor
+    static func current(_ board: NSPasteboard = .general) -> ActuationClipboard {
+        ActuationClipboard(changeCount: board.changeCount, types: board.types?.map(\.rawValue) ?? []) { board.string(forType: .string) }
     }
 }
 
@@ -67,13 +118,22 @@ struct ActuationConsentEnvironment {
         await ActuationAX.relation(of: $0, to: $1)
     }
     var hits: @MainActor (_ element: AXUIElement, _ point: CGPoint) -> Bool = { ActuationAX.hits($0, at: $1) }
+    /// Nil when it couldn't be read to the end.
+    var isInsideWebArea: @MainActor (_ element: AXUIElement) async -> Bool? = { await ActuationAX.isInsideWebArea($0) }
+    /// The window and element the keys go to, and with `readsPage` the web pages around them. Asked only in terminals and
+    /// browsers.
+    var keyFocus: @MainActor (_ readsPage: Bool) async -> ActuationAX.KeyFocus = { await ActuationAX.keyFocus(readsPage: $0) }
+    var clipboard: @MainActor () -> ActuationClipboard = { .current() }
+    /// Cheap enough for the very last moment before a key.
+    var clipboardChangeCount: @MainActor () -> Int = { NSPasteboard.general.changeCount }
+
+    /// The app in front with its real process, also when macOS reports -1 for it.
+    static func frontApp(_ probe: FrontAppProbe = FrontAppProbe()) -> (pid: Int32, name: String, bundleID: String?)? {
+        FrontApp.known(probe).map { (pid: $0.pid, name: $0.name ?? L10n.tr("risk.app_fallback"), bundleID: $0.bundleID) }
+    }
 
     static let live = ActuationConsentEnvironment(
-        frontmostApp: {
-            NSWorkspace.shared.frontmostApplication.map {
-                (pid: $0.processIdentifier, name: $0.localizedName ?? L10n.tr("risk.app_fallback"), bundleID: $0.bundleIdentifier)
-            }
-        },
+        frontmostApp: { ActuationConsentEnvironment.frontApp() },
         ownPID: { ProcessInfo.processInfo.processIdentifier },
         uptime: { ProcessInfo.processInfo.systemUptime },
         captureSnapshot: { request in
@@ -91,7 +151,11 @@ struct ActuationConsentEnvironment {
                 expectedApp: request.expectedApp,
                 isKeyAction: request.isKeyAction,
                 keyName: request.keyName,
-                allowMissingWindow: request.allowMissingWindow
+                allowMissingWindow: request.allowMissingWindow,
+                isBrowserChatSend: request.isBrowserChatSend,
+                replacesFieldText: request.replacesFieldText,
+                leavesWindowUnread: request.leavesWindowUnread,
+                notes: request.notes
             )
         },
         hitElement: { point in await ActuationAX.hitElement(at: point) },
@@ -110,7 +174,8 @@ struct ActuationInputHooks {
     var mouseLocation: (@MainActor () -> CGPoint)?
     var moveMouse: (@MainActor (CGPoint, TimeInterval) async -> Void)?
     var click: (@MainActor (CGPoint, MouseButton, Int, [KeyModifier]) async -> Void)?
-    var drag: (@MainActor (CGPoint, CGPoint, TimeInterval) async -> Void)?
+    /// The last argument answers where to let go, asked right before that.
+    var drag: (@MainActor (CGPoint, CGPoint, TimeInterval, @MainActor () async -> CGPoint) async -> Void)?
     var scroll: (@MainActor (CGPoint?, Int, Int) async -> Void)?
     var type: (@MainActor (String) async -> Void)?
     var press: (@MainActor ([KeyCombo]) async -> Void)?

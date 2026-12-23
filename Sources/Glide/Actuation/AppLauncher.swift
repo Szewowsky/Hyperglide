@@ -166,8 +166,14 @@ final class AppLauncher {
 
     // MARK: - Launching
 
+    /// The app macOS says it opened. Its process may be -1 (Discord, Steam); then the bundle tells it apart.
+    private struct OpenedApp: Sendable {
+        var pid: pid_t
+        var bundleID: String?
+    }
+
     private func launch(_ target: LaunchTarget) async throws -> OpenResult {
-        let pid: pid_t
+        let opened: OpenedApp
         let name: String
         let wasRunning: Bool
         switch target {
@@ -176,32 +182,32 @@ final class AppLauncher {
             wasRunning = true
             if let url = app.bundleURL {
                 // Re-opening a running app activates it and, like a Dock click, reopens a window if it has none.
-                pid = try await openApplication(at: url, name: name)
+                opened = try await openApplication(at: url, name: name)
             } else {
-                pid = app.processIdentifier // activated below
+                opened = OpenedApp(pid: app.processIdentifier, bundleID: app.bundleIdentifier) // activated below
             }
         case let .installed(url, appName):
             name = appName
             wasRunning = false
-            pid = try await openApplication(at: url, name: name)
+            opened = try await openApplication(at: url, name: name)
         }
         // A Stop or a mode change during the launch. `configuration.activates` may already have brought the app
         // forward, and that is not undone; only the unhide and activate below are skipped.
         try Task.checkCancellation()
 
-        if let app = NSRunningApplication(processIdentifier: pid) {
+        if let app = NSRunningApplication(processIdentifier: opened.pid) {
             if app.isHidden { app.unhide() }
             if !app.isActive {
                 NSApplication.shared.yieldActivation(to: app)
                 app.activate()
             }
         }
-        let isFrontmost = try await waitUntilFrontmost(pid: pid)
+        let frontPID = try await waitUntilFrontmost(opened)
         let verb = wasRunning ? "switched to" : "opened"
-        guard isFrontmost else {
-            return OpenResult(message: "\(verb) \(name), but it is not in front yet", notFrontmost: (pid, name), pid: pid)
+        guard let frontPID else {
+            return OpenResult(message: "\(verb) \(name), but it is not in front yet", notFrontmost: (opened.pid, name), pid: opened.pid)
         }
-        return OpenResult(message: "\(verb) \(name)", notFrontmost: nil, pid: pid)
+        return OpenResult(message: "\(verb) \(name)", notFrontmost: nil, pid: frontPID)
     }
 
     /// Opens a web page in a new tab of `browser` (rather than the default browser), for when the
@@ -219,10 +225,10 @@ final class AppLauncher {
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = true
         let openForTesting = openURLForTesting
-        let pid: pid_t = try await withCheckedThrowingContinuation { continuation in
+        let opened: OpenedApp = try await withCheckedThrowingContinuation { continuation in
             let completion: @Sendable (NSRunningApplication?, Error?) -> Void = { app, error in
                 if let app {
-                    continuation.resume(returning: app.processIdentifier)
+                    continuation.resume(returning: OpenedApp(pid: app.processIdentifier, bundleID: app.bundleIdentifier))
                 } else {
                     continuation.resume(throwing: AppLauncherError.openFailed(shortDisplay, reason: error?.localizedDescription))
                 }
@@ -235,23 +241,23 @@ final class AppLauncher {
                 NSWorkspace.shared.open(url, configuration: configuration, completionHandler: completion)
             }
         }
-        let appName = NSRunningApplication(processIdentifier: pid)?.localizedName
+        let appName = NSRunningApplication(processIdentifier: opened.pid)?.localizedName
         let message = "opened \(shortDisplay)" + (appName.map { " in \($0)" } ?? "")
-        guard try await waitUntilFrontmost(pid: pid) else {
+        guard let frontPID = try await waitUntilFrontmost(opened) else {
             return OpenResult(message: message + ", but it is not in front yet",
-                              notFrontmost: (pid, appName ?? "the app that opened it"), pid: pid)
+                              notFrontmost: (opened.pid, appName ?? "the app that opened it"), pid: opened.pid)
         }
-        return OpenResult(message: message, notFrontmost: nil, pid: pid)
+        return OpenResult(message: message, notFrontmost: nil, pid: frontPID)
     }
 
-    private func openApplication(at url: URL, name: String) async throws -> pid_t {
+    private func openApplication(at url: URL, name: String) async throws -> OpenedApp {
         try Task.checkCancellation()
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = true
         return try await withCheckedThrowingContinuation { continuation in
             NSWorkspace.shared.openApplication(at: url, configuration: configuration) { app, error in
                 if let app {
-                    continuation.resume(returning: app.processIdentifier)
+                    continuation.resume(returning: OpenedApp(pid: app.processIdentifier, bundleID: app.bundleIdentifier))
                 } else {
                     continuation.resume(throwing: AppLauncherError.launchFailed(name, reason: error?.localizedDescription))
                 }
@@ -259,12 +265,13 @@ final class AppLauncher {
         }
     }
 
-    /// Polls until `pid` owns the frontmost app; false after the timeout. Throws on cancellation.
-    private func waitUntilFrontmost(pid: pid_t) async throws -> Bool {
+    /// Polls until `app` is in front and gives its real process; nil after the timeout. Throws on cancellation.
+    private func waitUntilFrontmost(_ app: OpenedApp) async throws -> pid_t? {
         let deadline = ProcessInfo.processInfo.systemUptime + Self.frontmostTimeout
         while true {
-            if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid { return true }
-            if ProcessInfo.processInfo.systemUptime >= deadline { return false }
+            if let front = FrontApp.current(),
+               app.pid > 0 ? front.pid == app.pid : (app.bundleID != nil && front.bundleID == app.bundleID) { return front.pid }
+            if ProcessInfo.processInfo.systemUptime >= deadline { return nil }
             try await Task.sleep(for: Self.frontmostPoll)
         }
     }

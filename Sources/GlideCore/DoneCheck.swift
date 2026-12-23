@@ -31,7 +31,7 @@ public enum DoneCheck {
     public static func refusal(lastUIAction: Action?, before: Int?, after: ScreenObservation, openedApp: String?,
                                openedPID: Int32? = nil, focused: UIElementInfo? = nil, sparseThreshold: Int) -> String? {
         if let openedApp, isAppName(openedApp), !after.appName.isEmpty,
-           !(openedPID.map { $0 != 0 && $0 == after.pid } ?? false),
+           !(openedPID.map { $0 > 0 && $0 == after.pid } ?? false),
            !sameApp(openedApp, front: after.appName, bundleID: after.bundleID) {
             return "“\(openedApp)” is not in front (\(after.appName) is)"
         }

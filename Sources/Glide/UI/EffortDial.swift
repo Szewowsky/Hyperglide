@@ -236,6 +236,12 @@ struct EffortDial: View {
         .onChange(of: options) { _, newOptions in
             session.syncExternal(options: newOptions, selected: selected)
         }
+        .task(id: peakBurstDate) {
+            // Its timeline would go on ticking after the burst is over.
+            guard peakBurstDate != nil else { return }
+            try? await Task.sleep(for: .milliseconds(320))
+            if !Task.isCancelled { peakBurstDate = nil }
+        }
     }
 
     // MARK: - Subviews
@@ -488,9 +494,9 @@ struct EffortDial: View {
         if isIntense {
             return LinearGradient(
                 colors: [
-                    Color(red: 0.85, green: 0.30, blue: 0.08),
+                    Color.uiDeep,
                     Color.uiAccent,
-                    Color(red: 1.0, green: 0.60, blue: 0.18),
+                    Color.uiSoft,
                 ],
                 startPoint: .leading,
                 endPoint: .trailing
@@ -498,7 +504,7 @@ struct EffortDial: View {
         }
         return LinearGradient(
             colors: [
-                Color(red: 0.90, green: 0.35, blue: 0.12),
+                Color.uiDeep,
                 Color.uiAccent,
             ],
             startPoint: .leading,
@@ -509,8 +515,8 @@ struct EffortDial: View {
     private static func intenseTextGradient(dark: Bool) -> LinearGradient {
         LinearGradient(
             colors: dark
-                ? [Color(red: 1.0, green: 0.72, blue: 0.28), Color.uiAccent]
-                : [Color(red: 0.82, green: 0.30, blue: 0.06), Color.uiAccent],
+                ? [Color.uiLight, Color.uiAccent]
+                : [Color.uiDeep, Color.uiAccent],
             startPoint: .leading,
             endPoint: .trailing
         )
@@ -593,8 +599,8 @@ private struct EffortPeakBurst: View {
     let startDate: Date
 
     private static let palette: [Color] = [
-        Color(red: 1.0, green: 0.88, blue: 0.52),
-        Color(red: 1.0, green: 0.68, blue: 0.24),
+        Color.uiLight,
+        Color.uiSoft,
         Color.uiAccent,
     ]
 

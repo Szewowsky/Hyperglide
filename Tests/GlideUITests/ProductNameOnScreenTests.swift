@@ -273,7 +273,7 @@ final class ProductNameOnScreenTests: XCTestCase {
             "voiceLocale", "voiceInputDeviceUID", "voiceInputDeviceName", "pushToTalk", "hybridCommandBar",
             "voiceCommitMode", "voiceCommitPause", "voiceAccuracy", "localPushToTalk", "commandAliases", "speakReplies",
             "hotKey", "conversationHotKey", "astraClipHotKey", "astraClipConsent", "keepAnnotations",
-            "dismissAnnotationsOnMouseMove", "pauseOnUserInput", "instantCommands", "hasCompletedOnboarding",
+            "dismissAnnotationsOnMouseMove", "appearanceStyle", "pauseOnUserInput", "instantCommands", "hasCompletedOnboarding",
             "interfaceLanguage",
         ])
         XCTAssertEqual(CommandBarAnchor.defaultsKey, "CommandBarAnchor")

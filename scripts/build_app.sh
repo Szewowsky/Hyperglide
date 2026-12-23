@@ -18,7 +18,7 @@ APP_NAME="Hyperglide"
 EXECUTABLE_NAME="Glide"
 BUNDLE_ID="app.hyperglide.mac"
 VERSION="0.6.0"
-BUILD_NUMBER="27"
+BUILD_NUMBER="29"
 
 BUILD_DIR="${BUILD_DIR:-$ROOT/build}"
 APP_DIR="$BUILD_DIR/$APP_NAME.app"
@@ -72,7 +72,7 @@ fi
 
 # --- Icon (cached; delete build/cache to regenerate) ------------------------------------
 
-if [[ ! -f "$ICON_CACHE" || "$SCRIPT_DIR/make_icon.swift" -nt "$ICON_CACHE" ]]; then
+if [[ ! -f "$ICON_CACHE" || "$SCRIPT_DIR/make_icon.swift" -nt "$ICON_CACHE" || "$SCRIPT_DIR/logo.png" -nt "$ICON_CACHE" ]]; then
     echo "==> Drawing app icon"
     icon_tmp="$(mktemp -d "${TMPDIR:-/tmp}/glide-icon.XXXXXX")"
     trap 'rm -rf "$icon_tmp"' EXIT

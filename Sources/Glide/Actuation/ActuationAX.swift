@@ -122,7 +122,13 @@ enum ActuationAX {
     /// application directly so the query can carry its own short timeout.
     @MainActor
     static func focusedField() async -> FocusedField {
-        let context = FocusContext.current()
+        await focusedField(in: FrontApp.known()?.pid)
+    }
+
+    /// The same, with the process of the app in front already known (`FrontApp`, for apps macOS reports as -1).
+    @MainActor
+    static func focusedField(in frontmostPID: pid_t?) async -> FocusedField {
+        let context = FocusContext(frontmostPID: frontmostPID, ownPID: ProcessInfo.processInfo.processIdentifier)
         return await Task.detached(priority: .userInitiated) { readFocusedField(context) }.value
     }
 
@@ -210,7 +216,7 @@ enum ActuationAX {
 
         @MainActor
         static func current() -> FocusContext {
-            FocusContext(frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+            FocusContext(frontmostPID: FrontApp.known()?.pid,
                          ownPID: ProcessInfo.processInfo.processIdentifier)
         }
     }
@@ -393,7 +399,9 @@ enum ActuationAX {
                          selectionLength: hasRange ? range.length : nil)
     }
 
+    /// Nil when the app in front has no real process (macOS reports -1 for some apps): nothing it answers is known to be its.
     private static func focusedApplication(frontmostPID: pid_t?) -> AXUIElement? {
+        if let frontmostPID, frontmostPID <= 0 { return nil }
         let systemWide = AXUIElementCreateSystemWide()
         var appRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(systemWide, kAXFocusedApplicationAttribute as CFString, &appRef) == .success,
@@ -538,6 +546,8 @@ extension ActuationAX {
     /// Total time the key check may spend reading. Each read is capped by `queryTimeout`, but the
     /// sheet search and text walk share this limit. An incomplete read stops the key.
     private static let keyTargetBudget: UInt64 = 400_000_000
+    /// For the buttons around a hit element. Each step is one short read, so only a stuck app comes near it.
+    private static let controlsBudget: UInt64 = 200_000_000
 
     /// A deadline for the key check's reads.
     private struct ReadBudget {
@@ -562,8 +572,10 @@ extension ActuationAX {
         let budget = ReadBudget(nanoseconds: keyTargetBudget)
         var focused: UIElementInfo?
         var container: AXUIElement?
+        var focusedElement: AXUIElement?
         switch lookUpFocus(context, timeout: queryTimeout) {
         case .element(let element):
+            focusedElement = element
             guard let read = readFocusedForKeys(element) else { return nil }
             focused = read.info
             container = read.topLevel
@@ -593,7 +605,13 @@ extension ActuationAX {
         }
         guard !budget.isSpent else { return nil }
         if LiveKeyCheck.needsContainerText(key: key, focused: focused, defaultButton: target.defaultButton) {
-            target.containerText = containerText(active, budget: budget)
+            // A dialog of a web page isn't in the window's own text, which stops at the page. Both count: the key may press the
+            // focused button in the one or the default button of the other.
+            var texts = [containerText(active, budget: budget)]
+            if let layer = focusedElement.flatMap({ warningLayer(around: $0) }), !CFEqual(layer, active) {
+                texts.append(containerText(layer, budget: budget))
+            }
+            target.containerText = LiveKeyCheck.decisiveText(texts.compactMap { $0 })
         }
         return budget.isSpent ? nil : target
     }
@@ -738,6 +756,103 @@ extension ActuationAX {
         }.value
     }
 
+    /// The window, the element and the web pages that have the keyboard at one moment.
+    struct KeyFocus: @unchecked Sendable {
+        var window: AXUIElement?
+        /// Nil also when the app says that nothing is focused, as terminals that draw their own text do.
+        var element: AXUIElement?
+        /// Nil when it wasn't asked for.
+        var page: FocusedPage?
+        /// The app answered and told its window.
+        var isRead = false
+
+        func isSame(as other: KeyFocus) -> Bool {
+            func same(_ one: AXUIElement?, _ two: AXUIElement?) -> Bool {
+                guard let one, let two else { return one == nil && two == nil }
+                return CFEqual(one, two)
+            }
+            return same(window, other.window) && same(element, other.element) && page == other.page
+        }
+    }
+
+    @MainActor
+    static func keyFocus(readsPage: Bool) async -> KeyFocus {
+        let context = FocusContext.current()
+        return await Task.detached(priority: .userInitiated) { () -> KeyFocus in
+            var focus = KeyFocus()
+            for timeout in [queryTimeout, retryTimeout] {
+                focus = readKeyFocus(context, readsPage: readsPage, timeout: timeout)
+                if focus.isRead, focus.page?.kind != .unknown { break }
+            }
+            return focus
+        }.value
+    }
+
+    private static func readKeyFocus(_ context: FocusContext, readsPage: Bool, timeout: Float) -> KeyFocus {
+        var focus = KeyFocus(page: readsPage ? FocusedPage() : nil)
+        switch lookUpFocus(context, timeout: timeout) {
+        case .element(let element):
+            focus.element = element
+            focus.window = window(of: element)
+            if readsPage { focus.page = webPages(around: element).page }
+            focus.isRead = focus.window != nil
+        case .nothing:
+            focus.window = focusedApplication(frontmostPID: context.frontmostPID).flatMap { attributeElement($0, kAXFocusedWindowAttribute) }
+            focus.isRead = focus.window != nil
+        case .ownProcess, .timedOut, .failed:
+            break
+        }
+        return focus
+    }
+
+    private static func webPages(around element: AXUIElement) -> FocusedPage.Walk<AXUIElement> {
+        let budget = ReadBudget(nanoseconds: keyTargetBudget)
+        return FocusedPage.walk(from: element, step: { current in
+            guard !budget.isSpent, let step = roleAndParent(of: current) else { return nil }
+            return FocusedPage.Step(role: step.role, subrole: step.subrole, parent: step.parent)
+        }, url: { area in
+            AXUIElementSetMessagingTimeout(area, queryTimeout)
+            var ref: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(area, kAXURLAttribute as CFString, &ref) == .success else { return nil }
+            return (ref as? URL) ?? (ref as? String).flatMap { URL(string: $0) }
+        })
+    }
+
+    /// How far beside the message field the conversation's heading may start: over the buttons at the field's edge, not
+    /// over the list of chats.
+    private static let headingMargin: CGFloat = 120
+    private static let headingBudget: UInt64 = 250_000_000
+
+    private static func conversationHeading(around field: AXUIElement, inner: [AXUIElement]) -> String? {
+        guard case .frame(let fieldFrame) = currentFrame(of: field) else { return nil }
+        let budget = ReadBudget(nanoseconds: headingBudget)
+        let attributes = [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute] as CFArray
+        func children(_ element: AXUIElement) -> [AXUIElement] {
+            guard !budget.isSpent else { return [] }
+            AXUIElementSetMessagingTimeout(element, queryTimeout)
+            var array: CFArray?
+            guard AXUIElementCopyAttributeValues(element, kAXChildrenAttribute as CFString, 0, maxConsentVisits, &array) == .success
+            else { return [] }
+            return (array as? [AnyObject] ?? []).compactMap(axElement)
+        }
+        func read(_ element: AXUIElement) -> FocusedPage.Heading? {
+            guard !budget.isSpent else { return nil }
+            AXUIElementSetMessagingTimeout(element, queryTimeout)
+            var values: CFArray?
+            guard AXUIElementCopyMultipleAttributeValues(element, attributes, AXCopyMultipleAttributeOptions(), &values) == .success,
+                  let list = values as? [AnyObject], list.count == 4 else { return nil }
+            var heading = FocusedPage.Heading(role: list[0] as? String, subrole: list[1] as? String)
+            guard heading.role == "AXHeading", case .frame(let frame) = currentFrame(of: element) else { return heading }
+            heading.isAboveField = frame.maxY <= fieldFrame.minY && frame.maxX > fieldFrame.minX - headingMargin
+                && frame.minX < fieldFrame.maxX
+            // The value of a heading is its level.
+            heading.text = [list[2] as? String, list[3] as? String].compactMap { $0 }.first { !$0.isEmpty }
+                ?? children(element).lazy.compactMap { stringAttribute($0, kAXValueAttribute) }.first { !$0.isEmpty }
+            return heading
+        }
+        return FocusedPage.conversationHeading(inner: inner, children: children, read: read, isSame: { CFEqual($0, $1) })
+    }
+
     /// The process that owns `element` (no round trip to the app).
     static func pid(of element: AXUIElement) -> pid_t? {
         var pid: pid_t = 0
@@ -758,14 +873,14 @@ extension ActuationAX {
         return false
     }
 
-    /// Role and parent in one round trip; nil when the element can't be read.
-    private static func roleAndParent(of element: AXUIElement) -> (role: String?, parent: AXUIElement?)? {
+    /// Role, subrole and parent in one round trip; nil when the element can't be read.
+    private static func roleAndParent(of element: AXUIElement) -> (role: String?, subrole: String?, parent: AXUIElement?)? {
         AXUIElementSetMessagingTimeout(element, queryTimeout)
-        let attributes = [kAXRoleAttribute, kAXParentAttribute] as CFArray
+        let attributes = [kAXRoleAttribute, kAXSubroleAttribute, kAXParentAttribute] as CFArray
         var values: CFArray?
         guard AXUIElementCopyMultipleAttributeValues(element, attributes, AXCopyMultipleAttributeOptions(), &values) == .success,
-              let list = values as? [AnyObject], list.count == 2 else { return nil }
-        return (role: list[0] as? String, parent: axElement(list[1]))
+              let list = values as? [AnyObject], list.count == 3 else { return nil }
+        return (role: list[0] as? String, subrole: list[1] as? String, parent: axElement(list[2]))
     }
 }
 
@@ -791,6 +906,22 @@ extension ActuationAX {
         var dialog: String?
         /// Its kind and all its labels (`info` has only the first one).
         var field: FocusedField?
+        /// The buttons, links and menu items it is inside of, the nearest first: a drop on a button's icon lands on the button.
+        var controls: [Control] = []
+        /// An element around it could not be read, so `controls` may miss a button.
+        var missesControls = false
+        /// Set when a drag that starts here only moves this thing.
+        var grip: Grip?
+
+        /// What a drag moves without carrying anything to drop: whatever is under the end point gets nothing.
+        enum Grip {
+            case slider, window
+        }
+
+        struct Control {
+            var element: AXUIElement
+            var info: UIElementInfo
+        }
     }
 
     /// Hit-tests `point` (Quartz global) off the main thread and describes the hit element.
@@ -807,21 +938,64 @@ extension ActuationAX {
             var pid: pid_t = 0
             guard AXUIElementGetPid(hit, &pid) == .success, pid != ownPID else { return nil }
             guard let described = readElementDetails(hit) else { return nil }
-            let budget = ReadBudget(nanoseconds: keyTargetBudget)
-            let dialog: String?
-            if let top = attributeElement(hit, kAXTopLevelUIElementAttribute),
-               let role = stringAttribute(top, kAXRoleAttribute),
-               role == kAXSheetRole || role == "AXDialog" || role == "AXPopover" {
-                dialog = containerText(top, budget: budget)
-            } else {
-                dialog = nil
-            }
-            let info = UIElementInfo(id: 0, role: described.role ?? "", subrole: described.subrole,
+            var info = UIElementInfo(id: 0, role: described.role ?? "", subrole: described.subrole,
                                      label: described.label ?? "", frame: .zero,
-                                     enabled: described.enabled ?? true, dialog: dialog)
+                                     enabled: described.enabled ?? true)
             let field = describe(hit, using: .live(timeout: queryTimeout)) ?? FocusedField(element: hit, role: nil, security: .unknown)
-            return HitElement(element: hit, pid: pid, info: info, dialog: dialog, field: field)
+            var controls: [HitElement.Control] = []
+            var missesControls = false
+            let climb = ReadBudget(nanoseconds: controlsBudget)
+            var current = hit
+            var parent: (element: AXUIElement, role: String?)?
+            var layer: AXUIElement?
+            while true {
+                guard !climb.isSpent, let step = roleAndParent(of: current) else { missesControls = true; break }
+                if parent == nil, !CFEqual(current, hit) { parent = (current, step.role) }
+                if layer == nil, isWarningLayer(role: step.role, subrole: step.subrole) { layer = current }
+                if step.role == nil { missesControls = true } // it may be a button all the same
+                if step.role == kAXWindowRole || step.role == kAXApplicationRole || step.role == "AXWebArea" { break }
+                if !CFEqual(current, hit), let role = step.role, RiskGate.committingRoles.contains(role) || role == "AXDockItem" {
+                    guard let details = readElementDetails(current) else { missesControls = true; break }
+                    controls.append(.init(element: current, info: UIElementInfo(
+                        id: 0, role: role, subrole: details.subrole, label: details.label ?? "", frame: .zero,
+                        enabled: details.enabled ?? true)))
+                }
+                // The chain broke before the window: unknown, not "in no button".
+                guard let next = step.parent else { missesControls = true; break }
+                current = next
+            }
+            // The text of a dialog takes many reads, and only a button that may accept its warning is judged by it.
+            var dialog: String?
+            if ([info.label] + controls.map(\.info.label)).contains(where: RiskGate.acceptsDialogWarning),
+               let layer = layer ?? warningTopLevel(of: hit) {
+                dialog = containerText(layer, budget: ReadBudget(nanoseconds: keyTargetBudget))
+                info.dialog = dialog
+                for index in controls.indices { controls[index].info.dialog = dialog }
+            }
+            let grip = grip(role: info.role, parentRole: parent?.role) {
+                guard let window = info.role == kAXWindowRole ? hit : parent?.element,
+                      case .frame(let frame) = currentFrame(of: window) else { return nil }
+                return point.y - frame.minY
+            }
+            return HitElement(element: hit, pid: pid, info: info, dialog: dialog, field: field, controls: controls,
+                              missesControls: missesControls, grip: grip)
         }.value
+    }
+
+    /// The height of a plain title bar. Below it, a window that reports nothing about its contents answers the same way.
+    private static let titleBarHeight: CGFloat = 28
+
+    /// A short list on purpose: a slider or its knob, and the empty title bar, the title or the toolbar of a window (one in a
+    /// web page has another parent). `depth`: how far the point is below the window's top edge, nil when unknown.
+    static func grip(role: String, parentRole: String?, depth: () -> CGFloat?) -> HitElement.Grip? {
+        switch (role, parentRole) {
+        case (kAXSliderRole, _), (kAXValueIndicatorRole, kAXSliderRole): return .slider
+        case (kAXToolbarRole, kAXWindowRole): return .window
+        case (kAXWindowRole, _), (kAXStaticTextRole, kAXWindowRole):
+            guard let depth = depth(), depth >= 0, depth < titleBarHeight else { return nil }
+            return .window
+        default: return nil
+        }
     }
 
     /// Captures a live `ConsentSnapshot` describing the exact operation, target app/window/element
@@ -842,12 +1016,14 @@ extension ActuationAX {
         expectedApp: (pid: Int32, name: String, bundleID: String?)? = nil,
         isKeyAction: Bool = false,
         keyName: String? = nil,
-        allowMissingWindow: Bool = false
+        allowMissingWindow: Bool = false,
+        isBrowserChatSend: Bool = false,
+        replacesFieldText: Bool = false,
+        leavesWindowUnread: Bool = false,
+        notes: [String] = []
     ) async -> ConsentReadResult {
         let context = FocusContext.current()
-        let frontApp = expectedApp ?? NSWorkspace.shared.frontmostApplication.map {
-            (pid: $0.processIdentifier, name: $0.localizedName ?? L10n.tr("risk.app_fallback"), bundleID: $0.bundleIdentifier)
-        }
+        let frontApp = expectedApp ?? ActuationConsentEnvironment.frontApp()
         let targetBox = axElement.map(ElementBox.init)
         return await Task.detached(priority: .userInitiated) { () -> ConsentReadResult in
             readConsentSnapshot(
@@ -865,7 +1041,11 @@ extension ActuationAX {
                 typedTextIsSensitive: typedTextIsSensitive,
                 isKeyAction: isKeyAction,
                 keyName: keyName,
-                allowMissingWindow: allowMissingWindow
+                allowMissingWindow: allowMissingWindow,
+                isBrowserChatSend: isBrowserChatSend,
+                replacesFieldText: replacesFieldText,
+                leavesWindowUnread: leavesWindowUnread,
+                notes: notes
             )
         }.value
     }
@@ -889,12 +1069,33 @@ extension ActuationAX {
     static func dialogText(of element: AXUIElement) async -> String? {
         let box = ElementBox(element: element)
         return await Task.detached(priority: .userInitiated) { () -> String? in
-            guard let top = attributeElement(box.element, kAXTopLevelUIElementAttribute),
-                  let role = stringAttribute(top, kAXRoleAttribute),
-                  role == kAXSheetRole || role == "AXDialog" || role == "AXPopover" else { return nil }
-            let budget = ReadBudget(nanoseconds: keyTargetBudget)
-            return containerText(top, budget: budget)
+            warningLayer(around: box.element).flatMap { containerText($0, budget: ReadBudget(nanoseconds: keyTargetBudget)) }
         }.value
+    }
+
+    /// The nearest sheet, popover or dialog around `element`.
+    private static func warningLayer(around element: AXUIElement) -> AXUIElement? {
+        let climb = ReadBudget(nanoseconds: controlsBudget)
+        var current: AXUIElement? = element
+        while !climb.isSpent, let element = current, let step = roleAndParent(of: element) {
+            if isWarningLayer(role: step.role, subrole: step.subrole) { return element }
+            if step.role == kAXWindowRole || step.role == kAXApplicationRole || step.role == "AXWebArea" { break }
+            current = step.parent
+        }
+        return warningTopLevel(of: element)
+    }
+
+    /// A sheet, popover or dialog, also an alert window or a web dialog, which say so only in their subrole.
+    private static func isWarningLayer(role: String?, subrole: String?) -> Bool {
+        guard let layer = ElementLayers.layer(role: role ?? "", subrole: subrole) else { return false }
+        return layer != .menu
+    }
+
+    /// The top level around `element` when it is such a layer: the way out of a page or a broken chain of parents.
+    private static func warningTopLevel(of element: AXUIElement) -> AXUIElement? {
+        guard let top = attributeElement(element, kAXTopLevelUIElementAttribute), let step = roleAndParent(of: top),
+              isWarningLayer(role: step.role, subrole: step.subrole) else { return nil }
+        return top
     }
 
     private struct ElementDetails {
@@ -959,7 +1160,11 @@ extension ActuationAX {
         typedTextIsSensitive: Bool,
         isKeyAction: Bool,
         keyName: String?,
-        allowMissingWindow: Bool
+        allowMissingWindow: Bool,
+        isBrowserChatSend: Bool,
+        replacesFieldText: Bool,
+        leavesWindowUnread: Bool,
+        notes: [String]
     ) -> ConsentReadResult {
         guard let frontApp, frontApp.pid > 0, frontApp.pid != context.ownPID else {
             return .unverifiable(.unverifiable)
@@ -994,6 +1199,8 @@ extension ActuationAX {
             case .element(let focused):
                 if let effectiveElement, !CFEqual(focused, effectiveElement) { return .unverifiable(.changed) }
                 effectiveElement = focused
+            case .nothing where leavesWindowUnread && effectiveElement == nil:
+                break // a terminal that draws its own text, or a browser without a focus: its window is all there is to bind
             case .nothing, .ownProcess, .timedOut, .failed:
                 return .unverifiable(.unverifiable)
             }
@@ -1030,9 +1237,35 @@ extension ActuationAX {
             guard let active = activeContainer(window, budget: budget) else { return .unverifiable(.unverifiable) }
             container = active
         }
+        let containerIsWindow = container.flatMap { stringAttribute($0, kAXRoleAttribute) } == kAXWindowRole
+        // A sheet or dialog is read whole, whatever the request says.
+        let skipsContents = leavesWindowUnread && containerIsWindow
+            && !["AXDialog", "AXSystemDialog"].contains(container.flatMap { stringAttribute($0, kAXSubroleAttribute) } ?? "")
 
         if container == nil, !allowMissingWindow {
             return .unverifiable(.unverifiable)
+        }
+
+        // A message in a web chat reads the page itself, not the tabs and toolbar around it. Anything else in a chat (a
+        // search, a form, a dialog, a frame of another site) and a sheet over the page are read whole, like any other window.
+        var chatPage: ConsentChatPage?
+        var chatField: FocusedField?
+        /// The page to read, only for a message.
+        var chatArea: AXUIElement?
+        if isBrowserChatSend {
+            guard let effectiveElement else { return .unverifiable(.unverifiable) }
+            let pages = webPages(around: effectiveElement)
+            let field = describe(effectiveElement, using: .live(timeout: queryTimeout))
+                ?? FocusedField(element: effectiveElement, role: nil, security: .unknown)
+            let isMessageField = containerIsWindow && pages.page.isMessageField(
+                role: elementDetails?.role, subrole: elementDetails?.subrole,
+                isEditable: FieldPaste.isValueSettable(effectiveElement) == true, labels: field.labels)
+            chatPage = ConsentChatPage(urls: pages.page.urls, isMessageField: isMessageField, labels: field.labels,
+                                       heading: isMessageField ? conversationHeading(around: effectiveElement, inner: pages.inner) : nil,
+                                       salt: salt)
+            guard chatPage != nil else { return .unverifiable(.changed) }
+            if isMessageField { chatArea = pages.areas.last }
+            chatField = field
         }
 
         let windowTitle = container.flatMap { stringAttribute($0, kAXTitleAttribute) }
@@ -1043,7 +1276,7 @@ extension ActuationAX {
         let elementIdentityKey = effectiveElement.map { el in
             let id = elementDetails?.identifier ?? ""
             return "\(effectivePID):\(CFHash(el)):\(id)"
-        }
+        } ?? (skipsContents ? "none" : nil)
 
         let targetIdentity = ConsentTargetIdentity(
             appName: effectiveAppName,
@@ -1062,10 +1295,21 @@ extension ActuationAX {
         var staticTexts: [String] = []
         var isComplete = true
 
-        if let container {
-            let walk = walkConsentContainer(container, salt: salt, budget: budget)
-            fields.append(contentsOf: walk.fields)
-            staticTexts.append(contentsOf: walk.staticTexts)
+        if let container, !skipsContents {
+            let walk = walkConsentContainer(chatArea ?? container, salt: salt, budget: budget)
+            if chatArea != nil {
+                // A password-like field, which stops the send, and fields that name who gets it. The rest is other
+                // people's messages and page controls: one of them that can't be read only adds the warning.
+                // The message field itself ("Message to …") is read on its own below.
+                if walk.fields.contains(where: { !$0.isReadable }) { isComplete = false }
+                fields.append(contentsOf: walk.fields.filter {
+                    $0.isSensitive || ($0.kind == .recipient && !$0.label.isEmpty && $0.label != targetIdentity.elementLabel
+                                        && $0.displayValue?.isEmpty == false)
+                })
+            } else {
+                fields.append(contentsOf: walk.fields)
+            }
+            if chatArea == nil { staticTexts.append(contentsOf: walk.staticTexts) }
             if !walk.isComplete { isComplete = false }
         }
 
@@ -1084,14 +1328,14 @@ extension ActuationAX {
         // For Return / KeypadEnter, also bind the active default button identity so swapping it invalidates consent.
         if isKeyAction, let keyName, LiveKeyCheck.defaultButtonCounts(key: keyName, focused: elementDetails.map {
             UIElementInfo(id: 0, role: $0.role ?? "", subrole: $0.subrole, label: $0.label ?? "", frame: .zero, focused: true)
-        }), let container, !budget.isSpent {
+        }), let container, chatArea != nil || !budget.isSpent {
             switch defaultButton(in: container) {
             case .unreadable: return .unverifiable(.unverifiable)
             case .absent: break
             case .found(let defaultBtn, let info):
                 fields.append(ConsentField.make(
                     kind: .other,
-                    label: "default-button",
+                    label: ConsentGuard.defaultButtonLabel,
                     rawValue: "\(info.role)|\(info.label)|\(info.enabled)|\(CFHash(defaultBtn))",
                     isSensitive: false,
                     isReadable: true,
@@ -1100,10 +1344,23 @@ extension ActuationAX {
             }
         }
 
-        let staticFields = ConsentGuard.extractStaticFields(from: staticTexts, salt: salt)
-        fields.append(contentsOf: staticFields)
+        var notes = notes
+        if chatArea != nil, let effectiveElement, let chatField {
+            // The message as it stands in the field, read last so that text typed just now has arrived. A field whose kind
+            // couldn't be read may be a sensitive one: its text is not shown.
+            let isSensitive = chatField.security == .secure || typedTextIsSensitive
+                || ConsentGuard.isSensitiveField(role: elementDetails?.role, subrole: elementDetails?.subrole, labels: chatField.labels)
+            let draft = isSensitive || chatField.security == .unknown ? nil : stringAttribute(effectiveElement, kAXValueAttribute)
+            let message = ConsentGuard.chatMessage(draft: draft, isSensitiveField: isSensitive, pasted: typedText,
+                                                   replacesDraft: replacesFieldText, salt: salt)
+            fields.append(contentsOf: message.fields)
+            notes.append(contentsOf: message.notes)
+        } else {
+            fields.append(contentsOf: ConsentGuard.extractStaticFields(from: staticTexts, salt: salt))
+        }
 
-        if let typedText {
+        // The line break alone says nothing about a line in a terminal.
+        if let typedText, chatArea == nil, !skipsContents || !typedText.allSatisfy(\.isNewline) {
             fields.append(ConsentField.make(
                 kind: .content,
                 label: "",
@@ -1114,8 +1371,10 @@ extension ActuationAX {
             ))
         }
 
-        let dialogRaw = ([windowTitle ?? ""] + staticTexts).map { "\($0.utf8.count):\($0)" }.joined()
-        let dialogWarning = ElementLayers.dialogText(title: windowTitle, texts: staticTexts).flatMap { RiskGate.warning(in: $0) }
+        // The messages on a chat page are no dialog, and new ones keep coming.
+        let dialogRaw = chatArea != nil || skipsContents ? "" : ([windowTitle ?? ""] + staticTexts).map { "\($0.utf8.count):\($0)" }.joined()
+        let dialogWarning = chatArea != nil || skipsContents ? nil
+            : ElementLayers.dialogText(title: windowTitle, texts: staticTexts).flatMap { RiskGate.warning(in: $0) }
         if budget.isSpent { isComplete = false }
 
         let snapshot = ConsentSnapshot(
@@ -1128,7 +1387,10 @@ extension ActuationAX {
             rawDialogWarning: dialogRaw,
             salt: salt,
             isComplete: isComplete,
-            isRisky: isRisky
+            isRisky: isRisky,
+            chatPage: chatPage,
+            leavesWindowUnread: skipsContents,
+            notes: notes
         )
         return .verified(snapshot)
     }

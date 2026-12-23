@@ -15,10 +15,12 @@ struct HybridCommandBar: View {
                 let available = max(38, model.maxCardHeight - controlHeight - 72)
                 header(reply: reply, expanded: expanded)
                 if expanded {
-                    HybridHistory(messages: model.shownMessages, maxHeight: min(available, CommandPanelView.historyMaxHeight))
+                    HybridHistory(messages: model.shownMessages,
+                                  isWritingReply: model.isWritingReply,
+                                  maxHeight: min(available, CommandPanelView.historyMaxHeight))
                 } else {
                     CommandBarFadingScroll(maxHeight: min(available, CommandPanelView.replyMaxHeight), fade: 12, pinnedID: nil) {
-                        HybridAnswer(message: reply)
+                        HybridAnswer(message: reply, isStreaming: model.isWritingReply)
                             .padding(.horizontal, 21)
                     }
                     .id(reply.id)
@@ -71,6 +73,7 @@ struct HybridCommandBar: View {
 
 private struct HybridHistory: View {
     let messages: [CommandPanelModel.Message]
+    let isWritingReply: Bool
     let maxHeight: CGFloat
     @State private var browsing = false
 
@@ -93,7 +96,7 @@ private struct HybridHistory: View {
                                 .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
                                 .frame(maxWidth: .infinity, alignment: .trailing)
                         }
-                        HybridAnswer(message: turn.message)
+                        HybridAnswer(message: turn.message, isStreaming: isWritingReply)
                     }
                     .id(turn.id)
                 }
@@ -153,7 +156,7 @@ private struct HybridEarlierTurn: View {
         if open {
             let item = turn.message
             let prefix = turn.question == nil || item.role == .error ? item.sourceTitle + " · " : ""
-            Text(CommandPanelCommandText.attributed(prefix + item.displayText, baseSize: 13))
+            Text(CommandPanelCommandText.attributed(prefix + item.displayText, baseSize: 13, cached: true))
                 .font(.system(size: 13)).lineSpacing(3)
                 .foregroundStyle(item.role == .error ? Color.red : Color.primary.opacity(0.8))
                 .textSelection(.enabled)
@@ -165,6 +168,7 @@ private struct HybridEarlierTurn: View {
 
 struct HybridAnswer: View {
     let message: CommandPanelModel.Message
+    var isStreaming = false
 
     /// Only turn an explicit, consecutive numbered list into badges. Never renumber a reply.
     static func steps(_ text: String) -> [String]? {
@@ -205,7 +209,7 @@ struct HybridAnswer: View {
     }
 
     private func line(_ value: String) -> some View {
-        Text(CommandPanelCommandText.attributed(value, baseSize: 15))
+        Text(CommandPanelCommandText.attributed(value, baseSize: 15, cached: !isStreaming))
             .font(.system(size: 15)).foregroundStyle(.primary)
             .lineSpacing(4).textSelection(.enabled)
             .fixedSize(horizontal: false, vertical: true)

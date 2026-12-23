@@ -65,7 +65,7 @@ public enum KeyboardTarget {
     /// "not yet" (the target is still coming forward), never as a match.
     public static func verdict(pending: Int32?, front: Int32?, ownPID: Int32, deadlinePassed: Bool) -> Verdict {
         guard let pending else { return .proceed }
-        if let front, front == pending, front != ownPID { return .proceed }
+        if let front, front == pending, front > 0, front != ownPID { return .proceed }
         return deadlinePassed ? .refuse : .wait
     }
 

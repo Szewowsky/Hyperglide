@@ -30,16 +30,21 @@ enum ActuationWindows {
     static func letMouseThrough(at points: [CGPoint]) -> [NSWindow] {
         guard !points.isEmpty else { return [] }
         let covering = NSApplication.shared.windows.filter { window in
-            guard window.isVisible, !window.ignoresMouseEvents else { return false }
+            // The orb's may already do so for the agent's pointer, but not for as long as this action takes.
+            guard window.isVisible, !window.ignoresMouseEvents || window is OrbPanel else { return false }
             let frame = ScreenGeometry.quartzRect(fromCocoa: window.frame)
             return points.contains { frame.contains($0) }
         }
-        for window in covering { window.ignoresMouseEvents = true }
+        for window in covering {
+            if let orb = window as? OrbPanel { orb.surface?.hold() } else { window.ignoresMouseEvents = true }
+        }
         return covering
     }
 
     /// Undoes `letMouseThrough`.
     static func restoreMouse(_ windows: [NSWindow]) {
-        for window in windows { window.ignoresMouseEvents = false }
+        for window in windows {
+            if let orb = window as? OrbPanel { orb.surface?.release() } else { window.ignoresMouseEvents = false }
+        }
     }
 }

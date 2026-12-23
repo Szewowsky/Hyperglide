@@ -139,7 +139,7 @@ final class AnnotationLayoutTests: XCTestCase {
         for (index, id) in [first, second, third].enumerated() {
             let plan = try XCTUnwrap(overlay.currentPlanForTesting(id))
             let group = OverlayDrawing.makeLayer(for: plan, scale: 2, animated: false, presentationMode: true)
-            let number = try XCTUnwrap(group.sublayers?.last?.sublayers?.first?.sublayers?.first as? CATextLayer)
+            let number = try XCTUnwrap(group.sublayers?.last?.sublayers?.first as? CATextLayer)
             XCTAssertEqual((number.string as? NSAttributedString)?.string, String(index + 1))
         }
         overlay.removeAnnotation(second)

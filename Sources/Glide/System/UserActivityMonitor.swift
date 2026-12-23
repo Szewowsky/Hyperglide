@@ -19,7 +19,9 @@ final class UserActivityMonitor: UserActivityMonitoring {
 
     var agentActive = false {
         didSet {
-            if agentActive != oldValue { resetTakeover() }
+            guard agentActive != oldValue else { return }
+            resetTakeover()
+            watchPointer()
         }
     }
 
@@ -42,13 +44,15 @@ final class UserActivityMonitor: UserActivityMonitoring {
     /// Source process id the window server stamps on events Glide posts (hardware events carry 0).
     private static let ownProcessID = Int64(getpid())
 
-    private static let globalEvents: NSEvent.EventTypeMask = [
+    private static let pointerEvents: NSEvent.EventTypeMask = [
         .mouseMoved, .leftMouseDown, .rightMouseDown, .otherMouseDown,
-        .leftMouseDragged, .rightMouseDragged, .scrollWheel, .keyDown,
+        .leftMouseDragged, .rightMouseDragged, .scrollWheel,
     ]
 
     // nonisolated(unsafe) only so `deinit` can remove the monitors; all other access is on the main actor.
-    nonisolated(unsafe) private var globalMonitor: Any?
+    nonisolated(unsafe) private var keyMonitor: Any?
+    /// Only while the agent works: otherwise every move of the mouse anywhere would wake Hyperglide for nothing.
+    nonisolated(unsafe) private var pointerMonitor: Any?
     nonisolated(unsafe) private var localMonitor: Any?
 
     private var isTakenOver = false
@@ -61,16 +65,18 @@ final class UserActivityMonitor: UserActivityMonitoring {
     init() {}
 
     deinit {
-        if let globalMonitor { NSEvent.removeMonitor(globalMonitor) }
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+        if let pointerMonitor { NSEvent.removeMonitor(pointerMonitor) }
         if let localMonitor { NSEvent.removeMonitor(localMonitor) }
     }
 
     func start() {
-        if globalMonitor == nil {
-            globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: Self.globalEvents) { [weak self] event in
+        if keyMonitor == nil {
+            keyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
                 self?.handle(event, insideGlide: false)
             }
         }
+        watchPointer()
         if localMonitor == nil {
             localMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
                 self?.handle(event, insideGlide: true)
@@ -80,13 +86,29 @@ final class UserActivityMonitor: UserActivityMonitoring {
     }
 
     func stop() {
-        if let globalMonitor { NSEvent.removeMonitor(globalMonitor) }
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
         if let localMonitor { NSEvent.removeMonitor(localMonitor) }
-        globalMonitor = nil
+        keyMonitor = nil
         localMonitor = nil
+        watchPointer()
         resetTakeover()
         lastEscapeTimestamp = nil
     }
+
+    /// `keyMonitor` is there from `start` to `stop`.
+    private func watchPointer() {
+        if keyMonitor != nil, agentActive {
+            guard pointerMonitor == nil else { return }
+            pointerMonitor = NSEvent.addGlobalMonitorForEvents(matching: Self.pointerEvents) { [weak self] event in
+                self?.handle(event, insideGlide: false)
+            }
+        } else if let monitor = pointerMonitor {
+            NSEvent.removeMonitor(monitor)
+            pointerMonitor = nil
+        }
+    }
+
+    var isWatchingPointerForTesting: Bool { pointerMonitor != nil }
 
     // MARK: - Event handling
 

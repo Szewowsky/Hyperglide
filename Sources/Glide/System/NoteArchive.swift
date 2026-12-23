@@ -78,12 +78,15 @@ enum NoteError: LocalizedError {
     case noImages, noTexts
     /// The open Shelf has no selected row and the command gave no number.
     case noSelectedEntry
+    /// Several rows are selected on the open Shelf and the command gave no number.
+    case severalSelectedEntries
 
     var errorDescription: String? {
         switch self {
         case .noImages: L10n.tr("notes.error.no_images")
         case .noTexts: L10n.tr("notes.error.no_texts")
         case .noSelectedEntry: L10n.tr("notes.error.no_selected_entry")
+        case .severalSelectedEntries: L10n.tr("notes.error.several_selected_entries")
         case .missingPosition: L10n.tr("notes.error.position")
         case .missingCaption: L10n.tr("notes.error.missing_caption")
         case .unreadable: L10n.tr("notes.error.unreadable")
@@ -106,7 +109,16 @@ enum NoteError: LocalizedError {
 actor NoteArchive {
     let root: URL
     private let files = FileManager.default
-    init(root: URL = URL.applicationSupportDirectory.appending(path: "Hyperglide/Notes")) { self.root = root }
+    /// Moves a folder to the macOS Trash. Tests pass their own.
+    private let trashItem: @Sendable (URL) throws -> Void
+
+    init(root: URL = URL.applicationSupportDirectory.appending(path: "Hyperglide/Notes"),
+         trashItem: @escaping @Sendable (URL) throws -> Void = {
+             try FileManager.default.trashItem(at: $0, resultingItemURL: nil)
+         }) {
+        self.root = root
+        self.trashItem = trashItem
+    }
 
     nonisolated func directory(for id: UUID) -> URL { root.appendingPathComponent(id.uuidString, isDirectory: true) }
 
@@ -251,6 +263,8 @@ actor NoteArchive {
 
     func trash(_ id: UUID) throws {
         pendingInsertion?.invalidate()
-        try files.trashItem(at: directory(for: id), resultingItemURL: nil)
+        try trashItem(directory(for: id))
     }
+
+    func contains(_ id: UUID) -> Bool { files.fileExists(atPath: directory(for: id).path) }
 }

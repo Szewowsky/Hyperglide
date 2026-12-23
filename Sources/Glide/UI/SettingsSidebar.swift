@@ -9,7 +9,7 @@ enum SettingsSidebarSaveMode: Equatable {
 
 /// Graphite navigation rail: the Hyperglide wordmark, evenly spaced section rows, an active pill that glides
 /// to the selected row and a lighter hover pill (Avara-style), keyboard navigation (`↑`/`↓` when focused and
-/// `⌘1`…`⌘7`), and quiet status dots.
+/// `⌘1`…`⌘8`), and quiet status dots.
 struct SettingsSidebarView: View {
     @ObservedObject var navigation: SettingsNavigationModel
     @ObservedObject var settings: AppSettings
@@ -23,6 +23,8 @@ struct SettingsSidebarView: View {
 
     @FocusState private var listFocused: Bool
     @State private var hovered: SettingsSection?
+    /// The change of section comes from here, not from elsewhere in the app.
+    @State private var glides = false
     @State private var licensesHovered = false
     @State private var doneHovered = false
     @Namespace private var pills
@@ -55,6 +57,8 @@ struct SettingsSidebarView: View {
                     )
                 }
             }
+            .animation(glides && !reduceMotion ? SettingsTheme.selectionSpring : nil, value: navigation.selectedSection)
+            .onChange(of: navigation.selectedSection) { glides = false }
             .padding(.horizontal, rowHorizontalInset)
 
             Spacer(minLength: 12)
@@ -80,12 +84,12 @@ struct SettingsSidebarView: View {
     }
 
     private func select(_ section: SettingsSection) {
-        withAnimation(reduceMotion ? nil : SettingsTheme.selectionSpring) {
-            if let onSelectSection {
-                onSelectSection(section)
-            } else {
-                navigation.select(section, canceling: shortcuts)
-            }
+        // Only the pill glides: the section itself is there at once.
+        glides = section != navigation.selectedSection
+        if let onSelectSection {
+            onSelectSection(section)
+        } else {
+            navigation.select(section, canceling: shortcuts)
         }
     }
 
@@ -93,23 +97,30 @@ struct SettingsSidebarView: View {
         select(navigation.selectedSection.stepped(by: delta))
     }
 
+    /// The logo in the look's color, whatever orb is chosen. At rest it draws nothing.
+    private var logo: AppearanceStyle {
+        var logo = settings.appearance
+        logo.orb = .wave
+        logo.orbShape = .ball
+        return logo
+    }
+
     private var brandHeader: some View {
-        VStack(alignment: .leading, spacing: 3) {
+        // The logo stands over the column of icons and the name over the column of titles.
+        HStack(spacing: rowIconSpacing - 2) {
+            OrbView(style: logo, size: 28)
             Text(SettingsBrand.wordmark)
-                .font(.system(size: 13.5, weight: .bold, design: .default))
-                .tracking(2.2)
+                .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(SettingsTheme.ink)
                 .lineLimit(1)
                 .fixedSize()
-            Text(l10n.tr("settings.sidebar.subtitle"))
-                .font(.system(size: 11))
-                .foregroundStyle(SettingsTheme.inkTertiary)
         }
-        .padding(.horizontal, compact ? 18 : 22)
-        .padding(.top, compact ? 18 : 24)
-        .padding(.bottom, compact ? 16 : 22)
+        .padding(.leading, rowHorizontalInset + 4)
+        .padding(.top, compact ? 14 : 20)
+        .padding(.bottom, compact ? 14 : 18)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(SettingsBrand.wordmark), \(l10n.tr("settings.sidebar.subtitle"))")
         .accessibilityAddTraits(.isHeader)
     }
 
@@ -136,10 +147,9 @@ struct SettingsSidebarView: View {
         Button(action: onLicenses) {
             HStack(spacing: rowIconSpacing) {
                 Image(systemName: "doc.text")
-                    .font(.system(size: 11, weight: .medium))
+                    .font(.system(size: 14))
                     .foregroundStyle(licensesHovered ? SettingsTheme.ink : SettingsTheme.inkSecondary)
                     .frame(width: 24, height: 24)
-                    .background(Circle().fill(licensesHovered ? Color.white.opacity(0.09) : SettingsTheme.well))
 
                 Text(l10n.tr("settings.sidebar.licenses"))
                     .font(.system(size: 13, weight: .regular))
@@ -216,13 +226,13 @@ struct SettingsSidebarView: View {
     }
 
     private var saveStatusColor: Color {
-        saveMode == .unsavedChanges ? Color.uiAccent : SettingsTheme.inkSecondary
+        saveMode == .unsavedChanges ? Color.uiNotice : SettingsTheme.inkSecondary
     }
 
     private func saveStatus(fontSize: CGFloat, fixedWidth: Bool) -> some View {
         HStack(spacing: rowIconSpacing) {
             Image(systemName: saveStatusIconName)
-                .font(.system(size: saveMode == .autosave ? 10 : 11, weight: saveMode == .autosave ? .semibold : .regular))
+                .font(.system(size: saveMode == .autosave ? 11 : 13, weight: saveMode == .autosave ? .semibold : .regular))
                 .foregroundStyle(saveStatusColor)
                 .frame(width: 24, height: 24)
                 .accessibilityHidden(true)
@@ -298,7 +308,7 @@ struct SettingsSidebarView: View {
             let summary = SettingsAstraClipSummary.evaluate(settings: settings, shortcuts: shortcuts)
             switch summary.tone {
             case .ready: return .green
-            case .needsSwitchToAstra, .blocked: return .uiAccent
+            case .needsSwitchToAstra, .blocked: return .uiNotice
             case .off: return nil
             }
         case .permissions:
@@ -306,9 +316,21 @@ struct SettingsSidebarView: View {
                 $0.isRequired && permissions.state($0) != .granted
             }
             return missingRequired ? .orange : nil
-        case .ai, .voice, .shortcuts, .commands, .behavior:
+        case .appearance, .ai, .voice, .shortcuts, .commands, .behavior:
             return nil
         }
+    }
+}
+
+/// The logo's left crescent in the look's color, beside the section shown.
+private struct SidebarMark: View {
+    var body: some View {
+        Path { path in
+            path.move(to: CGPoint(x: 4, y: 1))
+            path.addQuadCurve(to: CGPoint(x: 1, y: 16), control: CGPoint(x: 1, y: 7))
+        }
+        .stroke(LinearGradient(colors: [.uiSoft, .uiAccent], startPoint: .top, endPoint: .bottom), style: StrokeStyle(lineWidth: 2, lineCap: .round))
+        .frame(width: 5, height: 17)
     }
 }
 
@@ -328,10 +350,9 @@ private struct SettingsSidebarRow: View {
         Button(action: action) {
             HStack(spacing: compact ? 9 : 11) {
                 Image(systemName: section.systemImage)
-                    .font(.system(size: 11, weight: .medium))
+                    .font(.system(size: 14))
                     .foregroundStyle(isSelected ? SettingsTheme.ink : SettingsTheme.inkSecondary)
                     .frame(width: 24, height: 24)
-                    .background(Circle().fill(isSelected ? Color.white.opacity(0.09) : SettingsTheme.well))
 
                 Text(section.title)
                     .font(.system(size: 13, weight: isSelected ? .medium : .regular))
@@ -378,6 +399,7 @@ private struct SettingsSidebarRow: View {
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
                             .strokeBorder(Color.white.opacity(0.06))
                     )
+                    .overlay(alignment: .leading) { SidebarMark().padding(.leading, 2) }
                     .matchedGeometryEffect(id: "active", in: pills)
             }
         }

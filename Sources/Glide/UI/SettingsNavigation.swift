@@ -8,6 +8,7 @@ enum SettingsBrand {
 
 /// Top-level sections in the Settings sidebar.
 enum SettingsSection: String, CaseIterable, Identifiable, Hashable {
+    case appearance
     case ai
     case voice
     case shortcuts
@@ -20,6 +21,7 @@ enum SettingsSection: String, CaseIterable, Identifiable, Hashable {
 
     var title: String {
         switch self {
+        case .appearance: return L10n.tr("settings.section.appearance.title")
         case .ai: return L10n.tr("settings.section.ai.title")
         case .voice: return L10n.tr("settings.section.voice.title")
         case .shortcuts: return L10n.tr("settings.section.shortcuts.title")
@@ -32,6 +34,7 @@ enum SettingsSection: String, CaseIterable, Identifiable, Hashable {
 
     var subtitle: String {
         switch self {
+        case .appearance: return L10n.tr("settings.section.appearance.subtitle")
         case .ai: return L10n.tr("settings.section.ai.subtitle")
         case .voice: return L10n.tr("settings.section.voice.subtitle")
         case .shortcuts: return L10n.tr("settings.section.shortcuts.subtitle")
@@ -44,6 +47,7 @@ enum SettingsSection: String, CaseIterable, Identifiable, Hashable {
 
     var systemImage: String {
         switch self {
+        case .appearance: return "paintpalette"
         case .ai: return "cpu"
         case .voice: return "waveform"
         case .shortcuts: return "command"
@@ -54,7 +58,7 @@ enum SettingsSection: String, CaseIterable, Identifiable, Hashable {
         }
     }
 
-    /// 1-based keyboard shortcut index (`⌘1`…`⌘7`).
+    /// 1-based keyboard shortcut index (`⌘1`…`⌘8`).
     var shortcutNumber: Int {
         (Self.allCases.firstIndex(of: self) ?? 0) + 1
     }

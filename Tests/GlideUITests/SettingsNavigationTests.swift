@@ -40,7 +40,7 @@ final class SettingsNavigationTests: XCTestCase {
 
     func testSectionsExposeConsistentMetadataAndKeyboardNavigation() {
         let sections = SettingsSection.allCases
-        XCTAssertEqual(sections, [.ai, .voice, .shortcuts, .commands, .astraClips, .behavior, .permissions])
+        XCTAssertEqual(sections, [.appearance, .ai, .voice, .shortcuts, .commands, .astraClips, .behavior, .permissions])
         for (idx, section) in sections.enumerated() {
             XCTAssertFalse(section.title.isEmpty)
             XCTAssertFalse(section.subtitle.isEmpty)
@@ -49,12 +49,14 @@ final class SettingsNavigationTests: XCTestCase {
             XCTAssertEqual(SettingsSection.section(forShortcutNumber: idx + 1), section)
         }
         XCTAssertNil(SettingsSection.section(forShortcutNumber: 0))
-        XCTAssertNil(SettingsSection.section(forShortcutNumber: 8))
-        XCTAssertEqual(SettingsSection.section(forShortcutNumber: 4), .commands)
+        XCTAssertNil(SettingsSection.section(forShortcutNumber: 9))
+        XCTAssertEqual(SettingsSection.section(forShortcutNumber: 5), .commands)
         XCTAssertEqual(Set(sections.map(\.title)).count, sections.count, "Titles must not repeat")
         XCTAssertEqual(SettingsBrand.wordmark, "Hyperglide")
 
-        XCTAssertEqual(SettingsSection.ai.stepped(by: -1), .ai)
+        XCTAssertEqual(SettingsNavigationModel().selectedSection, .ai, "Settings still open on AI")
+        XCTAssertEqual(SettingsSection.appearance.stepped(by: -1), .appearance)
+        XCTAssertEqual(SettingsSection.ai.stepped(by: -1), .appearance)
         XCTAssertEqual(SettingsSection.ai.stepped(by: 1), .voice)
         XCTAssertEqual(SettingsSection.permissions.stepped(by: 1), .permissions)
         XCTAssertEqual(SettingsSection.permissions.stepped(by: -1), .behavior)
@@ -95,7 +97,7 @@ final class SettingsNavigationTests: XCTestCase {
         XCTAssertFalse(center.isRecording)
 
         center.recorder.start(role: .glide)
-        XCTAssertTrue(nav.selectShortcutNumber(1, canceling: center))
+        XCTAssertTrue(nav.selectShortcutNumber(2, canceling: center))
         XCTAssertEqual(nav.selectedSection, .ai)
         XCTAssertFalse(center.isRecording)
     }

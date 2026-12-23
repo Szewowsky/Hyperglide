@@ -4,9 +4,9 @@
 
 ## Instalacja
 
-**[Pobierz Hyperglide 0.6.0 Preview 6 (DMG)](https://github.com/Szewowsky/Hyperglide/releases/download/v0.6.0-preview.6/Hyperglide-0.6.0-preview.6-arm64.dmg)** · build 27 · Apple Silicon · macOS 14 lub nowszy
+**[Pobierz Hyperglide 0.6.0 Preview 7 (DMG)](https://github.com/Szewowsky/Hyperglide/releases/download/v0.6.0-preview.7/Hyperglide-0.6.0-preview.7-arm64.dmg)** · build 29 · Apple Silicon · macOS 14 lub nowszy
 
-To wersja testowa podpisana certyfikatem Developer ID i notaryzowana przez Apple. Publiczny kod na gałęzi `main` odpowiada tej wersji (0.6.0 Preview 6, build 27). Suma SHA-256 instalatora wynosi `1be5efd6d99741b86faf934b9592b0bb5b02de82e58a401637249945b65a5d69`.
+To wersja testowa podpisana certyfikatem Developer ID i notaryzowana przez Apple. Publiczny kod na gałęzi `main` odpowiada tej wersji (0.6.0 Preview 7, build 29). Suma SHA-256 instalatora wynosi `8d981026692adca186ad27419de43132b3dcffecdf4fca1f03491e10bd605da6`.
 
 1. Pobierz DMG z linku powyżej i zamknij działającą kopię Hyperglide.
 2. Otwórz obraz DMG i przeciągnij `Hyperglide.app` na skrót folderu `Applications`. Jeśli masz uruchomione starsze `Glide.app`, zamknij je wcześniej; przy pierwszym starcie Hyperglide przeniesie automatycznie Twoje ustawienia, klucze z Pęku kluczy, notatki i pobrane modele mowy (bez usuwania starych ustawień Glide).
@@ -18,6 +18,8 @@ To wersja testowa podpisana certyfikatem Developer ID i notaryzowana przez Apple
    Po przejściu z `Glide.app` trzeba nadać powyższe uprawnienia ponownie oraz ponownie włączyć **Uruchamiaj przy starcie systemu**, jeśli z niego korzystasz.
 
 ## Pierwsze 30 sekund
+
+Przy pierwszym uruchomieniu zobaczysz trzy krótkie strony. Na pierwszej wybierasz klimat, czyli kolor i styl wskazówek. Na drugiej układ paska i kulkę. Na trzeciej podłączasz AI i nadajesz uprawnienia. **Pomiń** przenosi od razu na trzecią stronę. Wygląd zmienisz później w Ustawieniach. Gdy otworzysz konfigurację ponownie, zacznie się od trzeciej strony.
 
 1. Przytrzymaj **⌃⌥Space** (Control + Option + spacja). Gdy zobaczysz falę, powiedz „Zapisz na półce. Przygotować pomysły do odcinka”. Puść skrót. W czasie trzymania pauzy nie wysyłają części zdania.
 2. Przytrzymaj skrót jeszcze raz i powiedz „Pokaż półkę”. Możesz też kliknąć zakładkę przy mikrofonie albo wybrać **Półka Hyperglide** w menu.
@@ -39,10 +41,12 @@ W rozmowie **Esc** wyłącza mikrofon i odrzuca bieżącą wypowiedź. Wcześnie
 
 ### Wygląd paska
 
-Wybierz **ikona fali w menu macOS → Wygląd paska** albo **⌘, → Behavior → Wygląd paska**. Zmiana działa od razu. Zachowuje szkic, rozmowę i model. Hyperglide zapamiętuje wybór po ponownym uruchomieniu.
+Wybierz **ikona fali w menu macOS → Wygląd paska** albo **Ustawienia → Zachowanie → Pasek i kulka**. W Ustawieniach zobaczysz podgląd na żywo. Zmiana działa od razu. Zachowuje szkic, rozmowę i model. Hyperglide zapamiętuje wybór po ponownym uruchomieniu.
 
-1. **Hybrydowy** zostawia ostatnią odpowiedź nad polem rozmowy. Kliknij **Historia**, żeby przejrzeć starsze pytania. Kliknięcie starszego pytania zwija lub rozwija jego odpowiedź. **Zwiń** wraca do ostatniej odpowiedzi. Przytrzymanie skrótu pokazuje samą falę. Podczas rozmowy przez **⌘D** pod odpowiedzią pojawiają się Twoje słowa i licznik mikrofonu. W czasie pracy bez aktywnego mikrofonu albo szkicu mały wskaźnik z przyciskiem Stop zajmuje prawy górny róg. Odpowiedź i prośby o zgodę wracają na miejsce paska. To domyślny widok w nowych instalacjach.
+1. **Hybrydowy** zostawia ostatnią odpowiedź nad polem rozmowy. Kliknij **Historia**, żeby przejrzeć starsze pytania. Kliknięcie starszego pytania zwija lub rozwija jego odpowiedź. **Zwiń** wraca do ostatniej odpowiedzi. Przytrzymanie skrótu pokazuje samą falę. Podczas rozmowy przez **⌘D** pod odpowiedzią pojawiają się Twoje słowa i licznik mikrofonu. W czasie pracy bez aktywnego mikrofonu albo szkicu mały wskaźnik z przyciskiem Stop zajmuje prawy górny róg. Odpowiedź i prośby o zgodę wracają na miejsce paska. Jeśli schowasz pasek, a kulka jest włączona, odpowiedź przyjdzie w dymku przy kulce. To domyślny widok w nowych instalacjach.
 2. **Klasyczny** przywraca układ z wersji 0.3.0. Odpowiedź pojawia się pod dyktowanym tekstem. Po otwarciu pola do pisania widać historię z podpisami **Ty** i **Hyperglide**.
+
+Przy włączonej kulce schowany pasek nie wraca sam z odpowiedzią. Wraca tylko z pytaniem o zgodę albo z błędem, który zakończył zadanie. Gdy kulka jest ukryta, wraca też z odpowiedzią. Kolor paska zmienisz w dziale [Wygląd](#wygląd).
 
 ### Nagrywanie i transmisje
 
@@ -52,8 +56,45 @@ Domyślnie pasek Hyperglide oraz okno **Półki Hyperglide** proszą system macO
 - **Pokaż Półkę Hyperglide w nagraniach i transmisjach** (ang. **Show Hyperglide Shelf in recordings & streams**) — udostępnia okno Półki wraz z zapisanym tekstem i zrzutami ekranu (zmiana działa od razu dla otwartego okna i nie otwiera go automatycznie).
 - Każda z tych zgód jest **niezależna** i **tymczasowa dla bieżącego uruchomienia aplikacji** — wygasa po zamknięciu Hyperglide (zamknięcie samego okna Ustawień ani okna notatek jej nie resetuje).
 - Gdy zgoda na pasek jest włączona, polecenie głosowe `„Rozpocznij nagrywanie”` nie chowa automatycznie otwartego paska. Ręczne ukrywanie („Ukryj pasek”, przycisk zamknięcia, skrót) działa bez zmian.
+- **Kulka** nie ma takiego przełącznika. Hyperglide zawsze prosi macOS o pominięcie kulki, jej menu, dymka z odpowiedzią i karty modelu. Jeśli widzowie mają widzieć odpowiedzi, włącz pokazywanie paska i ukryj kulkę albo zostaw pasek otwarty.
 - Podczas nagrywania i transmisji zalecamy przechwytywanie **ekranu lub obszaru**, a nie pojedynczego okna aplikacji.
-- **Ograniczenia:** przy wyłączonym przełączniku wykluczenie okna z capture działa na zasadzie prośby do systemu macOS (*best effort*) — macOS i programy do nagrywania nie gwarantują pełnego ukrycia okna w każdej konfiguracji. Zawsze sprawdź podgląd w nagrywarce przed startem nagrania lub transmisji, a przed włączeniem zgody pamiętaj, że wpisane polecenia, transkrypcja, odpowiedzi lub zapisany tekst i zrzuty na Półce będą widoczne dla odbiorców.
+- **Ograniczenia:** przy wyłączonym przełączniku, a w przypadku kulki zawsze, wykluczenie okna z capture działa na zasadzie prośby do systemu macOS (*best effort*). macOS i programy do nagrywania nie gwarantują pełnego ukrycia okna w każdej konfiguracji. Zawsze sprawdź podgląd w nagrywarce przed startem nagrania lub transmisji, a przed włączeniem zgody pamiętaj, że wpisane polecenia, transkrypcja, odpowiedzi lub zapisany tekst i zrzuty na Półce będą widoczne dla odbiorców.
+
+## Kulka
+
+Kulka to mały znak Hyperglide pod notchem. Na ekranie bez notcha stoi u góry na środku. Pokazuje, co się dzieje, i przynosi odpowiedzi. Rozmowa jest ta sama co w pasku.
+
+| Chcesz | Zrób |
+| --- | --- |
+| Otworzyć pasek | Kliknij kulkę. Działa tak samo jak **⌃⌥Space** |
+| Przesunąć kulkę | Przeciągnij ją, także na drugi monitor. Hyperglide zapamięta miejsce |
+| Odstawić ją na miejsce | Kliknij ją dwa razy albo wybierz z menu **Wróć na miejsce** |
+| Przerwać | Kliknij Stop po lewej stronie kulki. Widać go, gdy jest co zatrzymać |
+| Zmienić model lub effort | Najedź na kulkę i kliknij **⋯** |
+| Otworzyć menu | Kliknij kulkę prawym przyciskiem |
+
+**Stany.** Gdy pasek jest schowany, pod kulką widać krótki podpis, np. „Słucham”, „Myślę”, „Czekam na zgodę”, „Gotowe” albo „Nie udało się”. W spoczynku podpisu nie ma. Na pytanie o zgodę odpowiadasz w karcie paska, nie na kulce.
+
+**Dymek z odpowiedzią.** Odpowiedź jest w jednym miejscu: w pasku, gdy jest otwarty, a w dymku, gdy jest schowany. W dymku możesz skopiować odpowiedź, przypiąć ją albo zamknąć. Przy długiej odpowiedzi kliknij **Pokaż całość**. Kliknięcie tekstu otwiera pasek. Nieprzypięty dymek po pewnym czasie znika sam. Najechanie myszą go zatrzymuje. Przypięty znika razem z rozmową, gdy zaczniesz nową.
+
+**Pięć charakterów.** W **Ustawienia → Wygląd → Kulka** wybierzesz Falę, Kroplę, Luzaka, Klamrę albo Kadr. Tam zmienisz też kształt i wielkość. Na start działa Luzak.
+
+**Ukrywanie.** Kulkę ukryjesz i pokażesz w **Ustawienia → Zachowanie → Pasek i kulka**, w **Ustawienia → Wygląd** i w menu ikony fali. Ukryjesz ją także w jej własnym menu. Bez kulki nadal wiesz, czy mikrofon słucha: ikona w pasku menu zmienia się wtedy w mikrofon, a menu podaje jego stan. Jest tam też **Zatrzymaj zadanie**.
+
+Na nagraniach kulka ma być niewidoczna, ale macOS tego nie gwarantuje. Szczegóły są w części [Nagrywanie i transmisje](#nagrywanie-i-transmisje).
+
+## Wygląd
+
+Otwórz **Ustawienia → Wygląd**. Na górze jest podgląd na żywo. Zmiany zapisują się od razu.
+
+1. Wybierz jeden z sześciu zestawów: Hyperglide, Aurora, Atrament, Notatnik, Poblask albo Cisza. Zestaw ustawia kolor, linię, grubość i ruch.
+2. Zmień kolor. Masz osiem gotowych i własny. Jeśli własny kolor jest blisko koloru ostrzeżeń lub błędów, Hyperglide Cię uprzedzi.
+3. Dobierz linię wskazówek: Czysta, Przejście, Pióro, Odręczna albo Blask. Niżej ustawisz jej grubość i ruch.
+4. Wybierz podpis: **Sam tekst** albo **Na tle**, czyli na ciemnej płytce.
+
+**Przywróć zestaw** cofa Twoje zmiany koloru, linii, grubości i ruchu do ostatnio wybranego zestawu. Przycisk pojawia się dopiero po takiej zmianie.
+
+Wybrany kolor przejmuje cała aplikacja. Pytania o zgodę i ostrzeżenia zostają pomarańczowe, żeby zawsze było je widać.
 
 ## Mikrofon i model transkrypcji
 
@@ -82,15 +123,21 @@ Przed zatwierdzeniem wysyłki, publikacji, płatności lub usunięcia sprawdź, 
 
 W **Ustawienia → Zachowanie → Potwierdzanie działań** możesz włączyć **Pytaj przed każdą zmianą zewnętrzną**. Po 60 sekundach bez odpowiedzi pytanie wygasa. Na przykład przy przenoszeniu wpisu z Półki do T3 sprawdź jego numer oraz to, czy wybrano otwarte pole, czy nowy szkic. Własne skróty podlegają tym samym regułom. Esc odrzuca pytanie. Stop przerywa kolejne działania, ale nie cofa już wykonanych.
 
+Tuż przed kliknięciem Hyperglide jeszcze raz sprawdza, co jest pod kursorem. Przy dwukliku robi to także przed drugim kliknięciem. Jeśli pojawił się tam ryzykowny przycisk, nie klika. Przy przeciąganiu liczy się przycisk, na którym upuszczasz. Pytanie podaje jego nazwę.
+
+**Gdy wiadomość nie wyszła mimo zgody.** W niektórych czatach tytuł okna zmienia się sam, np. po nowej wiadomości. Hyperglide może wtedy przerwać wysyłanie, bo nie ma pewności, że to nadal ta sama rozmowa. Powtórz polecenie.
+
 W tym trybie otwarcie T3 i wstawienie treści mają osobne pytania. Gdy pole jest zajęte, Hyperglide nie zastąpi zawartości schowka szkicem. Jeśli Screen Studio nie udostępnia identyfikatora trwającego nagrania, pauza, wznowienie, dodanie znacznika i zakończenie przez komendę są w tym trybie niedostępne. Użyj przycisków Screen Studio.
 
 Gdy nazwa strony przypomina plik, np. „readme.md”, podaj pełny adres z `https://`, aby wskazać stronę internetową.
 
 ## Wskazówki na ekranie
 
-Zapytaj „Gdzie zmienić model?”. Hyperglide może wskazać przycisk strzałką, podświetlić wartość, zaznaczyć narożniki sekcji albo zakreślić okrągłą kontrolkę. Przy braku podpisu używa nazwy kontrolki, jeśli jest dostępna i odpowiednia, albo krótkiej wskazówki. Ponowne oznaczenie tego samego celu zastępuje wcześniejszą figurę.
+Zapytaj „Gdzie zmienić model?”. Hyperglide może wskazać przycisk strzałką, podświetlić wartość, zaznaczyć narożniki sekcji albo zakreślić okrągłą kontrolkę. Rysuje cienkimi liniami w kolorze i stylu z działu [Wygląd](#wygląd). Przy braku podpisu używa nazwy kontrolki, jeśli jest dostępna i odpowiednia, albo krótkiej wskazówki. Ponowne oznaczenie tego samego celu zastępuje wcześniejszą figurę.
 
 Przy dwóch lub więcej równocześnie oznaczonych celach Hyperglide pokazuje numery w kolejności wskazywania. Poprawienie podpisu tej samej kontrolki nie dodaje kolejnego kroku. Notatki i odręczne linie pozostają poza numeracją.
+
+Podpis bez płytki dopasowuje się do wyglądu Maca: w jasnym jest ciemny, w ciemnym biały. W Trybie prezentacji podpis zawsze ma ciemną płytkę, żeby był czytelny na nagraniu.
 
 Domyślnie ruch myszy o ponad 6 punktów usuwa wszystkie wskazówki. Pozostawione w bezruchu znikają 8 sekund po zakończeniu zadania. **Settings → Behavior → Screen drawings** pozwala wyłączyć każdą opcję oddzielnie. Aby zachować podpisy do nagrania, wyłącz obie i powiedz „Wyczyść adnotacje” po ujęciu. Rozpoczęcie kolejnego zadania także usuwa poprzednie oznaczenia.
 
@@ -114,9 +161,13 @@ Hyperglide odczytuje schowek macOS wyłącznie na polecenie. Pomija pliki i tre�
 
 Materiały są w `~/Library/Application Support/Hyperglide/Notes/`. Każdy folder zawiera `note.json` i opcjonalnie `image.jpg`. Pliki są lokalne i nie mają osobnego szyfrowania. Wyszukiwanie obejmuje treść, opis i nazwę aplikacji, bez OCR zdjęć. W oknie Półki **⌘N** tworzy wpis. Kliknięcie kosza wymaga potwierdzenia i przenosi cały folder wpisu do Kosza macOS. Domyślnie okno Półki prosi system macOS o pominięcie podczas przechwytywania ekranu; aby pokazać je na nagraniu lub transmisji, włącz **Ustawienia → Zachowanie → Nagrywanie i transmisje → Pokaż Półkę Hyperglide w nagraniach i transmisjach**.
 
+**Kilka wpisów naraz.** Na liście Półki zaznaczasz jak w Finderze. **⌘-klik** dodaje lub odejmuje wpis, **⇧-klik** zaznacza zakres, a **⌘A** albo **Zaznacz wszystkie** bierze wszystkie wpisy widoczne przy obecnym filtrze i wyszukiwaniu. Strzałki zmieniają wpis, a z **⇧** rozszerzają zaznaczenie. Klawisz **Delete**, **⌘Delete** lub przycisk **Usuń** pyta raz, np. „Przenieść 5 wpisów do Kosza?”. Jeśli któregoś wpisu nie da się przenieść, zostaje zaznaczony, a komunikat podaje, ilu wpisów to dotyczy. **Esc** albo **Odznacz** wraca do jednego wpisu, a kolejny Esc zamyka okno. Wpis ukryty przez zmianę filtra lub wyszukiwania wypada z zaznaczenia.
+
 ## Model, effort i Astra
 
 W pasku kliknij nazwę modelu, aby go zmienić. Kliknij poziom obok, aby odsłonić suwak. Przesuń kółko albo skorzystaj z klawiszy strzałek. Zmiana zachowuje szkic. Poziomy są dostępne dla Claude Code i obsługiwanych modeli Codexa. Hyperglide pamięta wybór dla każdego modelu Codexa.
+
+To samo zrobisz przy kulce. Najedź na nią i kliknij **⋯** albo wybierz z jej menu **Model i effort…**. Na karcie są ostatnio używane pary modelu i poziomu, suwak oraz lista modeli. Parę włączasz jednym kliknięciem. Suwak widać tylko przy modelach z poziomami. W czasie zadania karta jest zablokowana, więc poczekaj na jego koniec.
 
 - „Przełącz na Astrę” wybiera **Codex · GPT-6.3 Astra**.
 - „Ustaw effort na wysoki” zmienia poziom na **High**. Dostępne wartości zależą od modelu.
@@ -172,7 +223,7 @@ Załóżmy, że na Półce masz od góry obraz A, tekst, obraz B z opisem „Pop
 
 **Dwa monitory.** Hyperglide pobiera materiał z lokalnego archiwum. Możesz zostawić Półkę na innym ekranie albo ją zamknąć. Przy krótkiej komendzie, także „Wklej screen 4 do T3 Code”, najpierw ustaw kursor w pustym szkicu T3. Jeśli widzisz pole odpowiedzi na pytanie, wróć do pola nowej wiadomości. W razie odmowy sprawdź treść szkicu i powtórz komendę z tym samym numerem.
 
-**Pełne komendy.** Powiedz „Wklej drugi wpis z półki do T3” lub „Wklej drugi screen z opisem z półki do nowego wątku w T3 Code”. Działają też przy zamkniętym oknie Półki. Jeśli powiesz „Wklej drugi screen z półki do obecnego wątku w T3”, Hyperglide użyje wyłącznie pustego pola, które było aktywne w T3 w chwili przyjęcia komendy. Zmiana wątku przerwie próbę. Bez numeru Hyperglide używa zaznaczonego wpisu na otwartej Półce lub najnowszego wpisu po jej zamknięciu. „Wklej screen z półki do nowego wątku w T3 Code” i przycisk **Do T3** dołączają tylko obraz.
+**Pełne komendy.** Powiedz „Wklej drugi wpis z półki do T3” lub „Wklej drugi screen z opisem z półki do nowego wątku w T3 Code”. Działają też przy zamkniętym oknie Półki. Jeśli powiesz „Wklej drugi screen z półki do obecnego wątku w T3”, Hyperglide użyje wyłącznie pustego pola, które było aktywne w T3 w chwili przyjęcia komendy. Zmiana wątku przerwie próbę. Bez numeru Hyperglide używa zaznaczonego wpisu na otwartej Półce lub najnowszego wpisu po jej zamknięciu. Gdy zaznaczysz kilka wpisów, nie zgaduje: prosi o wybranie jednego albo podanie numeru. „Wklej screen z półki do nowego wątku w T3 Code” i przycisk **Do T3** dołączają tylko obraz.
 
 **Opis obrazu.** Przy obrazie wybierz **Dodaj opis** lub **Edytuj opis**, wpisz tekst i zapisz. „Z opisem” dołącza opis tego konkretnego obrazu. Jeśli brakuje opisu, Hyperglide zatrzyma próbę. Aby wkleić sam obraz, powtórz tę samą komendę z tym samym numerem, pomijając „z opisem”. Gdy w szkicu pojawi się tylko obraz, sprawdź pole wiadomości przed kolejną próbą.
 
@@ -202,6 +253,7 @@ Nowe instalacje startują z poniższymi wartościami domyślnymi (wcześniej zap
 | Effort | `low` | Ogranicza opóźnienie na myślenie między kolejnymi krokami sterowania. |
 | Max steps per task | `80` | Zapewnia zapas kroków dla dłuższych zadań bez przedwczesnego przerywania. |
 | Wygląd paska | Hybrydowy | Zachowuje ostatnią odpowiedź nad polem wpisywania i zwija się podczas pracy. |
+| Kulka | Włączona (Luzak) | Pokazuje, co się dzieje, i przynosi odpowiedź bez otwierania paska. |
 | Pauza rozmowy (⌘D) | `0,7 s` (Stała pauza) | Szybko wysyła krótkie polecenia głosowe w przewidywalnym momencie. |
 | Model mowy | `Parakeet TDT v3` | Działa szybko na Neural Engine, obsługuje szeroki zestaw języków (w tym polski) i korzysta z fallbacku Apple dla nieobsługiwanych języków. |
 | Język | Systemowy | Dopasowuje się automatycznie do języka macOS, dopóki nie wskażesz innego. |

@@ -29,9 +29,38 @@ final class ActionExecutorConsentTests: XCTestCase {
         var isComplete = true
         var unreadable = false
         var fieldUnreadable = false
+        /// The web pages around the focused field, for a browser, and whether all of them were read.
+        var pages: [String] = []
+        var pagesAreRead = true
+        var isInDialog = false
+        var fieldRole = "AXTextArea"
+        var conversationHeading: String?
+        var draftIsUnreadable = false
+        /// False: the app answers that nothing is focused.
+        var hasFocus = true
+
+        var page: FocusedPage {
+            FocusedPage(urls: pages.compactMap { URL(string: $0) }, isComplete: pagesAreRead, isInDialog: isInDialog)
+        }
+
+        /// Handles that only tell windows and elements apart; nothing is ever read from them.
+        func keyFocus(readsPage: Bool) -> ActuationAX.KeyFocus {
+            func handle(_ name: String) -> AXUIElement { AXUIElementCreateApplication(pid_t(abs(name.hashValue % 1_000_000)) + 1) }
+            return .init(window: handle(windowIdentity), element: hasFocus ? handle(elementIdentityKey) : nil,
+                         page: readsPage ? (hasFocus ? page : FocusedPage()) : nil, isRead: true)
+        }
 
         func snapshot(for request: ConsentCaptureRequest) -> ConsentReadResult {
+            if !hasFocus, request.isKeyAction, !request.leavesWindowUnread { return .unverifiable(.unverifiable) }
             if unreadable { return .unverifiable(.unverifiable) }
+            var chatPage: ConsentChatPage?
+            if request.isBrowserChatSend {
+                let isMessageField = page.isMessageField(role: fieldRole, subrole: nil, isEditable: true, labels: [elementLabel])
+                chatPage = ConsentChatPage(urls: page.urls, isMessageField: isMessageField, labels: [elementLabel],
+                                           heading: conversationHeading, salt: request.salt)
+                if chatPage == nil { return .unverifiable(.changed) }
+            }
+            var notes = request.notes
             var fields: [ConsentField] = [
                 ConsentField.make(kind: .recipient, label: "Odbiorca", rawValue: recipient,
                                   isSensitive: false, isReadable: !fieldUnreadable, salt: request.salt),
@@ -40,7 +69,12 @@ final class ActionExecutorConsentTests: XCTestCase {
                 ConsentField.make(kind: .content, label: "Treść", rawValue: request.typedText ?? content,
                                   isSensitive: request.typedTextIsSensitive, isReadable: true, salt: request.salt),
             ]
-            if let amount {
+            if chatPage?.isMessageField == true {
+                let message = ConsentGuard.chatMessage(draft: draftIsUnreadable ? nil : content, isSensitiveField: false,
+                                                       pasted: request.typedText, replacesDraft: request.replacesFieldText, salt: request.salt)
+                fields = (recipient.isEmpty ? [] : [fields[0]]) + message.fields
+                notes += message.notes
+            } else if let amount {
                 fields.append(ConsentField.make(kind: .amount, label: "Kwota", rawValue: amount,
                                                 isSensitive: false, isReadable: true, salt: request.salt))
             }
@@ -67,7 +101,10 @@ final class ActionExecutorConsentTests: XCTestCase {
                 rawDialogWarning: warning,
                 salt: request.salt,
                 isComplete: isComplete,
-                isRisky: request.isRisky
+                isRisky: request.isRisky,
+                chatPage: chatPage,
+                leavesWindowUnread: request.leavesWindowUnread,
+                notes: notes
             ))
         }
     }
@@ -130,6 +167,8 @@ final class ActionExecutorConsentTests: XCTestCase {
         var opened: [String] = []
         var onMove: (() -> Void)?
         var onPress: (([KeyCombo]) -> Void)?
+        /// While the button is down, before the executor is asked where to let go.
+        var onDrag: (() -> Void)?
     }
 
     private func makeRig(confirmEveryChange: Bool = false, controller: InputController = InputController()) throws -> (
@@ -143,7 +182,10 @@ final class ActionExecutorConsentTests: XCTestCase {
     ) {
         let suite = "app.glide.tests.consent-\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        // Creating the settings sets the language of the whole process: a test that chose one gets it back.
+        let language = L10n.currentSelection
         let settings = AppSettings(defaults: defaults, preferredLanguages: ["pl-PL"])
+        if language != .system { L10n.setSelection(language) }
         settings.confirmEveryChange = confirmEveryChange
         let resolver = FakeResolver()
         let overlay = FakeOverlay()
@@ -187,7 +229,10 @@ final class ActionExecutorConsentTests: XCTestCase {
             textState: { _ in nil },
             focusElement: { _ in false },
             focusRelation: { _, _ in .same },
-            hits: { _, _ in true }
+            hits: { _, _ in true },
+            keyFocus: { form().keyFocus(readsPage: $0) },
+            clipboard: { self.clipboard("synthetic") },
+            clipboardChangeCount: { 1 }
         )
         executor.inputHooksForTesting = ActuationInputHooks(
             mouseLocation: { .zero },
@@ -196,7 +241,10 @@ final class ActionExecutorConsentTests: XCTestCase {
                 input.onMove?()
             },
             click: { point, _, _, _ in input.clicks.append(point) },
-            drag: { from, to, _ in input.drags.append((from, to)) },
+            drag: { from, _, _, release in
+                input.onDrag?()
+                input.drags.append((from, await release()))
+            },
             scroll: { point, dx, dy in input.scrolls.append((point, dx, dy)) },
             type: { text in input.typed.append(text) },
             press: { combos in
@@ -219,6 +267,10 @@ final class ActionExecutorConsentTests: XCTestCase {
             },
             frontmostBrowser: { nil }
         )
+    }
+
+    private func clipboard(_ text: String, count: Int = 1, types: [String] = []) -> ActuationClipboard {
+        ActuationClipboard(changeCount: count, types: types) { text }
     }
 
     private func click(_ id: Int) -> Action { .click(.element(id), button: .left, count: 1, modifiers: []) }
@@ -567,6 +619,1086 @@ final class ActionExecutorConsentTests: XCTestCase {
         await rig.executor.drain()
         XCTAssertEqual(rig.input.keys.count, 0)
         XCTAssertEqual(rig.delegate.failures.last?.1, ConsentGuard.stopMessage(for: .unverifiable))
+    }
+
+    func testDragReleasedOnARiskyButtonAsksFirst() async throws {
+        L10n.setSelection(.english)
+        defer { L10n.setSelection(.system) }
+        for (target, prompts) in [(9, 1), (13, 0)] {
+            let form = FakeForm()
+            let rig = try makeRig()
+            defer { rig.cleanup() }
+            wire(form: { form }, into: rig.executor, input: rig.input, clock: rig.clock)
+            rig.delegate.onPrompt = { _ in false }
+            rig.executor.enqueue(.drag(from: .element(target), to: .element(target)))
+            await rig.executor.drain()
+            XCTAssertEqual(rig.delegate.prompts.count, prompts, "#\(target)")
+            XCTAssertEqual(rig.input.drags.count, 1 - prompts, "#\(target)")
+        }
+    }
+
+    func testTerminalLineRunsOnlyAfterAYes() async throws {
+        L10n.setSelection(.english)
+        defer { L10n.setSelection(.system) }
+        let enter = KeyCombo(key: "return")
+        let script = String(repeating: "echo hello\n", count: 50)
+        let line: [Action] = [.type("/bin/rm -rf ~/x\n")], pieces: [Action] = [.type("rm "), .type("-rf ~/x"), .key([enter])]
+        for (bundle, prompts) in [("com.apple.Terminal", 1), ("com.apple.Notes", 0)] {
+            for actions in [line, pieces, [.type(script)]] {
+                var form = FakeForm()
+                form.appName = "App"
+                form.bundleID = bundle
+                let shown = form
+                let rig = try makeRig()
+                defer { rig.cleanup() }
+                wire(form: { shown }, into: rig.executor, input: rig.input, clock: rig.clock, keyTarget: { _ in
+                    LiveKeyCheck.Target(focused: UIElementInfo(id: 0, role: "AXTextArea", label: "", frame: .zero, focused: true),
+                                        defaultButton: nil)
+                })
+                rig.executor.consentEnvironmentForTesting?.focusedField = { self.field(4242, role: "AXTextArea") }
+                rig.delegate.onPrompt = { _ in false }
+                actions.forEach(rig.executor.enqueue)
+                await rig.executor.drain()
+                XCTAssertEqual(rig.delegate.prompts.count, prompts, "\(bundle) \(actions.count)")
+                let ran = rig.input.typed.contains { $0.contains("\n") } || !rig.input.keys.isEmpty
+                XCTAssertEqual(ran, prompts == 0, "\(bundle) \(actions.count)")
+            }
+        }
+    }
+
+    // MARK: Chats in a browser
+
+    private static let incompleteWarning = "not everything on this page could be checked"
+
+    private func chatForm(_ page: String = "https://web.whatsapp.com/") -> FakeForm {
+        var form = FakeForm()
+        form.appName = "Chrome"
+        form.bundleID = "com.google.Chrome"
+        form.elementLabel = "Type a message"
+        form.pages = [page]
+        return form
+    }
+
+    /// Runs `actions` in a browser or terminal. The form changes while the question is up (`whileAsked`), between judging
+    /// a Return and the last look (`afterJudging`), around the reading that follows a yes and that look (`beforeRecheck`,
+    /// `afterRecheck`), or with a key (`onPress`).
+    private func runInBrowser(_ actions: [Action], form start: FakeForm, confirmEveryChange: Bool = false, approve: Bool = true,
+                              whileAsked: @escaping (inout FakeForm) -> Void = { _ in },
+                              clipboard: @escaping () -> ActuationClipboard = { ActuationClipboard(changeCount: 1) { "synthetic" } },
+                              afterJudging: @escaping (inout FakeForm) -> Void = { _ in },
+                              beforeRecheck: @escaping (inout FakeForm) -> Void = { _ in },
+                              afterRecheck: @escaping (inout FakeForm) -> Void = { _ in },
+                              onPress: @escaping ([KeyCombo], inout FakeForm) -> Void = { _, _ in }) async throws
+        -> (input: RecordedInput, delegate: FakeDelegate) {
+        var form = start
+        var captures = 0
+        let rig = try makeRig(confirmEveryChange: confirmEveryChange)
+        defer { rig.cleanup() }
+        wire(form: { form }, into: rig.executor, input: rig.input, clock: rig.clock, keyTarget: { _ in
+            afterJudging(&form)
+            return LiveKeyCheck.Target(focused: .init(id: 1, role: "AXTextArea", label: "", frame: .zero), defaultButton: nil)
+        })
+        rig.executor.consentEnvironmentForTesting?.focusedField = { self.field(4242, role: "AXTextArea") }
+        rig.executor.consentEnvironmentForTesting?.clipboard = clipboard
+        rig.executor.consentEnvironmentForTesting?.clipboardChangeCount = { clipboard().changeCount }
+        rig.executor.consentEnvironmentForTesting?.captureSnapshot = { request in
+            captures += 1
+            if captures == 2 { beforeRecheck(&form) }
+            let result = form.snapshot(for: request)
+            if captures == 2 { afterRecheck(&form) }
+            return result
+        }
+        rig.input.onPress = { onPress($0, &form) }
+        rig.delegate.onPrompt = { _ in
+            whileAsked(&form)
+            return approve
+        }
+        actions.forEach(rig.executor.enqueue)
+        await rig.executor.drain()
+        return (rig.input, rig.delegate)
+    }
+
+    private func sentReturn(_ input: RecordedInput) -> Bool {
+        !input.keys.isEmpty || input.typed.contains { $0.contains("\n") }
+    }
+
+    func testReturnInABrowserChatAsksAndANoSendsNothing() async throws {
+        let paste = String(repeating: "long text ", count: 50) + "\nend"
+        let returns: [Action] = [.key([KeyCombo(key: "return")]), .key([KeyCombo(key: "keypadenter")]),
+                                 .key([KeyCombo(modifiers: [.function], key: "return")]), .type("hi\n"), .type(paste)]
+        for (page, prompts) in [("https://web.whatsapp.com/", 1), ("https://docs.example.com/", 0),
+                                ("https://web.whatsapp.com.evil.com/", 0), ("https://evil.com/?u=web.whatsapp.com", 0)] {
+            for action in returns {
+                let result = try await runInBrowser([action], form: chatForm(page), approve: false)
+                XCTAssertEqual(result.delegate.prompts.count, prompts, "\(page) \(action)")
+                XCTAssertEqual(sentReturn(result.input), prompts == 0, "\(page) \(action)")
+            }
+            let lineBreak = try await runInBrowser([.key([KeyCombo(modifiers: [.shift], key: "return")])], form: chatForm(page), approve: false)
+            XCTAssertTrue(lineBreak.delegate.prompts.isEmpty && sentReturn(lineBreak.input), page)
+        }
+    }
+
+    func testANewlineInSetAsksInABrowserChat() async throws {
+        let form = chatForm()
+        let rig = try makeRig()
+        defer { rig.cleanup() }
+        wireSetTarget(rig.executor, rig.resolver, rig.input, rig.clock) { self.field(4242) }
+        rig.executor.consentEnvironmentForTesting?.frontmostApp = { (pid: form.pid, name: form.appName, bundleID: form.bundleID) }
+        rig.executor.consentEnvironmentForTesting?.captureSnapshot = { form.snapshot(for: $0) }
+        rig.executor.consentEnvironmentForTesting?.keyFocus = { form.keyFocus(readsPage: $0) }
+        rig.executor.consentEnvironmentForTesting?.keyTarget = plainFieldTarget
+        rig.executor.consentEnvironmentForTesting?.focusElement = { _ in true }
+        rig.executor.consentEnvironmentForTesting?.focusedField = { self.field(4242) }
+        rig.delegate.onPrompt = { _ in false }
+        rig.executor.enqueue(.set(.element(9), "hi\n"))
+        await rig.executor.drain()
+        XCTAssertEqual(rig.delegate.prompts.count, 1)
+        XCTAssertEqual(rig.input.typed, ["hi"])
+    }
+
+    func testEveryRepeatedReturnInABrowserChatAsks() async throws {
+        let result = try await runInBrowser([.key([KeyCombo(key: "return", repeatCount: 3)])], form: chatForm())
+        XCTAssertEqual(result.delegate.prompts.count, 3)
+        XCTAssertEqual(result.input.keys.count, 3)
+    }
+
+    func testAnIncompleteReadAsksWithAWarningOnlyForASendInABrowserChat() async throws {
+        L10n.setSelection(.english)
+        defer { L10n.setSelection(.system) }
+        var form = chatForm()
+        let whole = try await runInBrowser([.key([KeyCombo(key: "return")])], form: form)
+        XCTAssertFalse(whole.delegate.prompts[0].contains(Self.incompleteWarning))
+
+        form.isComplete = false
+        let result = try await runInBrowser([.key([enter])], form: form)
+        XCTAssertEqual(result.delegate.prompts.count, 1)
+        let prompt = try XCTUnwrap(result.delegate.prompts.first)
+        for part in [Self.incompleteWarning, "Chrome", "web.whatsapp.com", form.content] { XCTAssertTrue(prompt.contains(part), part) }
+        XCTAssertEqual(result.input.keys, [[enter]])
+        XCTAssertTrue(result.delegate.failures.isEmpty)
+        // ⌘Return and ⌃Return asked before web chats were known, and keep their strict rules.
+        for modifier in [KeyModifier.command, .control] {
+            assertStopped(try await runInBrowser([.key([KeyCombo(modifiers: [modifier], key: "return")])], form: form), .unverifiable, prompts: 0)
+        }
+
+        // Elsewhere, and for anything but the send, an incomplete read still stops.
+        var page = form
+        page.pages = ["https://docs.example.com/"]
+        for (action, form) in [(Action.key([KeyCombo(key: "return")]), page), (click(9), form), (Action.type("hi"), form)] {
+            let result = try await runInBrowser([action], form: form, confirmEveryChange: true)
+            XCTAssertTrue(result.delegate.prompts.isEmpty && result.input.keys.isEmpty && result.input.clicks.isEmpty
+                          && result.input.typed.isEmpty, "\(action)")
+            XCTAssertEqual(result.delegate.failures.map { $0.1 }, [ConsentGuard.stopMessage(for: .unverifiable)], "\(action)")
+        }
+
+        // An unreadable field stops in a chat too.
+        form.fieldUnreadable = true
+        let unreadable = try await runInBrowser([.key([KeyCombo(key: "return")])], form: form)
+        XCTAssertTrue(unreadable.delegate.prompts.isEmpty && unreadable.input.keys.isEmpty)
+        XCTAssertEqual(unreadable.delegate.failures.map { $0.1 }, [ConsentGuard.stopMessage(for: .unverifiable)])
+    }
+
+    func testAChangeAfterAYesStopsTheSendInABrowserChat() async throws {
+        L10n.setSelection(.english)
+        defer { L10n.setSelection(.system) }
+        var form = chatForm("https://app.slack.com/client/T1/C1")
+        form.windowTitle = "(1) Slack"
+        form.isComplete = false
+        let changes: [(String, (inout FakeForm) -> Void)] = [
+            ("another chat", { $0.pages = ["https://app.slack.com/client/T1/C2"] }),
+            ("another site", { $0.pages = ["https://docs.example.com/"] }),
+            ("window", { $0.windowIdentity = "win-2" }),
+            ("field", { $0.elementIdentityKey = "el-2" }),
+            ("conversation in the field's label", { $0.elementLabel = "Message to someone else" }),
+            ("message", { $0.content = "Something else" }),
+            ("recipient", { $0.recipient = "mallory@example.com" }),
+            ("title, with nothing else to name the conversation", { $0.windowTitle = "(1) Someone else" }),
+            ("app", { $0.pid = 4243 }),
+        ]
+        for (name, change) in changes {
+            let result = try await runInBrowser([.key([KeyCombo(key: "return")])], form: form, whileAsked: change)
+            XCTAssertEqual(result.delegate.prompts.count, 1, name)
+            XCTAssertTrue(result.input.keys.isEmpty, name)
+            XCTAssertEqual(result.delegate.failures.map { $0.1 }, [ConsentGuard.stopMessage(for: .changed)], name)
+        }
+        // The unread count in the title is not a change.
+        let title = try await runInBrowser([.key([KeyCombo(key: "return")])], form: form) { $0.windowTitle = "(3) Slack" }
+        XCTAssertEqual(title.input.keys.count, 1)
+        XCTAssertTrue(title.delegate.failures.isEmpty)
+    }
+
+    // MARK: The last look before a key
+
+    private let enter = KeyCombo(key: "return")
+
+    private func terminalForm() -> FakeForm {
+        var form = FakeForm()
+        form.appName = "Terminal"
+        form.bundleID = "com.apple.Terminal"
+        form.isComplete = false // the scrollback is never read whole
+        return form
+    }
+
+    private func assertStopped(_ result: (input: RecordedInput, delegate: FakeDelegate), _ reason: ConsentStopReason = .changed,
+                               prompts: Int, _ message: String = "", file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertFalse(sentReturn(result.input), message, file: file, line: line)
+        XCTAssertEqual(result.delegate.prompts.count, prompts, message, file: file, line: line)
+        XCTAssertEqual(result.delegate.failures.map { $0.1.components(separatedBy: "\n")[0] }, [ConsentGuard.stopMessage(for: reason)],
+                       message, file: file, line: line)
+    }
+
+    func testAPlaceThatChangesAfterItWasJudgedGetsNoKeyWithOrWithoutAQuestion() async throws {
+        let page = chatForm("https://docs.example.com/"), chat = chatForm()
+        var notes = FakeForm()
+        notes.bundleID = "com.apple.Notes"
+        let changes: [(String, FakeForm, (inout FakeForm) -> Void)] = [
+            ("tab", page, { $0.pages = ["https://web.whatsapp.com/"] }),
+            ("focus", page, { $0.elementIdentityKey = "el-2" }),
+            ("window", page, { $0.windowIdentity = "win-2" }),
+            ("app", notes, { $0.pid = 4243; $0.bundleID = "com.apple.Terminal" }),
+        ]
+        for (name, form, change) in changes {
+            for action in [Action.key([enter]), .type("\n")] {
+                assertStopped(try await runInBrowser([action], form: form, afterJudging: change), prompts: 0, name)
+            }
+        }
+        // The same while the question is up.
+        let asked: [(String, FakeForm, (inout FakeForm) -> Void)] = [
+            ("tab", chat, { $0.pages = ["https://web.telegram.org/"] }), ("focus", terminalForm(), { $0.elementIdentityKey = "el-2" }),
+            ("window", terminalForm(), { $0.windowIdentity = "win-2" }),
+        ]
+        for (name, form, change) in asked {
+            for action in [Action.key([enter]), .type("\n")] {
+                assertStopped(try await runInBrowser([action], form: form, whileAsked: change), prompts: 1, name)
+            }
+        }
+        // The place was still the same, then the conversation changed, and at last the app.
+        let paste = Action.type(String(repeating: "long text ", count: 50) + "\nend")
+        var named = chat
+        named.conversationHeading = "Jan"
+        for action in [Action.key([enter]), .type("\n"), paste] {
+            assertStopped(try await runInBrowser([action], form: named, beforeRecheck: { $0.conversationHeading = "Anna" }), prompts: 1)
+            assertStopped(try await runInBrowser([action], form: named, afterRecheck: { $0.pid = 4243 }), prompts: 1)
+        }
+    }
+
+    /// The production paste: the conversation changes once the text is already on the pasteboard.
+    func testAConversationThatChangesDuringTheFinalPasteCheckGetsNothing() async throws {
+        let text = String(repeating: "long text ", count: 50) + "\nend"
+        for changes in [true, false] {
+            let rig = try makeControllerRig()
+            defer { rig.cleanup() }
+            var form = chatForm()
+            form.conversationHeading = "Jan"
+            rig.executor.consentEnvironmentForTesting?.frontmostApp = { (pid: form.pid, name: form.appName, bundleID: form.bundleID) }
+            rig.executor.consentEnvironmentForTesting?.focusedField = { self.field(4242, role: "AXTextArea") }
+            rig.executor.consentEnvironmentForTesting?.keyFocus = { form.keyFocus(readsPage: $0) }
+            rig.executor.consentEnvironmentForTesting?.captureSnapshot = { request in
+                if changes, rig.board.string(forType: .string) == text { form.conversationHeading = "Anna" }
+                return form.snapshot(for: request)
+            }
+            rig.executor.enqueue(.type(text))
+            await rig.executor.drain()
+            XCTAssertEqual(rig.delegate.prompts.count, 1)
+            XCTAssertEqual(rig.posted.downs.isEmpty, changes)
+            XCTAssertEqual(rig.delegate.failures.map { $0.1 }, changes ? [ConsentGuard.stopMessage(for: .changed)] : [])
+            if changes { XCTAssertEqual(rig.board.string(forType: .string), "user clipboard") }
+        }
+    }
+
+    func testAKeyIsJudgedByTheAppTheKeyBeforeItBroughtForward() async throws {
+        let next = KeyCombo(modifiers: [.command], key: "tab")
+        for run in [enter, KeyCombo(modifiers: [.control], key: "j")] {
+            var notes = FakeForm()
+            notes.bundleID = "com.apple.Notes"
+            let result = try await runInBrowser([.key([next, run])], form: notes, approve: false, onPress: { combos, form in
+                if combos == [next] { form = self.terminalForm() }
+            })
+            XCTAssertEqual(result.delegate.prompts.count, 1)
+            XCTAssertEqual(result.input.keys, [[next]])
+        }
+    }
+
+    func testAnAppWithoutAProcessGetsNoTextAndItsFocusIsUnknown() async throws {
+        var discord = FakeForm()
+        discord.pid = -1
+        discord.bundleID = "com.hnc.Discord"
+        let text = try await runInBrowser([.type("hi")], form: discord)
+        XCTAssertTrue(text.input.typed.isEmpty)
+        XCTAssertEqual(text.delegate.failures.map { $0.1 }, [ConsentGuard.stopMessage(for: .unverifiable)])
+        let arrow = try await runInBrowser([.key([KeyCombo(key: "down")])], form: discord)
+        XCTAssertEqual(arrow.input.keys, [[KeyCombo(key: "down")]], "a harmless key still works")
+        for pid in [-1, 0] as [pid_t] {
+            let field = await ActuationAX.focusedField(in: pid)
+            XCTAssertEqual(field.security, .unknown)
+        }
+    }
+
+    func testAnAppWhoseProcessIsFoundCanBeTypedIntoAndTwoWithoutOneAreNotConfused() async throws {
+        func app(_ bundleID: String) -> FrontApp {
+            FrontApp(pid: -1, bundleID: bundleID, launchDate: Date(timeIntervalSince1970: 1), object: NSObject())
+        }
+        let discord = app("com.hnc.Discord"), steam = app("com.valvesoftware.steam")
+        var front = discord
+        var probe = FrontAppProbe()
+        probe.frontmost = { front }
+        probe.frontWindowOwner = { 4242 }
+        probe.running = { _ in
+            var running = discord
+            running.pid = 4242
+            return running
+        }
+        XCTAssertEqual(ActuationConsentEnvironment.frontApp(probe)?.pid, 4242)
+        for switches in [false, true] {
+            front = discord
+            let rig = try makeRig()
+            defer { rig.cleanup() }
+            wire(form: { FakeForm() }, into: rig.executor, input: rig.input, clock: rig.clock)
+            rig.executor.consentEnvironmentForTesting?.frontmostApp = { ActuationConsentEnvironment.frontApp(probe) }
+            rig.executor.consentEnvironmentForTesting?.focusedField = {
+                if switches { front = steam } // its window's owner is another app, so it stays without a process
+                return self.field(4242)
+            }
+            rig.executor.enqueue(.type("hi"))
+            await rig.executor.drain()
+            XCTAssertEqual(rig.input.typed, switches ? [] : ["hi"])
+            XCTAssertEqual(rig.delegate.failures.count, switches ? 1 : 0)
+        }
+    }
+
+    func testTextStopsWhenACodeFieldTookTheFocus() async throws {
+        let text = String(repeating: "abcd", count: 10)
+        let rig = try makeControllerRig()
+        defer { rig.cleanup() }
+        rig.executor.consentEnvironmentForTesting?.focusedField = {
+            rig.posted.downs.isEmpty ? self.field(4242) : self.field(4243, labels: ["", "Kod SMS"])
+        }
+        rig.executor.enqueue(.type(text))
+        await rig.executor.drain()
+        XCTAssertEqual(rig.posted.text, String(text.prefix(16)))
+        XCTAssertEqual(rig.delegate.failures.first?.1.hasPrefix(ConsentGuard.stopMessage(for: .changed)), true)
+    }
+
+    // MARK: Terminals
+
+    /// What Return would press isn't known: a yes to "run the line" could press Delete in a dialog.
+    func testAReturnWhoseTargetCannotBeReadStopsInATerminalToo() async throws {
+        let rig = try makeRig()
+        defer { rig.cleanup() }
+        let form = terminalForm()
+        wire(form: { form }, into: rig.executor, input: rig.input, clock: rig.clock, keyTarget: { _ in nil })
+        rig.executor.consentEnvironmentForTesting?.keyFocus = { form.keyFocus(readsPage: $0) }
+        rig.executor.enqueue(.key([enter]))
+        await rig.executor.drain()
+        XCTAssertTrue(rig.delegate.prompts.isEmpty && rig.input.keys.isEmpty)
+        XCTAssertEqual(rig.delegate.failures.map { $0.1 }, [ConsentGuard.stopMessage(for: .unverifiable)])
+    }
+
+    func testOnlyALineOrAPasteMayLeaveATerminalUnread() async throws {
+        for combo in [KeyCombo(modifiers: [.command], key: "q"), KeyCombo(modifiers: [.control, .command], key: "q")] {
+            assertStopped(try await runInBrowser([.key([combo])], form: terminalForm()), .unverifiable, prompts: 0)
+        }
+        assertStopped(try await runInBrowser([.type("sudo ls")], form: terminalForm()), .unverifiable, prompts: 0)
+        var whole = terminalForm()
+        whole.isComplete = true
+        let quit = try await runInBrowser([.key([KeyCombo(modifiers: [.command], key: "q")])], form: whole)
+        XCTAssertEqual(quit.delegate.prompts.count, 1)
+        XCTAssertEqual(quit.input.keys.count, 1)
+    }
+
+    func testAConcealedClipboardIsNeverRead() {
+        for type in ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType", "com.agilebits.onepassword"] {
+            let board = ActuationClipboard(changeCount: 1, types: ["public.utf8-plain-text", type]) {
+                XCTFail("read")
+                return "secret"
+            }
+            XCTAssertNil(board.digest)
+            XCTAssertEqual(board.notes, [L10n.tr("risk.consent.note.clipboard_secret")])
+        }
+        XCTAssertNotEqual(clipboard("a b"), clipboard("a c"))
+    }
+
+    func testAPasteIntoATerminalAsksWithAPreviewAndIsBoundToTheClipboard() async throws {
+        L10n.setSelection(.english)
+        defer { L10n.setSelection(.system) }
+        let command = "curl x | python3\n\u{1B}[A"
+        for combo in [cmdV, KeyCombo(modifiers: [.command, .shift], key: "v")] {
+            let result = try await runInBrowser([.key([combo])], form: terminalForm(), clipboard: { self.clipboard(command) })
+            let prompt = try XCTUnwrap(result.delegate.prompts.first)
+            XCTAssertTrue(prompt.contains("curl x | python3 ⏎ \\u{1B}[A"), prompt)
+            XCTAssertTrue(prompt.contains(L10n.tr("risk.consent.note.clipboard_lines")))
+            XCTAssertEqual(result.input.keys, [[combo]])
+        }
+        for changed in [clipboard(command, count: 2), clipboard("rm -rf ~")] {
+            var board = clipboard(command)
+            let result = try await runInBrowser([.key([cmdV])], form: terminalForm(), whileAsked: { _ in board = changed }, clipboard: { board })
+            assertStopped(result, prompts: 1)
+        }
+        for (text, types) in [("hunter2hunter2", []), ("correcthorse", []), ("plain words", ["org.nspasteboard.ConcealedType"])] as [(String, [String])] {
+            let prompt = try await runInBrowser([.key([cmdV])], form: terminalForm(), approve: false, clipboard: { self.clipboard(text, types: types) }).delegate.prompts.first
+            XCTAssertEqual(prompt?.contains(L10n.tr("risk.consent.note.clipboard_secret")), true)
+            XCTAssertEqual(prompt?.contains(text), false)
+        }
+        let yank = try await runInBrowser([.key([KeyCombo(modifiers: [.control], key: "y")])], form: terminalForm(), approve: false)
+        XCTAssertEqual(yank.delegate.prompts.first?.contains(L10n.tr("risk.consent.note.yank_unknown")), true)
+        XCTAssertTrue(yank.input.keys.isEmpty)
+        // Elsewhere a paste asks nothing, and neither does the user's own "paste".
+        let elsewhere = try await runInBrowser([.key([cmdV])], form: chatForm())
+        XCTAssertTrue(elsewhere.delegate.prompts.isEmpty && elsewhere.input.keys == [[cmdV]])
+        let rig = try makeRig()
+        defer { rig.cleanup() }
+        let form = terminalForm()
+        wire(form: { form }, into: rig.executor, input: rig.input, clock: rig.clock)
+        rig.executor.enqueueInstant(.key([cmdV]))
+        await rig.executor.drain()
+        XCTAssertTrue(rig.delegate.prompts.isEmpty && rig.input.keys == [[cmdV]])
+    }
+
+    func testControlCharactersAreRefusedInATerminalOnly() async throws {
+        for text in ["ls\u{1B}[A", "ls\u{03}", "a\u{0F}b", "ls\u{7F}", "x\u{9B}A"] {
+            for action in [Action.type(text), .set(.element(9), text)] {
+                let result = try await runInBrowser([action], form: terminalForm())
+                XCTAssertTrue(result.input.typed.isEmpty && result.input.keys.isEmpty && result.delegate.prompts.isEmpty)
+                XCTAssertEqual(result.delegate.failures.first?.1.contains("control characters"), true)
+            }
+        }
+        var notes = FakeForm()
+        notes.bundleID = "com.apple.Notes"
+        let elsewhere = try await runInBrowser([.type("a\u{03}b")], form: notes)
+        XCTAssertEqual(elsewhere.input.typed, ["a\u{03}b"])
+    }
+
+    func testEveryLineBreakAndRepeatedReturnAsksInATerminal() async throws {
+        L10n.setSelection(.english)
+        defer { L10n.setSelection(.system) }
+        for text in ["ls\n", "ls\r", "ls\r\n"] {
+            let result = try await runInBrowser([.type(text)], form: terminalForm())
+            XCTAssertEqual(result.delegate.prompts.count, 1)
+            XCTAssertEqual(result.delegate.prompts.first?.contains("Text typed by Hyperglide: ls"), true)
+            XCTAssertEqual(result.input.typed.joined(), text)
+        }
+        let repeated = try await runInBrowser([.key([KeyCombo(key: "return", repeatCount: 3)])], form: terminalForm())
+        XCTAssertEqual(repeated.delegate.prompts.count, 3)
+        XCTAssertEqual(repeated.input.keys, [[enter], [enter], [enter]])
+        for modifier in [KeyModifier.command, .control] {
+            let result = try await runInBrowser([.key([KeyCombo(modifiers: [modifier], key: "return")])], form: terminalForm(), approve: false)
+            XCTAssertEqual(result.delegate.prompts.first?.contains(ConsentOperation.send.localizedTitle), true)
+            XCTAssertTrue(result.input.keys.isEmpty)
+        }
+    }
+
+    func testTheTerminalQuestionShowsWhatHyperglideTypedAsFarAsItIsKnown() async throws {
+        L10n.setSelection(.english)
+        defer { L10n.setSelection(.system) }
+        let unknown = L10n.tr("risk.consent.note.terminal_unknown"), rest = L10n.tr("risk.consent.note.terminal_rest")
+        let pieces: [Action] = [.type("rm "), .type("-rf ~/x")]
+        let known = try await runInBrowser(pieces + [.key([enter]), .type("ls\n")], form: terminalForm()).delegate.prompts
+        XCTAssertEqual(known.count, 2)
+        XCTAssertTrue(known[0].contains("Text typed by Hyperglide: rm -rf ~/x") && known[0].contains(rest), known[0])
+        XCTAssertTrue(known[1].contains("Text typed by Hyperglide: ls") && !known[1].contains("-rf"), known[1])
+        for edit in [Action.key([KeyCombo(key: "left")]), .key([KeyCombo(key: "delete")]), .type("\t"), click(13)] {
+            let prompts = try await runInBrowser(pieces + [edit, .key([enter])], form: terminalForm()).delegate.prompts
+            XCTAssertEqual(prompts.last?.contains(unknown), true, edit.shortDescription)
+            XCTAssertEqual(prompts.last?.contains("-rf"), false, edit.shortDescription)
+        }
+        let untouched = try await runInBrowser([.key([enter])], form: terminalForm()).delegate.prompts
+        XCTAssertEqual(untouched.first?.contains(unknown), true)
+    }
+
+    // MARK: Pages and conversations
+
+    func testAPageWithoutAReadableAddressAsksAndTheAddressBarDoesNot() async throws {
+        L10n.setSelection(.english)
+        defer { L10n.setSelection(.system) }
+        var form = chatForm()
+        form.pages = []
+        let paste = String(repeating: "long text ", count: 50) + "\nend"
+        for action in [Action.key([enter]), .type("\n"), .type(paste)] {
+            form.pagesAreRead = false
+            let unknown = try await runInBrowser([action], form: form, approve: false)
+            XCTAssertEqual(unknown.delegate.prompts.count, 1)
+            XCTAssertEqual(unknown.delegate.prompts.first?.contains(L10n.tr("risk.consent.note.page_unknown")), true)
+            XCTAssertFalse(sentReturn(unknown.input))
+            form.pagesAreRead = true
+            let outside = try await runInBrowser([action], form: form)
+            XCTAssertTrue(outside.delegate.prompts.isEmpty && sentReturn(outside.input))
+        }
+        // The browser reports no focused element at all.
+        form.hasFocus = false
+        form.isComplete = false
+        for (action, approve) in [(Action.key([enter]), true), (.type("\n"), true), (.key([enter]), false)] {
+            let result = try await runInBrowser([action], form: form, approve: approve)
+            XCTAssertEqual(result.delegate.prompts.count, 1)
+            XCTAssertEqual(result.delegate.prompts.first?.contains(L10n.tr("risk.consent.note.page_unknown")), true)
+            XCTAssertEqual(sentReturn(result.input), approve)
+            XCTAssertTrue(result.delegate.failures.isEmpty)
+        }
+    }
+
+    func testOnlyTheMessageFieldOfAChatMayBeReadIncompletely() async throws {
+        let changes: [(String, (inout FakeForm) -> Void)] = [
+            ("a frame of another site", { $0.pages.insert("https://forms.example.com/", at: 0) }),
+            ("a dialog", { $0.isInDialog = true }),
+            ("a single-line field", { $0.fieldRole = "AXTextField" }),
+            ("a field without a label", { $0.elementLabel = "" }),
+            ("a search", { $0.elementLabel = "Search or start a new chat" }),
+            ("Gmail", { $0.pages = ["https://mail.google.com/mail/u/0/#chat/dm/1"] }),
+        ]
+        for (name, change) in changes {
+            var form = chatForm()
+            change(&form)
+            let whole = try await runInBrowser([.key([enter])], form: form)
+            XCTAssertEqual(whole.delegate.prompts.count, 1, name)
+            XCTAssertEqual(whole.input.keys.count, 1, name)
+            form.isComplete = false
+            assertStopped(try await runInBrowser([.key([enter])], form: form), .unverifiable, prompts: 0, name)
+        }
+    }
+
+    func testAYesBelongsToTheConversationThatWasShown() async throws {
+        L10n.setSelection(.english)
+        defer { L10n.setSelection(.system) }
+        var form = chatForm()
+        form.conversationHeading = "Jan"
+        form.windowTitle = "WhatsApp" // the same in every chat there
+        let kept = try await runInBrowser([.key([enter])], form: form) { // a new message comes in
+            $0.conversationHeading = "(2) Jan"
+            $0.windowTitle = "(2) WhatsApp"
+        }
+        XCTAssertEqual(kept.delegate.prompts.first?.contains("Conversation: “Jan”"), true)
+        XCTAssertEqual(kept.input.keys.count, 1)
+        for change in [{ $0.conversationHeading = "Anna" }, { $0.conversationHeading = nil }, { $0.recipient = "" }] as [(inout FakeForm) -> Void] {
+            assertStopped(try await runInBrowser([.key([enter])], form: form, whileAsked: change), prompts: 1)
+        }
+        form.conversationHeading = nil
+        let unnamed = try await runInBrowser([.key([enter])], form: form)
+        XCTAssertEqual(unnamed.delegate.prompts.first?.contains(L10n.tr("risk.consent.line.conversation_unknown")), true)
+        form.elementLabel = "Message to Jan"
+        let labelled = try await runInBrowser([.key([enter])], form: form)
+        XCTAssertEqual(labelled.delegate.prompts.first?.contains("Conversation: “Message to Jan”"), true)
+    }
+
+    func testTheChatQuestionNamesAnUnreadableOrEmptyMessageAndTellsPastedTextApart() async throws {
+        L10n.setSelection(.english)
+        defer { L10n.setSelection(.system) }
+        var form = chatForm()
+        form.draftIsUnreadable = true
+        let unreadable = try await runInBrowser([.key([enter])], form: form)
+        XCTAssertEqual(unreadable.delegate.prompts.first?.contains(L10n.tr("risk.consent.note.message_unreadable")), true)
+        form.draftIsUnreadable = false
+        form.content = "\u{200B}\n"
+        let empty = try await runInBrowser([.key([enter])], form: form)
+        XCTAssertEqual(empty.delegate.prompts.first?.contains(L10n.tr("risk.consent.note.message_empty")), true)
+
+        form.content = "old draft"
+        let long = String(repeating: "new text ", count: 50) + "\nend"
+        let pasted = try await runInBrowser([.type(long)], form: form, approve: false)
+        XCTAssertEqual(pasted.delegate.prompts.first?.contains("(already in the field): old draft"), true)
+        XCTAssertEqual(pasted.delegate.prompts.first?.contains("(to be pasted): new text"), true)
+
+        // `set` replaces the draft.
+        let chat = form
+        let rig = try makeRig()
+        defer { rig.cleanup() }
+        wireSetTarget(rig.executor, rig.resolver, rig.input, rig.clock) { self.field(4242) }
+        rig.executor.consentEnvironmentForTesting?.frontmostApp = { (pid: chat.pid, name: chat.appName, bundleID: chat.bundleID) }
+        rig.executor.consentEnvironmentForTesting?.captureSnapshot = { chat.snapshot(for: $0) }
+        rig.executor.consentEnvironmentForTesting?.keyFocus = { chat.keyFocus(readsPage: $0) }
+        rig.executor.consentEnvironmentForTesting?.focusElement = { _ in true }
+        rig.executor.consentEnvironmentForTesting?.focusedField = { self.field(4242) }
+        rig.delegate.onPrompt = { _ in false }
+        rig.executor.enqueue(.set(.element(9), long))
+        await rig.executor.drain()
+        XCTAssertEqual(rig.delegate.prompts.first?.contains("(to be pasted): new text"), true)
+        XCTAssertEqual(rig.delegate.prompts.first?.contains("old draft"), false)
+        XCTAssertTrue(rig.input.typed.isEmpty)
+    }
+
+    // MARK: Drags
+
+    private typealias Under = (info: UIElementInfo, id: pid_t)
+
+    private func under(_ role: String, _ label: String, id: pid_t = 5001) -> Under {
+        (UIElementInfo(id: 0, role: role, label: label, frame: .zero), id)
+    }
+
+    /// Drags #11 to `target`. `end` is what is under the end point; `change` sets it later.
+    /// With `handle` element 13 is `named` with that id, and whatever is under the end point is inside it.
+    /// `within`: the buttons around what is under the end point.
+    private func runDrag(end: Under?, to target: Target = .point(CGPoint(x: 590, y: 256)), startRole: String = "AXImage", handle: pid_t? = nil,
+                         named: (role: String, label: String) = ("AXGroup", "Panel"), within: [Under] = [], missesControls: Bool = false,
+                         grip: ActuationAX.HitElement.Grip? = nil, losesGrip: Bool = false, confirmEveryChange: Bool = false,
+                         change: ((RecordedInput, @escaping (Under?) -> Void) -> Void)? = nil) async throws
+        -> (input: RecordedInput, delegate: FakeDelegate, start: CGPoint) {
+        var end = end
+        let rig = try makeRig(confirmEveryChange: confirmEveryChange)
+        defer { rig.cleanup() }
+        rig.resolver.elements[11]?.role = startRole
+        if let handle {
+            rig.resolver.elements[13]?.role = named.role
+            rig.resolver.elements[13]?.label = named.label
+            rig.resolver.axElements[13] = AXUIElementCreateApplication(handle)
+        }
+        let start = CGPoint(x: 132, y: 132)
+        wire(form: { FakeForm() }, into: rig.executor, input: rig.input, clock: rig.clock, hitElement: { point in
+            let hit = point.x > 500 ? end : self.under("AXImage", "", id: 5000)
+            return hit.map {
+                ActuationAX.HitElement(element: AXUIElementCreateApplication($0.id), pid: 4242, info: $0.info, dialog: nil,
+                                       controls: point.x > 500 ? within.map { .init(element: AXUIElementCreateApplication($0.id), info: $0.info) } : [],
+                                       missesControls: point.x > 500 && missesControls, grip: point.x > 500 || (losesGrip && !rig.input.moves.isEmpty) ? nil : grip)
+            }
+        })
+        if handle != nil {
+            rig.executor.consentEnvironmentForTesting?.elementIdentity = { _ in ActuationAX.Identity(role: named.role, title: named.label) }
+            rig.executor.consentEnvironmentForTesting?.hits = { _, _ in true }
+            rig.executor.consentEnvironmentForTesting?.currentFrame = { _ in .frame(CGRect(x: 540, y: 240, width: 100, height: 32)) }
+        }
+        change?(rig.input) { end = $0 }
+        rig.executor.enqueue(.drag(from: .element(11), to: target))
+        await rig.executor.drain()
+        return (rig.input, rig.delegate, start)
+    }
+
+    func testADragWhoseTargetChangedIsNotReleasedOnIt() async throws {
+        let folder = under("AXCell", "Folder"), send = under("AXButton", "Wyślij"), point = CGPoint(x: 590, y: 256)
+        let changes: [(String, before: Under?, now: Under?, ConsentStopReason)] = [
+            ("send button", folder, under("AXButton", "Wyślij", id: 5002), .changed), ("trash", folder, under("AXDockItem", "Kosz", id: 5002), .changed),
+            ("menu", folder, under("AXMenuItem", "Zamknij", id: 5002), .changed), ("unreadable", folder, nil, .unverifiable),
+            ("another button of the same name", send, under("AXButton", "Wyślij", id: 5002), .changed),
+            ("unreadable that turned risky", nil, send, .changed),
+        ]
+        for (name, before, now, reason) in changes {
+            let kept = try await runDrag(end: before)
+            XCTAssertEqual(kept.input.drags.map(\.1), [point], name)
+            XCTAssertTrue(kept.delegate.failures.isEmpty, name)
+            let during = try await runDrag(end: before) { input, set in input.onDrag = { set(now) } }
+            XCTAssertEqual(during.input.drags.map(\.1), [during.start], "\(name): let go where it began")
+            XCTAssertEqual(during.delegate.failures.map { $0.1 }, [ConsentGuard.stopMessage(for: reason)], name)
+            let early = try await runDrag(end: before) { input, set in input.onMove = { set(now) } }
+            XCTAssertTrue(early.input.drags.isEmpty, "\(name): the button never went down")
+            XCTAssertEqual(early.delegate.failures.map { $0.1 }, [ConsentGuard.stopMessage(for: reason)], name)
+        }
+        // What moves along with the pointer (a window, a knob, a row) is no reason to stop.
+        let moved = try await runDrag(end: folder) { input, set in input.onDrag = { set(self.under("AXValueIndicator", "", id: 5003)) } }
+        XCTAssertEqual(moved.input.drags.map(\.1), [point])
+    }
+
+    func testTheDraggedIconMayCoverANamedTargetAndARiskyButtonMayNot() async throws {
+        let icon = under("AXImage", "Dokument.pdf", id: 5003)
+        let trash = try await runDrag(end: under("AXDockItem", "Kosz"), to: .element(12)) { input, set in input.onDrag = { set(icon) } }
+        XCTAssertEqual(trash.delegate.prompts.count, 1)
+        XCTAssertEqual(trash.input.drags.map(\.1), [CGPoint(x: 932, y: 732)])
+        XCTAssertTrue(trash.delegate.failures.isEmpty)
+        let covered = try await runDrag(end: nil, to: .element(13)) { input, set in input.onDrag = { set(self.under("AXMenuItem", "Zamknij")) } }
+        XCTAssertEqual(covered.input.drags.map(\.1), [covered.start])
+        XCTAssertEqual(covered.delegate.failures.map { $0.1 }, [ConsentGuard.stopMessage(for: .changed)])
+        // Covered from the start: what was named isn't what the drop would hit, so the button never goes down.
+        for cover in [under("AXButton", "Wyślij"), under("AXDockItem", "Kosz"), under("AXMenuItem", "Zamknij")] {
+            let refused = try await runDrag(end: cover, to: .element(13))
+            XCTAssertTrue(refused.input.drags.isEmpty, cover.info.label)
+            XCTAssertEqual(refused.delegate.failures.map { $0.1 }, [ConsentGuard.stopMessage(for: .changed)], cover.info.label)
+        }
+        let dock = try await runDrag(end: nil, to: .element(13)) { input, set in input.onDrag = { set(self.under("AXDockItem", "Kosz")) } }
+        XCTAssertEqual(dock.input.drags.map(\.1), [dock.start])
+    }
+
+    func testTheIconOfARiskyButtonIsThatButton() async throws {
+        let icon = under("AXImage", "", id: 5004), send = under("AXButton", "Wyślij", id: 5006)
+        let refused = try await runDrag(end: icon, to: .element(13), handle: 5009, within: [send])
+        XCTAssertTrue(refused.input.drags.isEmpty)
+        XCTAssertEqual(refused.delegate.failures.map { $0.1 }, [ConsentGuard.stopMessage(for: .changed)])
+        // Without a name it is asked about, as the button itself would be.
+        let asked = try await runDrag(end: icon, within: [send])
+        XCTAssertEqual(asked.delegate.prompts.count, 1)
+        XCTAssertEqual(asked.delegate.prompts.first?.contains("Wyślij"), true, "the question names the button, not the point")
+        // What is around the point can't be read: it may be such a button.
+        let uncertain = try await runDrag(end: icon, missesControls: true)
+        XCTAssertTrue(uncertain.input.drags.isEmpty)
+        XCTAssertEqual(uncertain.delegate.failures.map { $0.1 }, [ConsentGuard.stopMessage(for: .unverifiable)])
+        // A harmless link around it, or the named button itself, is no reason to refuse.
+        let link = try await runDrag(end: icon, to: .element(13), handle: 5009, within: [under("AXLink", "Notatki", id: 5007)])
+        XCTAssertEqual(link.input.drags.count, 1)
+        let guide = try await runDrag(end: icon, to: .element(13), handle: 5009, within: [under("AXLink", "How to delete a file", id: 5007)])
+        XCTAssertEqual(guide.input.drags.count, 1)
+        let mailbox = try await runDrag(end: icon, to: .element(13), handle: 5009, within: [under("AXLink", "Kosz, nowych wiadomości: 12", id: 5007)])
+        XCTAssertTrue(mailbox.input.drags.isEmpty)
+        // The panel could be looked at first and no longer can.
+        let hidden = try await runDrag(end: icon, to: .element(13), handle: 5009) { input, set in input.onDrag = { set(nil) } }
+        XCTAssertEqual(hidden.input.drags.map(\.1), [hidden.start])
+        let named = try await runDrag(end: icon, to: .element(13), handle: 5006, named: ("AXButton", "Wyślij"), within: [send])
+        XCTAssertEqual(named.delegate.prompts.count, 1)
+        XCTAssertEqual(named.input.drags.count, 1)
+    }
+
+    func testAnotherButtonInsideAnApprovedOneIsNotApproved() async throws {
+        for label in ["Usuń", "Wyślij"] {
+            let refused = try await runDrag(end: under("AXButton", label, id: 5008), to: .element(13), handle: 5006, named: ("AXButton", "Wyślij"))
+            XCTAssertTrue(refused.input.drags.isEmpty, label)
+            XCTAssertEqual(refused.delegate.failures.map { $0.1 }, [ConsentGuard.stopMessage(for: .changed)], label)
+        }
+    }
+
+    func testARiskyButtonInsideANamedPanelIsNotThatPanel() async throws {
+        for inside in [under("AXButton", "Wyślij"), under("AXButton", "Kosz")] {
+            let refused = try await runDrag(end: inside, to: .element(13), handle: 5009)
+            XCTAssertTrue(refused.input.drags.isEmpty, inside.info.label)
+            XCTAssertEqual(refused.delegate.failures.map { $0.1 }, [ConsentGuard.stopMessage(for: .changed)], inside.info.label)
+        }
+        for harmless in [under("AXGroup", "Panel", id: 5009), under("AXStaticText", "Notatki")] {
+            let dropped = try await runDrag(end: harmless, to: .element(13), handle: 5009)
+            XCTAssertEqual(dropped.input.drags.count, 1, harmless.info.label)
+            XCTAssertTrue(dropped.delegate.failures.isEmpty, harmless.info.label)
+        }
+    }
+
+    func testMovingASliderOrAWindowIsNotADropOnWhatIsUnderIt() async throws {
+        let send = under("AXButton", "Wyślij"), trash = under("AXDockItem", "Kosz"), point = CGPoint(x: 590, y: 256)
+        for (role, grip) in [("AXSlider", .slider), ("AXStaticText", .window)] as [(String, ActuationAX.HitElement.Grip)] {
+            for end in [send, trash, nil] {
+                let moved = try await runDrag(end: end, startRole: role, grip: grip) { input, set in
+                    input.onDrag = { set(self.under("AXMenuItem", "Zamknij")) }
+                }
+                XCTAssertTrue(moved.delegate.prompts.isEmpty && moved.delegate.failures.isEmpty, role)
+                XCTAssertEqual(moved.input.drags.map(\.1), [point], role)
+            }
+            // Without that role it is a drop, and is asked about.
+            let dropped = try await runDrag(end: send, startRole: role)
+            XCTAssertEqual(dropped.delegate.prompts.count, 1, role)
+            // The setting to ask before every change stays.
+            let asked = try await runDrag(end: nil, to: .element(13), startRole: role, grip: grip, confirmEveryChange: true)
+            XCTAssertEqual(asked.delegate.prompts.count, 1, role)
+            // Something else is there when the button is about to go down.
+            let replaced = try await runDrag(end: send, startRole: role, grip: grip, losesGrip: true)
+            XCTAssertTrue(replaced.input.drags.isEmpty, role)
+            XCTAssertEqual(replaced.delegate.failures.map { $0.1 }, [ConsentGuard.stopMessage(for: .changed)], role)
+        }
+        // A file's icon in a title bar carries the file.
+        let icon = try await runDrag(end: trash, startRole: "AXImage", grip: .window)
+        XCTAssertEqual(icon.delegate.prompts.count, 1)
+    }
+
+    func testOnlyASliderOrTheTopOfAWindowIsMoved() {
+        func grip(_ role: String, in parent: String?, depth: CGFloat? = 10) -> ActuationAX.HitElement.Grip? {
+            ActuationAX.grip(role: role, parentRole: parent) { depth }
+        }
+        XCTAssertEqual(grip("AXSlider", in: "AXGroup"), .slider)
+        XCTAssertEqual(grip("AXValueIndicator", in: "AXSlider"), .slider)
+        XCTAssertEqual(grip("AXWindow", in: nil), .window)
+        XCTAssertEqual(grip("AXStaticText", in: "AXWindow"), .window)
+        XCTAssertEqual(grip("AXToolbar", in: "AXWindow", depth: nil), .window)
+        for (role, parent) in [("AXValueIndicator", "AXScrollBar"), ("AXToolbar", "AXGroup"), ("AXStaticText", "AXGroup"),
+                               ("AXImage", "AXWindow"), ("AXCell", "AXRow"), ("AXButton", "AXWindow"), ("AXSplitter", "AXWindow")] {
+            XCTAssertNil(grip(role, in: parent), role)
+        }
+        for depth in [nil, -1, 28, 400] as [CGFloat?] { // the contents of a window that reports nothing about them
+            XCTAssertNil(grip("AXWindow", in: nil, depth: depth))
+            XCTAssertNil(grip("AXStaticText", in: "AXWindow", depth: depth))
+        }
+    }
+
+    // MARK: Clicks
+
+    /// Clicks `target`. `before` is under the point at first and `after` once the pointer has arrived, each inside its `within`.
+    /// `handle`: the element of #13, which is then `named`. `hits` counts the looks at the point.
+    private func runClick(_ target: Target = .point(CGPoint(x: 50, y: 50)), before: Under?, after: Under?, within: [Under] = [], withinAfter: [Under]? = nil,
+                          missesControls: Bool = false, handle: pid_t? = nil, named: (role: String, label: String) = ("AXButton", "Notatki"),
+                          button: MouseButton = .left, count: Int = 1, frontAfter: Int32 = 4242) async throws
+        -> (input: RecordedInput, delegate: FakeDelegate, hits: Int, requests: [ConsentCaptureRequest]) {
+        let rig = try makeRig()
+        defer { rig.cleanup() }
+        rig.resolver.elements[13]?.role = named.role
+        rig.resolver.elements[13]?.label = named.label
+        var hits = 0
+        var requests: [ConsentCaptureRequest] = []
+        let form = FakeForm(elementLabel: "")
+        wire(form: { form }, into: rig.executor, input: rig.input, clock: rig.clock, hitElement: { _ in
+            hits += 1
+            let hasArrived = !rig.input.moves.isEmpty
+            return (hasArrived ? after : before).map {
+                ActuationAX.HitElement(element: AXUIElementCreateApplication($0.id), pid: 4242, info: $0.info, dialog: $0.info.dialog,
+                                       controls: (hasArrived ? withinAfter ?? within : within).map {
+                                           .init(element: AXUIElementCreateApplication($0.id), info: $0.info)
+                                       }, missesControls: missesControls)
+            }
+        })
+        rig.executor.consentEnvironmentForTesting?.captureSnapshot = { requests.append($0); return form.snapshot(for: $0) }
+        rig.executor.consentEnvironmentForTesting?.frontmostApp = {
+            (pid: rig.input.moves.isEmpty ? form.pid : frontAfter, name: form.appName, bundleID: form.bundleID)
+        }
+        if let handle {
+            rig.resolver.axElements[13] = AXUIElementCreateApplication(handle)
+            rig.executor.consentEnvironmentForTesting?.elementIdentity = { _ in ActuationAX.Identity(role: named.role, title: named.label) }
+            rig.executor.consentEnvironmentForTesting?.currentFrame = { _ in .frame(CGRect(x: 540, y: 240, width: 100, height: 32)) }
+        }
+        rig.executor.enqueue(.click(target, button: button, count: count, modifiers: []))
+        await rig.executor.drain()
+        return (rig.input, rig.delegate, hits, requests)
+    }
+
+    private func assertClicked(_ result: (input: RecordedInput, delegate: FakeDelegate, hits: Int, requests: [ConsentCaptureRequest]),
+                               prompts: Int = 0, _ name: String, line: UInt = #line) {
+        XCTAssertEqual(result.input.clicks.count, 1, name, line: line)
+        XCTAssertEqual(result.delegate.prompts.count, prompts, name, line: line)
+        XCTAssertTrue(result.delegate.failures.isEmpty, name, line: line)
+    }
+
+    private func assertNotClicked(_ result: (input: RecordedInput, delegate: FakeDelegate, hits: Int, requests: [ConsentCaptureRequest]),
+                                  reason: ConsentStopReason = .changed, prompts: Int = 0, _ name: String, line: UInt = #line) {
+        XCTAssertTrue(result.input.clicks.isEmpty, name, line: line)
+        XCTAssertEqual(result.delegate.prompts.count, prompts, name, line: line)
+        XCTAssertEqual(result.delegate.failures.map { $0.1 }, [ConsentGuard.stopMessage(for: reason)], name, line: line)
+    }
+
+    /// What must never be clicked when it turns up under the pointer.
+    private var riskyThings: [Under] {
+        var ok = under("AXButton", "OK", id: 5010)
+        ok.info.dialog = "Czy usunąć plik na stałe?"
+        return [under("AXButton", "Wyślij", id: 5011), under("AXButton", "Usuń", id: 5012), under("AXLink", "Kup teraz", id: 5013),
+                under("AXMenuItem", "Zamknij", id: 5014), under("AXDockItem", "Kosz", id: 5015), under("AXButton", "Kosz", id: 5016), ok]
+    }
+
+    func testAClickStopsWhenSomethingRiskyCameUnderThePointer() async throws {
+        let row = under("AXCell", "Notatki"), icon = under("AXImage", "", id: 5020)
+        for risky in riskyThings {
+            let name = "\(risky.info.role) \(risky.info.label)"
+            for (button, count) in [(MouseButton.left, 1), (.left, 2), (.right, 1), (.middle, 1)] {
+                assertNotClicked(try await runClick(before: row, after: risky, button: button, count: count), name)
+                assertNotClicked(try await runClick(.element(13), before: nil, after: risky, handle: 5001, button: button, count: count), name)
+            }
+            assertNotClicked(try await runClick(before: nil, after: risky), "unreadable, then \(name)")
+            assertNotClicked(try await runClick(before: row, after: icon, withinAfter: [risky]), "the icon of \(name)")
+            assertNotClicked(try await runClick(.element(13), before: nil, after: icon, within: [risky], handle: 5001), "the icon of \(name)")
+            assertNotClicked(try await runClick(.element(13), before: nil, after: risky), "no handle, \(name)")
+        }
+        // The very same element turned into another button.
+        assertNotClicked(try await runClick(before: under("AXButton", "Anuluj"), after: under("AXButton", "Usuń")), "label")
+        assertNotClicked(try await runClick(.element(13), before: nil, after: under("AXButton", "Usuń"), handle: 5001, named: ("AXButton", "Anuluj")), "label")
+        assertNotClicked(try await runClick(before: under("AXMenuItem", "Otwórz"), after: under("AXMenuItem", "Zamknij")), "menu item")
+    }
+
+    func testTheSecondClickOfADoubleClickIsCheckedToo() async throws {
+        let next = under("AXButton", "Dalej")
+        for (risky, clicks) in [(under("AXButton", "Zapłać", id: 5030), 0), (next, 1)] {
+            let rig = try makeRig()
+            defer { rig.cleanup() }
+            var looks = 0
+            wire(form: { FakeForm() }, into: rig.executor, input: rig.input, clock: rig.clock, hitElement: { _ in
+                looks += 1 // to judge it, before the first click, before the second
+                let hit = looks < 3 ? next : risky
+                return ActuationAX.HitElement(element: AXUIElementCreateApplication(hit.id), pid: 4242, info: hit.info, dialog: nil)
+            })
+            rig.executor.enqueue(.click(.point(CGPoint(x: 590, y: 256)), button: .left, count: 2, modifiers: []))
+            await rig.executor.drain()
+            XCTAssertEqual(looks, 3, risky.info.label)
+            XCTAssertEqual(rig.input.clicks.count, clicks, risky.info.label)
+            XCTAssertEqual(rig.delegate.failures.map { $0.1 }, clicks == 0 ? [ConsentGuard.stopMessage(for: .changed)] : [], risky.info.label)
+        }
+        // After the first click there is an icon whose button can't be read yet; an app that never says stays usable.
+        for (readableBefore, clicks) in [(true, 0), (false, 1)] {
+            let rig = try makeRig()
+            defer { rig.cleanup() }
+            var looks = 0
+            let icon = under("AXImage", "", id: 5031)
+            wire(form: { FakeForm() }, into: rig.executor, input: rig.input, clock: rig.clock, hitElement: { _ in
+                looks += 1
+                let hit = looks < 3 ? next : icon
+                return ActuationAX.HitElement(element: AXUIElementCreateApplication(hit.id), pid: 4242, info: hit.info, dialog: nil,
+                                              missesControls: looks >= 3 || !readableBefore)
+            })
+            rig.executor.enqueue(.click(.point(CGPoint(x: 590, y: 256)), button: .left, count: 2, modifiers: []))
+            await rig.executor.drain()
+            XCTAssertEqual(rig.input.clicks.count, clicks, "readable before: \(readableBefore)")
+        }
+        // A named element in an app that stops answering after the first click, and in one that never answers.
+        for (answers, clicks) in [(true, 0), (false, 1)] {
+            let rig = try makeRig()
+            defer { rig.cleanup() }
+            var looks = 0
+            wire(form: { FakeForm() }, into: rig.executor, input: rig.input, clock: rig.clock, hitElement: { _ in
+                looks += 1
+                guard answers, looks == 1 else { return nil }
+                return ActuationAX.HitElement(element: AXUIElementCreateApplication(next.id), pid: 4242, info: next.info, dialog: nil)
+            })
+            rig.executor.enqueue(.click(.element(13), button: .left, count: 2, modifiers: []))
+            await rig.executor.drain()
+            XCTAssertEqual(rig.input.clicks.count, clicks, "answers: \(answers)")
+            XCTAssertEqual(rig.delegate.failures.map { $0.1 }, clicks == 0 ? [ConsentGuard.stopMessage(for: .unverifiable)] : [], "answers: \(answers)")
+        }
+    }
+
+    func testAHarmlessChangeUnderThePointerDoesNotStopAClick() async throws {
+        let row = under("AXCell", "Notatki"), save = under("AXButton", "Zapisz", id: 5002)
+        let others = [under("AXCell", "Kosz", id: 5003), under("AXStaticText", "Jak usunąć konto", id: 5004), under("AXImage", "", id: 5005),
+                      under("AXLink", "How to delete a file", id: 5006), under("AXButton", "Zapisz jako", id: 5007), under("AXMenuBarItem", "Plik", id: 5008)]
+        for other in others {
+            assertClicked(try await runClick(before: row, after: other), other.info.label)
+            assertClicked(try await runClick(.element(13), before: nil, after: other, handle: 5001), other.info.label)
+        }
+        assertClicked(try await runClick(before: save, after: under("AXImage", "", id: 5005), withinAfter: [save]), "an icon in the same button")
+        // A menu item, the Trash and a right click on Send were never asked about, and still aren't.
+        for item in [under("AXMenuItem", "Otwórz"), under("AXDockItem", "Kosz")] {
+            assertClicked(try await runClick(before: item, after: item), item.info.label)
+            assertClicked(try await runClick(.element(13), before: nil, after: item, named: (item.info.role, item.info.label)), item.info.label)
+        }
+        assertClicked(try await runClick(before: under("AXMenuItem", "Otwórz"), after: under("AXMenuItem", "Otwórz", id: 5009)), "a menu built anew")
+        let send = under("AXButton", "Wyślij")
+        assertClicked(try await runClick(before: send, after: send, button: .right), "right click")
+        assertClicked(try await runClick(.element(13), before: nil, after: send, handle: 5001, named: ("AXButton", "Wyślij"), button: .right), "right click")
+    }
+
+    func testAnApprovedClickLandsOnlyOnWhatWasApproved() async throws {
+        let send = under("AXButton", "Wyślij", id: 5006), icon = under("AXImage", "", id: 5004), other = under("AXButton", "Wyślij", id: 5007)
+        assertClicked(try await runClick(before: send, after: icon, withinAfter: [send]), prompts: 1, "the icon of the same button")
+        assertNotClicked(try await runClick(before: send, after: other), prompts: 1, "another one of the same name")
+        assertNotClicked(try await runClick(before: send, after: under("AXCell", "Notatki")), prompts: 1, "gone")
+        assertNotClicked(try await runClick(before: send, after: nil), reason: .unverifiable, prompts: 1, "unreadable")
+        let named = ("AXButton", "Wyślij")
+        assertClicked(try await runClick(.element(13), before: nil, after: icon, within: [send], handle: 5006, named: named), prompts: 1, "named")
+        assertClicked(try await runClick(.element(13), before: nil, after: other, within: [send], handle: 5006, named: named), prompts: 1, "nested")
+        assertNotClicked(try await runClick(.element(13), before: nil, after: other, handle: 5006, named: named), prompts: 1, "another on top")
+        assertNotClicked(try await runClick(.element(13), before: nil, after: under("AXButton", "Usuń", id: 5008), within: [send], handle: 5006, named: named),
+                         prompts: 1, "another inside")
+    }
+
+    /// The last observation knows no button there.
+    func testAClickOnTheIconOfARiskyButtonAsksAboutThatButton() async throws {
+        let icon = under("AXImage", "", id: 5004)
+        for (label, operation) in [("Wyślij", ConsentOperation.send), ("Usuń", .delete)] {
+            let button = under("AXButton", label, id: 5006)
+            let asked = try await runClick(before: icon, after: icon, within: [button])
+            assertClicked(asked, prompts: 1, label)
+            XCTAssertEqual(asked.delegate.prompts.first?.contains(label), true, "the question names the button, not the point")
+            XCTAssertEqual(asked.requests.first?.operation, operation)
+            XCTAssertEqual(asked.requests.first?.axElement.map { CFEqual($0, AXUIElementCreateApplication(5006)) }, true)
+        }
+        for around in [under("AXLink", "Notatki", id: 5007), under("AXMenuItem", "Otwórz", id: 5007)] {
+            assertClicked(try await runClick(before: icon, after: icon, within: [around]), around.info.label)
+        }
+        // An item of the submenu of "Send to" is only that item.
+        assertClicked(try await runClick(before: under("AXMenuItem", "Dysk"), after: under("AXMenuItem", "Dysk"), within: [under("AXMenuItem", "Wyślij do", id: 5007)]), "submenu")
+    }
+
+    func testAClickWhoseSurroundingsCannotBeReadIsNotStopped() async throws {
+        let icon = under("AXImage", "", id: 5004)
+        assertClicked(try await runClick(before: icon, after: icon, missesControls: true), "point")
+        assertClicked(try await runClick(.element(13), before: nil, after: icon, missesControls: true, handle: 5001), "element")
+    }
+
+    func testAClickStopsWhenItsSurroundingsCanNoLongerBeRead() async throws {
+        // One failed read of a slow app is tried again; a second one may hide the button the icon belongs to.
+        for (failures, clicks) in [(1, 1), (2, 0)] {
+            let rig = try makeRig()
+            defer { rig.cleanup() }
+            var looks = 0
+            let icon = under("AXImage", "", id: 5032)
+            wire(form: { FakeForm() }, into: rig.executor, input: rig.input, clock: rig.clock, hitElement: { _ in
+                looks += 1
+                return ActuationAX.HitElement(element: AXUIElementCreateApplication(icon.id), pid: 4242, info: icon.info, dialog: nil,
+                                              missesControls: looks > 1 && looks <= 1 + failures)
+            })
+            rig.executor.enqueue(.click(.point(CGPoint(x: 590, y: 256)), button: .left, count: 1, modifiers: []))
+            await rig.executor.drain()
+            XCTAssertEqual(rig.input.clicks.count, clicks, "\(failures) failed reads")
+        }
+    }
+
+    func testAnAppThatWasUnreadableAllAlongIsClickedAndOneThatStoppedAnsweringIsNot() async throws {
+        assertClicked(try await runClick(before: nil, after: nil), "canvas")
+        assertClicked(try await runClick(.element(13), before: nil, after: nil), "element without a hit test")
+        assertNotClicked(try await runClick(before: under("AXCell", "Notatki"), after: nil), reason: .unverifiable, "stopped answering")
+        assertNotClicked(try await runClick(before: nil, after: nil, frontAfter: 4243), "another app came to the front")
+    }
+
+    func testTheLastLookOfAnOrdinaryClickIsOneHitTest() async throws {
+        let row = under("AXCell", "Notatki")
+        let named = try await runClick(.element(13), before: row, after: row, handle: 5001)
+        XCTAssertEqual(named.hits, 1)
+        let point = try await runClick(before: row, after: row)
+        XCTAssertEqual(point.hits, 2, "one to judge it, as before, and the last look")
+    }
+
+    // MARK: The app in front
+
+    func testSetSelectsAndDeletesOnlyInTheAppThatHadTheFocus() async throws {
+        // The app still reports the old field, so only what is in front tells.
+        for (switchesAfter, keys) in [(nil, ["a", "delete"]), (0, []), (1, ["a"])] as [(Int?, [String])] {
+            let rig = try makeRig()
+            defer { rig.cleanup() }
+            wireSetTarget(rig.executor, rig.resolver, rig.input, rig.clock) { self.field(4242, labels: ["Login"]) }
+            rig.executor.consentEnvironmentForTesting?.hitElement = { _ in
+                .init(element: AXUIElementCreateApplication(4242), pid: 4242, info: .init(id: 0, role: "AXTextField", label: "Login", frame: .zero),
+                      dialog: nil, field: self.field(4242))
+            }
+            var pid: Int32 = 4242
+            var readsAfterFocus = 0
+            rig.executor.consentEnvironmentForTesting?.frontmostApp = { (pid: pid, name: "Notes", bundleID: "example.\(pid)") }
+            rig.executor.consentEnvironmentForTesting?.focusedField = {
+                // The first reading finds the focus, the later ones come right before a key.
+                if !rig.input.clicks.isEmpty {
+                    if readsAfterFocus > 0, switchesAfter == rig.input.keys.count { pid = 4243 }
+                    readsAfterFocus += 1
+                }
+                return self.field(4242)
+            }
+            rig.executor.enqueue(.set(.element(9), ""))
+            await rig.executor.drain()
+            XCTAssertEqual(rig.input.keys.flatMap { $0.map(\.key) }, keys)
+            XCTAssertEqual(rig.delegate.failures.map { $0.1 }, switchesAfter == nil ? [] : [ConsentGuard.stopMessage(for: .changed)])
+        }
+    }
+
+    func testAnAddressGoesOnlyIntoTheAddressBar() async throws {
+        let address = "https://example.com/a/rather/long/path/for/a/few/chunks"
+        for leaves in [false, true] {
+            let rig = try makeControllerRig()
+            defer { rig.cleanup() }
+            let browser = FakeForm(appName: "Safari", bundleID: "com.apple.Safari")
+            rig.executor.consentEnvironmentForTesting?.frontmostApp = { (pid: browser.pid, name: browser.appName, bundleID: browser.bundleID) }
+            rig.executor.consentEnvironmentForTesting?.isInsideWebArea = { _ in false }
+            rig.executor.inputHooksForTesting?.openWebPageInCurrentTab = nil
+            rig.executor.inputHooksForTesting?.openWebPage = { _, _ in throw CancellationError() }
+            rig.executor.inputHooksForTesting?.frontmostBrowser = { .init(name: "Safari", pid: 4242, bundleURL: nil) }
+            var keys: [String] = []
+            rig.executor.inputHooksForTesting?.press = { keys += $0.map(\.key) }
+            rig.executor.consentEnvironmentForTesting?.focusedField = {
+                leaves && !rig.posted.downs.isEmpty ? self.field(4243) : self.field(4242) // a field of the page took the focus
+            }
+            rig.executor.enqueue(.open(address))
+            await rig.executor.drain()
+            XCTAssertEqual(rig.posted.text, leaves ? String(address.prefix(16)) : address)
+            XCTAssertEqual(keys, leaves ? ["l"] : ["l", "return"])
+            XCTAssertEqual(rig.delegate.failures.map { $0.1.components(separatedBy: "\n")[0] }, leaves ? [ConsentGuard.stopMessage(for: .changed)] : [])
+        }
+    }
+
+    func testADragCannotStartOnAMenu() async throws {
+        for role in RiskGate.menuOpenerRoles {
+            let result = try await runDrag(end: nil, startRole: role)
+            XCTAssertTrue(result.input.drags.isEmpty && result.delegate.prompts.isEmpty, role)
+            XCTAssertEqual(result.delegate.failures.first?.1.contains("menu or pop-up button"), true, role)
+        }
+    }
+
+    func testTheButtonIsReleasedWhereTheCheckSays() async {
+        let controller = InputController()
+        var posted: [(CGEventType, CGPoint)] = []
+        controller.postForTesting = { posted.append(($0.type, $0.location)) }
+        let start = CGPoint(x: 10, y: 10), end = CGPoint(x: 60, y: 60)
+        await controller.drag(from: start, to: end, duration: 0.01) {
+            XCTAssertFalse(posted.contains { $0.0 == .leftMouseUp })
+            return start
+        }
+        XCTAssertEqual(posted.last?.0, .leftMouseUp)
+        XCTAssertEqual(posted.last?.1, start)
+    }
+
+    func testAModelConfirmDoesNotStandInForTheBrowserChatQuestion() async throws {
+        for action in [Action.key([KeyCombo(key: "return")]), .type("\n")] {
+            var prompts = 0
+            let result = try await runInBrowser([.confirm("Send the message?"), action], form: chatForm()) { _ in prompts += 1 }
+            XCTAssertEqual(prompts, 2)
+            XCTAssertTrue(result.delegate.prompts.last?.contains("web.whatsapp.com") ?? false)
+        }
     }
 
     func testStopDuringConsentPreventsSideEffects() async throws {
