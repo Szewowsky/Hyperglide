@@ -264,6 +264,13 @@ final class VoiceModelStore: ObservableObject {
         }
     }
 
+    /// The chosen language as Parakeet takes it. Without it the model guesses, and writes short Polish or English
+    /// commands in Cyrillic. It only holds the alphabet: English stays readable when Polish is chosen, and the other way round.
+    /// nil for Greek and Cyrillic languages, where it would take away app names written in Latin letters.
+    nonisolated static func parakeetLanguage(_ code: String) -> Language? {
+        Language(rawValue: code).flatMap { $0.script == .latin ? $0 : nil }
+    }
+
     private enum Engine {
         case cohere(CoherePipeline, CoherePipeline.LoadedModels)
         case parakeet(AsrManager)
@@ -277,7 +284,8 @@ final class VoiceModelStore: ObservableObject {
                 return result.cappedWindows > 0 ? .failed("decoding limit") : .text(result.text)
             case .parakeet(let manager):
                 var decoder = TdtDecoderState.make(decoderLayers: await manager.decoderLayerCount)
-                let result = try await manager.transcribe(samples, decoderState: &decoder)
+                let result = try await manager.transcribe(samples, decoderState: &decoder,
+                                                          language: VoiceModelStore.parakeetLanguage(language))
                 return .text(result.text)
             case .custom(let decoder):
                 return await decoder(samples, language)

@@ -1,5 +1,6 @@
 import AVFoundation
 import GlideCore
+import GlideTestSupport
 import XCTest
 @testable import Glide
 
@@ -15,7 +16,7 @@ final class ConversationFixedPauseTests: XCTestCase {
 
     override func setUp() async throws {
         suite = "app.glide.tests.fixed-pause-\(UUID())"
-        let defaults = UserDefaults(suiteName: suite)!
+        let defaults = InMemoryDefaults(suiteName: suite)!
         defaults.set("fixed", forKey: "voiceCommitMode")
         defaults.set(1.5, forKey: "voiceCommitPause")
         let settings = AppSettings(defaults: defaults)
@@ -41,7 +42,7 @@ final class ConversationFixedPauseTests: XCTestCase {
 
     override func tearDown() async throws {
         speech.stop()
-        UserDefaults.standard.removePersistentDomain(forName: suite)
+        InMemoryDefaults().removePersistentDomain(forName: suite)
     }
 
     /// Feeds 100 ms buffers in real time: voice for `voiced` seconds, then quiet.

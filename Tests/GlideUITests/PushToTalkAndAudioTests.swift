@@ -1,6 +1,7 @@
 import AVFoundation
 import XCTest
 import GlideCore
+import GlideTestSupport
 @testable import Glide
 
 @MainActor
@@ -21,7 +22,7 @@ final class PushToTalkAndAudioTests: XCTestCase {
 
     func testSettingsDefaultToPushToTalkAndSystemMicrophone() {
         let suite = "app.glide.tests.ptt-\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
+        let defaults = InMemoryDefaults(suiteName: suite)!
         defaults.set("pl-PL", forKey: "voiceLocale")
         defaults.set(true, forKey: "speakReplies")
         defer { defaults.removePersistentDomain(forName: suite) }

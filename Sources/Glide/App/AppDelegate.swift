@@ -51,7 +51,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         permissions: permissions,
         shortcuts: shortcuts,
         loginItem: loginItem,
+        updates: updates?.model,
         onLicenses: { [weak self] in self?.showLicenses() })
+    /// nil in a copy that wasn't started from an app bundle, and in the debug modes: those never ask GitHub.
+    private var updates: UpdateCoordinator?
+    /// Only reads, on a connection of its own, so it never gets in the way of the user's recording commands.
+    private let recordingProbe = ScreenStudioControl()
+    private var isRecordingElsewhere = false
     private var onboarding: OnboardingWindowController?
     private var licensesWindow: LicensesWindowController?
 
@@ -290,7 +296,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onQuit: { NSApp.terminate(nil) },
             studioMode: .shared,
             loginItem: loginItem,
-            onLoginItemNeedsAttention: { [weak self] in self?.openLoginItemSettings() }
+            onLoginItemNeedsAttention: { [weak self] in self?.openLoginItemSettings() },
+            onShowUpdate: { [weak self] in self?.updates?.showWindow() }
         )
         // Stop Task also ends a local command (or its question) running without a task, or withdraws the Apple Speech card.
         statusItem.hasOtherStoppableWork = { [weak self] in
@@ -312,6 +319,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                 self?.settingsWindow.selectSection(.appearance)
                                 self?.settingsWindow.show()
                             })
+
+        startUpdates()
 
         let missingRequiredPermissions = PermissionKind.allCases.contains {
             $0.isRequired && permissions.state($0) != .granted
@@ -370,6 +379,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func openLoginItemSettings() {
         settingsWindow.selectSection(.behavior)
         settingsWindow.show()
+    }
+
+    // MARK: Updates
+
+    /// The only updater of the app. Only a normal launch gets here.
+    private func startUpdates() {
+        guard let updater = SystemUpdateEnvironment.makeUpdater(),
+              let installed = UpdateVersion(infoPlist: Bundle.main.infoDictionary ?? [:]) else { return }
+        let model = UpdateModel(installed: installed)
+        let window = UpdateWindowController(model: model)
+        window.taken = { [weak self] visible in
+            guard let self else { return [] }
+            return UpdatePlacement.taken(in: visible, bar: self.panel.barFrame, anchor: self.panel.model.anchor,
+                                         orb: self.orb.isOrbOnScreen ? self.orb.orbFrame : nil)
+        }
+        let quiet = UpdateQuiet(
+            settings: settings, panel: panel, studio: studio, voiceModel: .shared,
+            agentIsBusy: { [weak self] in self?.agent.phase.isBusy ?? false },
+            commandIsBusy: { [weak self] in self?.localCommands.isBusy ?? false },
+            voiceIsActive: { [weak self] in
+                guard let self else { return false }
+                return self.isVoiceCaptureActive || self.ptt.isSessionActive || self.speaker.isSpeaking
+                    || MicrophoneCheck.shared.phase != .idle
+            },
+            otherRecording: { [weak self] in self?.isRecordingElsewhere ?? false },
+            clip: { [weak self] in self?.astraClip },
+            onboarding: { [weak self] in self?.onboarding },
+            settingsWindow: { [weak self] in self?.settingsWindow })
+        let updates = UpdateCoordinator(updater: updater, settings: settings, window: window, model: model,
+                                        blocker: quiet.blocker(for:))
+        updates.onState = { [weak self] state in self?.statusItem.setUpdate(state) }
+        updates.hasConversation = { [weak self] in self?.panel.model.messages.isEmpty == false }
+        updates.refreshRecording = { [weak self] in await self?.refreshRecording() }
+        self.updates = updates
+        updates.start()
+    }
+
+    /// Hyperglide hears nothing of a recording started or finished in Screen Studio's own window. Only reads the state, and
+    /// only over the loopback address.
+    private func refreshRecording() async {
+        let isRecording = await recordingProbe.readIsRecording()
+        if isRecording == false, !localCommands.isBusy { studio.isRecording = false }
+        isRecordingElsewhere = isRecording == true
     }
 
     // MARK: Panel

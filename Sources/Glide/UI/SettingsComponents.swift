@@ -305,7 +305,7 @@ struct SettingsVoiceModeRow: View {
                 }
             case .glyphs:
                 HStack(spacing: 1) {
-                    ForEach(Array("Otwórz T3".enumerated()), id: \.offset) { index, character in
+                    ForEach(Array((L10n.currentLanguage == .polish ? "Otwórz T3" : "Open T3").enumerated()), id: \.offset) { index, character in
                         Text(String(character))
                             .font(.system(size: 9.5, weight: .medium, design: .monospaced))
                             .foregroundStyle(Color.white.opacity(max(0.22, 0.95 - Double(index) * 0.08)))

@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import GlideCore
+import GlideTestSupport
 import XCTest
 @testable import Glide
 
@@ -27,7 +28,7 @@ final class ShelfReadyCommandTests: XCTestCase {
 
     override func setUp() async throws {
         suite = "app.glide.tests.shelf-ready.\(UUID().uuidString)"
-        defaults = UserDefaults(suiteName: suite)!
+        defaults = InMemoryDefaults(suiteName: suite)!
         settings = AppSettings(defaults: defaults, preferredLanguages: ["pl-PL"])
         root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         archive = NoteArchive(root: root)

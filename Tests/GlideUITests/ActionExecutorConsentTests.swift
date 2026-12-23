@@ -1,5 +1,6 @@
 import AppKit
 import GlideCore
+import GlideTestSupport
 import XCTest
 @testable import Glide
 
@@ -120,9 +121,10 @@ final class ActionExecutorConsentTests: XCTestCase {
             13: UIElementInfo(id: 13, role: "AXButton", label: "Dalej", frame: CGRect(x: 540, y: 240, width: 100, height: 32)),
         ]
         var lastObservation: ScreenObservation? {
-            ScreenObservation(appName: "Mail", bundleID: "com.apple.mail", pid: 4242, windowTitle: "Nowa wiadomość",
+            ScreenObservation(appName: appName, bundleID: bundleID, pid: 4242, windowTitle: "Nowa wiadomość",
                               canvas: currentCanvas, elements: Array(elements.values))
         }
+        var appName = "Mail", bundleID = "com.apple.mail"
         var axElements: [Int: AXUIElement] = [:]
         func resolve(elementID: Int) -> ResolvedElement? {
             elements[elementID].map { ResolvedElement(info: $0, axElement: axElements[elementID], pid: 4242) }
@@ -181,7 +183,7 @@ final class ActionExecutorConsentTests: XCTestCase {
         cleanup: () -> Void
     ) {
         let suite = "app.glide.tests.consent-\(UUID())"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let defaults = try XCTUnwrap(InMemoryDefaults(suiteName: suite))
         // Creating the settings sets the language of the whole process: a test that chose one gets it back.
         let language = L10n.currentSelection
         let settings = AppSettings(defaults: defaults, preferredLanguages: ["pl-PL"])
@@ -236,6 +238,8 @@ final class ActionExecutorConsentTests: XCTestCase {
         )
         executor.consentEnvironmentForTesting?.bundleID = { $0 == form().pid ? form().bundleID : nil }
         executor.consentEnvironmentForTesting?.menuItemPastes = { _ in false }
+        executor.consentEnvironmentForTesting?.windowOwners = { _ in [] }
+        executor.consentEnvironmentForTesting?.menuOwners = { [] }
         executor.inputHooksForTesting = ActuationInputHooks(
             mouseLocation: { .zero },
             moveMouse: { point, _ in
@@ -688,6 +692,7 @@ final class ActionExecutorConsentTests: XCTestCase {
                               whileAsked: @escaping (inout FakeForm) -> Void = { _ in },
                               beforeJudging: ((inout FakeForm) -> Void)? = nil,
                               hit: ActuationAX.HitElement? = nil,
+                              menuOf: @escaping () -> String? = { nil },
                               clipboard: @escaping () -> ActuationClipboard = { ActuationClipboard(changeCount: 1) { "synthetic" } },
                               afterJudging: @escaping (inout FakeForm) -> Void = { _ in },
                               beforeRecheck: @escaping (inout FakeForm) -> Void = { _ in },
@@ -702,6 +707,8 @@ final class ActionExecutorConsentTests: XCTestCase {
             afterJudging(&form)
             return LiveKeyCheck.Target(focused: .init(id: 1, role: "AXTextArea", label: "", frame: .zero), defaultButton: nil)
         }, hitElement: { _ in hit })
+        rig.executor.consentEnvironmentForTesting?.menuOwners = { menuOf() == nil ? [] : [88] }
+        rig.executor.consentEnvironmentForTesting?.bundleID = { $0 == 88 ? menuOf() : ($0 == form.pid ? form.bundleID : nil) }
         rig.executor.consentEnvironmentForTesting?.focusedField = {
             beforeJudging?(&form)
             return self.field(4242, role: "AXTextArea")
@@ -1824,6 +1831,133 @@ final class ActionExecutorConsentTests: XCTestCase {
             XCTAssertEqual(rig.input.drags.map(\.1), [hasSafePlace ? CGPoint(x: 100, y: 40) : start])
             XCTAssertEqual(rig.input.keys, hasSafePlace ? [] : [[KeyCombo(key: "escape")]], "cancelled before the button goes up")
             XCTAssertEqual(rig.delegate.failures.count, 1)
+        }
+    }
+
+    func testNoKeyChoosesAnItemOfAnOpenTerminalMenu() async throws {
+        let space = KeyCombo(key: "space"), terminal = { "com.apple.Terminal" as String? }
+        for action in [Action.key([space]), .key([enter]), .key([KeyCombo(key: "keypadenter")]), .type(" "), .type("p\n")] {
+            for form in [terminalForm(), chatForm()] { // the menu takes the keys whatever app is in front
+                let result = try await runInBrowser([action], form: form, menuOf: terminal)
+                XCTAssertTrue(result.input.keys.isEmpty && result.input.typed.isEmpty && result.delegate.prompts.isEmpty, action.shortDescription)
+                XCTAssertEqual(result.delegate.failures.first?.1.contains("escape"), true, action.shortDescription)
+            }
+        }
+        // It opens while the question is up.
+        var isOpen = false
+        let late = try await runInBrowser([.key([enter])], form: terminalForm(), whileAsked: { _ in isOpen = true }, menuOf: { isOpen ? terminal() : nil })
+        XCTAssertEqual(late.delegate.prompts.count, 1)
+        XCTAssertTrue(late.input.keys.isEmpty)
+        let escape = try await runInBrowser([.key([KeyCombo(key: "escape")])], form: terminalForm(), menuOf: terminal)
+        XCTAssertEqual(escape.input.keys.count, 1)
+        let elsewhere = try await runInBrowser([.key([space])], form: chatForm(), menuOf: { "com.apple.finder" })
+        XCTAssertEqual(elsewhere.input.keys.count, 1)
+    }
+
+    func testASilentTerminalBehindTheAppInFrontIsFoundByItsWindow() async throws {
+        // 5 is a process without an app: above another window it is the system's, alone it may be anything.
+        let cases: [([pid_t]?, Bool)] = [([77], false), ([9, 77], false), ([9], true), ([], true), ([5, 9], true), ([5], false), (nil, false)]
+        for (owners, passes) in cases {
+            for action in [Action.click(.point(CGPoint(x: 590, y: 256)), button: .middle, count: 1, modifiers: []),
+                           .drag(from: .point(CGPoint(x: 100, y: 100)), to: .point(CGPoint(x: 590, y: 256)))] {
+                let rig = try makeRig()
+                defer { rig.cleanup() }
+                wire(form: { FakeForm() }, into: rig.executor, input: rig.input, clock: rig.clock, hitElement: { _ in nil })
+                rig.executor.consentEnvironmentForTesting?.bundleID = { $0 == 77 ? "com.apple.Terminal" : $0 == 5 ? nil : "com.apple.finder" }
+                rig.executor.consentEnvironmentForTesting?.windowOwners = { $0.x > 500 ? owners : [9] }
+                rig.executor.enqueue(action)
+                await rig.executor.drain()
+                XCTAssertEqual(rig.input.clicks.count + rig.input.drags.count, passes ? 1 : 0, "\(String(describing: owners)) \(action.shortDescription)")
+            }
+        }
+        let point = CGPoint(x: 50, y: 50), here = CGRect(x: 0, y: 0, width: 100, height: 100), away = here.offsetBy(dx: 200, dy: 0)
+        let windows = [ScreenWindow(pid: 1, layer: 25, frame: here), .init(pid: 2, layer: 3, frame: here), .init(pid: 3, layer: 0, frame: away),
+                       .init(pid: 4, layer: 0, frame: here, alpha: 0), .init(pid: 5, layer: 0, frame: here), .init(pid: 6, layer: 0, frame: here)]
+        XCTAssertEqual(ScreenWindow.owners(at: point, in: windows, ownPID: 1), [2, 5], "nothing behind the first ordinary window")
+        XCTAssertEqual(ScreenWindow.menuOwners(in: windows + [.init(pid: 7, layer: 101, frame: here)]), [7])
+    }
+
+    func testATerminalUnderTheDraggedIconGetsNoDrop() async throws {
+        for target in [Target.point(CGPoint(x: 590, y: 256)), .element(13)] {
+            // 5 is a process without an app; nil is a list that can't be read.
+            for (under, covers) in [([pid_t(9), 77], true), ([9, 5], true), (nil, true), ([9], false)] as [([pid_t]?, Bool)] {
+                var isDown = false
+                let rig = try makeRig()
+                defer { rig.cleanup() }
+                // All that can be read is the icon, which moves with the pointer.
+                wire(form: { FakeForm() }, into: rig.executor, input: rig.input, clock: rig.clock, hitElement: { _ in
+                    ActuationAX.HitElement(element: AXUIElementCreateApplication(6002), pid: 9,
+                                           info: UIElementInfo(id: 0, role: "AXImage", label: "Dokument.pdf", frame: .zero), dialog: nil)
+                })
+                rig.executor.consentEnvironmentForTesting?.bundleID = { $0 == 77 ? "com.apple.Terminal" : $0 == 5 ? nil : "com.apple.finder" }
+                rig.executor.consentEnvironmentForTesting?.windowOwners = { isDown && $0.x > 500 ? under : [9] }
+                rig.input.onDrag = { isDown = true }
+                let start = CGPoint(x: 100, y: 100)
+                rig.executor.enqueue(.drag(from: .point(start), to: target))
+                await rig.executor.drain()
+                XCTAssertEqual(rig.input.drags.count, 1)
+                XCTAssertEqual(rig.input.drags.first?.1 == start, covers, target.shortDescription)
+                XCTAssertEqual(rig.delegate.failures.map(\.1), covers ? [ConsentGuard.stopMessage(for: .changed)] : [], target.shortDescription)
+            }
+        }
+    }
+
+    func testTheMiddleButtonLooksUnderWhatLetsTheMouseThrough() async throws {
+        for (owners, passes) in [([pid_t(9), 77], false), ([9, 5], false), (nil, false), ([9], true), ([5], true)] as [([pid_t]?, Bool)] {
+            let rig = try makeRig()
+            defer { rig.cleanup() }
+            let reader: pid_t = owners == [5] ? 5 : 9 // an app without a bundle may still say what is there
+            wire(form: { FakeForm() }, into: rig.executor, input: rig.input, clock: rig.clock, hitElement: { _ in
+                ActuationAX.HitElement(element: AXUIElementCreateApplication(6002), pid: reader,
+                                       info: UIElementInfo(id: 0, role: "AXImage", label: "", frame: .zero), dialog: nil)
+            })
+            rig.executor.consentEnvironmentForTesting?.bundleID = { $0 == 77 ? "com.apple.Terminal" : $0 == 5 ? nil : "com.apple.finder" }
+            rig.executor.consentEnvironmentForTesting?.windowOwners = { _ in owners }
+            rig.executor.enqueue(.click(.point(CGPoint(x: 590, y: 256)), button: .middle, count: 1, modifiers: []))
+            await rig.executor.drain()
+            XCTAssertEqual(rig.input.clicks.count, passes ? 1 : 0, "\(String(describing: owners)): \(rig.delegate.failures)")
+        }
+    }
+
+    func testAModelsQuestionComesBeforeAFieldIsReplaced() async throws {
+        let cases: [(approve: Bool, laterField: pid_t, focused: pid_t, replaces: Bool)] = [
+            (true, 6001, 6001, true), (true, 6002, 6002, false), (false, 6001, 6001, false),
+            (true, 6001, 6002, false), // the click puts the keyboard into another field
+        ]
+        for (approve, laterField, focused, replaces) in cases {
+            let rig = try makeRig()
+            defer { rig.cleanup() }
+            var field = pid_t(6001)
+            let form = FakeForm()
+            wire(form: { form }, into: rig.executor, input: rig.input, clock: rig.clock, hitElement: { _ in
+                ActuationAX.HitElement(element: AXUIElementCreateApplication(field), pid: form.pid,
+                                       info: UIElementInfo(id: 0, role: "AXTextField", label: "Title", frame: .zero), dialog: nil)
+            })
+            rig.executor.consentEnvironmentForTesting?.focusedField = {
+                ActuationAX.FocusedField(element: AXUIElementCreateApplication(focused), role: "AXTextField", security: .notSecure)
+            }
+            rig.executor.consentEnvironmentForTesting?.focusRelation = { now, target in
+                now.map { CFEqual($0, target) } == true ? .same : .different
+            }
+            // The question is left to `set`, which last saw a chat and turns out to be in another app.
+            rig.resolver.appName = "Messages"
+            rig.resolver.bundleID = "com.apple.MobileSMS"
+            rig.delegate.onPrompt = { message in
+                guard message == "Change the title?" else { return false } // the Return at the end asks for itself
+                XCTAssertTrue(rig.input.clicks.isEmpty && rig.input.keys.isEmpty && rig.input.typed.isEmpty, "nothing is touched before the answer")
+                field = laterField // the page puts another field at the same point
+                return approve
+            }
+            rig.executor.enqueue(.confirm("Change the title?"))
+            rig.executor.enqueue(.set(.point(CGPoint(x: 590, y: 256)), "hello\n"))
+            await rig.executor.drain()
+            let name = "\(approve) \(laterField) \(focused): \(rig.delegate.failures)"
+            XCTAssertEqual(rig.delegate.prompts.first, "Change the title?", name)
+            XCTAssertEqual(rig.delegate.prompts.count, replaces ? 2 : 1, name)
+            XCTAssertEqual(rig.input.typed.joined(), replaces ? "hello" : "", name)
+            XCTAssertEqual(rig.input.keys.first, replaces ? [KeyCombo(modifiers: [.command], key: "a")] : nil, name)
+            XCTAssertEqual(rig.input.clicks.count, replaces || focused != laterField ? 1 : 0, name)
+            if approve, laterField != 6001 { XCTAssertEqual(rig.delegate.failures.map(\.1), [ConsentGuard.stopMessage(for: .changed)], name) }
         }
     }
 

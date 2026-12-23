@@ -1,4 +1,5 @@
 import Foundation
+import GlideTestSupport
 import XCTest
 @testable import GlideCore
 @testable import Glide
@@ -55,7 +56,7 @@ final class ModelReadinessTests: XCTestCase {
     override func setUp() async throws {
         try await super.setUp()
         suite = "app.glide.tests.readiness.\(UUID().uuidString)"
-        defaults = UserDefaults(suiteName: suite)!
+        defaults = InMemoryDefaults(suiteName: suite)!
         settings = AppSettings(defaults: defaults, preferredLanguages: ["en-US"])
         settings.activateAI(model: "sonnet")
         // Keys in memory only: never the Keychain, never a GLIDE_*_API_KEY from the environment.
@@ -419,7 +420,7 @@ final class ModelReadinessTests: XCTestCase {
 
     func testACodexRememberedFrom051OffersNothingToPickUntilConfirmedAndIsLabelledOnce() {
         let suite = "app.glide.tests.readiness.legacy.\(UUID().uuidString)"
-        let legacy = UserDefaults(suiteName: suite)!
+        let legacy = InMemoryDefaults(suiteName: suite)!
         defer { legacy.removePersistentDomain(forName: suite) }
         legacy.set(["codex": "gpt-6.2-sol"], forKey: "providerModels")
         let old = AppSettings(defaults: legacy, preferredLanguages: ["en-US"])

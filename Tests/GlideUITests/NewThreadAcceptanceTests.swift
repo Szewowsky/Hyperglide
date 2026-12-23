@@ -1,5 +1,6 @@
 import AppKit
 import GlideCore
+import GlideTestSupport
 import XCTest
 @testable import Glide
 
@@ -19,7 +20,7 @@ final class NewThreadAcceptanceTests: XCTestCase {
         suite = "app.glide.tests.newthread.\(UUID().uuidString)"
         folder = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        settings = AppSettings(defaults: UserDefaults(suiteName: suite)!)
+        settings = AppSettings(defaults: InMemoryDefaults(suiteName: suite)!)
         settings.activateAI(model: "openrouter/openai/gpt-5.4-mini")
         settings.effort = "high"
         stubProtocolID = UUID().uuidString
@@ -27,7 +28,7 @@ final class NewThreadAcceptanceTests: XCTestCase {
 
     override func tearDown() async throws {
         AcceptanceURLProtocol.unregister(id: stubProtocolID)
-        UserDefaults.standard.removePersistentDomain(forName: suite)
+        InMemoryDefaults().removePersistentDomain(forName: suite)
         try? FileManager.default.removeItem(at: folder)
         settings = nil
     }
@@ -45,7 +46,7 @@ final class NewThreadAcceptanceTests: XCTestCase {
             apiKey: "test-key",
             systemPrompt: "You are a test agent."
         )
-        let httpSession = HTTPModelSession(configProvider: { config }, urlSession: urlSession)
+        let httpSession = HTTPModelSession(configProvider: { config }, urlSession: urlSession, effortStore: .inMemoryOnly)
 
         let noteArchive = NoteArchive(root: folder.appendingPathComponent("notes"))
         try await noteArchive.save(ClipNote(kind: .text, source: "T3 Code", caption: "Wazna notatka"))

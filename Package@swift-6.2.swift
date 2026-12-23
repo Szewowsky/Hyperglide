@@ -46,16 +46,21 @@ let package = Package(
                 .linkedFramework("CoreML"),
             ]
         ),
+        // Shared by both test targets, no part of the app: preferences kept in memory.
+        .target(
+            name: "GlideTestSupport",
+            path: "Tests/GlideTestSupport"
+        ),
         .testTarget(
             name: "GlideCoreTests",
-            dependencies: ["GlideCore"],
+            dependencies: ["GlideCore", "GlideTestSupport"],
             path: "Tests/GlideCoreTests",
             exclude: ["Fixtures"]
         ),
         // Pure command-bar logic in the app target (anchors, surfaces, timing).
         .testTarget(
             name: "GlideUITests",
-            dependencies: ["Glide"],
+            dependencies: ["Glide", "GlideTestSupport"],
             path: "Tests/GlideUITests"
         ),
     ],

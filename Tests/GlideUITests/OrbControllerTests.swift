@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 import XCTest
 import GlideCore
+import GlideTestSupport
 @testable import Glide
 
 /// The orb with the real, offscreen command bar on isolated settings. No window of these tests appears on the desktop.
@@ -40,7 +41,7 @@ final class OrbControllerTests: XCTestCase {
     override func setUp() async throws {
         try await super.setUp()
         suite = "OrbControllerTests.\(UUID().uuidString)"
-        defaults = UserDefaults(suiteName: suite)
+        defaults = InMemoryDefaults(suiteName: suite)
         usePolishInterface()
         settings = AppSettings(defaults: defaults, preferredLanguages: ["pl-PL"])
         studio = GlideStudioMode(defaults: defaults)
@@ -56,7 +57,7 @@ final class OrbControllerTests: XCTestCase {
         waits = []
         orb = nil
         bar = nil
-        UserDefaults().removePersistentDomain(forName: suite)
+        InMemoryDefaults().removePersistentDomain(forName: suite)
         try await super.tearDown()
     }
 

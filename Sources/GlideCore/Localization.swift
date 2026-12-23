@@ -2,8 +2,8 @@ import Combine
 import Foundation
 import os
 
-/// User-facing interface language preference. Independent of speech recognition, voice commands,
-/// model selection, prompts, and assistant replies.
+/// User-facing interface language preference. Independent of speech recognition, model selection, prompts, and assistant
+/// replies. Local commands are shown in it and recognized in both languages.
 public enum InterfaceLanguage: String, CaseIterable, Identifiable, Sendable {
     case system
     case polish = "pl"

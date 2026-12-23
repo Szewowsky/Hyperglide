@@ -1,4 +1,5 @@
 import Foundation
+import GlideTestSupport
 import XCTest
 @testable import GlideCore
 @testable import Glide
@@ -26,7 +27,7 @@ final class ModelSelectionTests: XCTestCase {
         readiness.resumeAll()
         readiness = nil
         for suite in suites {
-            UserDefaults().removePersistentDomain(forName: suite)
+            InMemoryDefaults().removePersistentDomain(forName: suite)
         }
         suites = []
         AppLocalization.shared.setSelection(previousSharedLocalization.selection,
@@ -41,7 +42,7 @@ final class ModelSelectionTests: XCTestCase {
     private func makeSettings(label: String) -> (AppSettings, UserDefaults, TaskState) {
         let name = "app.hyperglide.tests.model-selection.\(label).\(UUID().uuidString)"
         suites.append(name)
-        let defaults = UserDefaults(suiteName: name)!
+        let defaults = InMemoryDefaults(suiteName: name)!
         defaults.removePersistentDomain(forName: name)
         let settings = AppSettings(defaults: defaults, preferredLanguages: ["en-US"])
         XCTAssertTrue(settings.activateAI(model: "sonnet"))

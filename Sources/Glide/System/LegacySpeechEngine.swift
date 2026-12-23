@@ -78,6 +78,18 @@ final class LegacySpeechEngine: LiveSpeechEngine {
         throw SpeechListenerError.recognizerUnavailable(language: language)
     }
 
+    /// Words of the local commands in the language being recognized. Any language but Polish gets the English ones.
+    nonisolated static func contextualStrings(for locale: Locale) -> [String] {
+        let names = [Brand.name, "Glide", "T3 Code", "Screen Studio", "Sonnet", "Astra", "effort"]
+        guard locale.language.languageCode?.identifier == "pl" else {
+            return names + ["Show the Shelf", "Hyperglide Shelf", "from the Shelf", "Paste the latest text entry", "Paste the second entry",
+                            "Paste image", "with its caption", "into T3 Code", "reasoning effort"]
+        }
+        return names + ["Pokaż półkę", "Półka Hyperglide", "Wklej z półki", "Wklej pierwszy tekst", "Wklej drugi wpis",
+                        "Wklej screen", "z opisem", "do T3 Code", "effort na high", "effort na medium", "effort na low",
+                        "poziom rozumowania"]
+    }
+
     // MARK: - LiveSpeechEngine
 
     func attach(_ sink: SpeechAudioSink) {
@@ -135,10 +147,7 @@ final class LegacySpeechEngine: LiveSpeechEngine {
         request.requiresOnDeviceRecognition = onDeviceOnly
         request.addsPunctuation = true
         request.taskHint = .dictation
-        request.contextualStrings = [Brand.name, "Glide", "Pokaż półkę", "Półka Hyperglide", "Wklej z półki",
-                                     "Wklej pierwszy tekst", "Wklej drugi wpis", "Wklej screen", "z opisem", "do T3 Code",
-                                     "T3 Code", "Screen Studio", "Sonnet", "Astra", "effort",
-                                     "effort na high", "effort na medium", "effort na low", "poziom rozumowania"]
+        request.contextualStrings = Self.contextualStrings(for: recognizer.locale)
 
         let previousRequest = self.request
         let previousTask = self.task

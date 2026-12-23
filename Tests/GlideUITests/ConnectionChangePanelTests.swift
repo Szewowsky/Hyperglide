@@ -1,4 +1,5 @@
 import GlideCore
+import GlideTestSupport
 import XCTest
 @testable import Glide
 
@@ -15,7 +16,7 @@ final class ConnectionChangePanelTests: XCTestCase {
     override func setUp() async throws {
         suite = "app.glide.tests.connection-\(UUID().uuidString)"
         folder = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
-        let settings = AppSettings(defaults: UserDefaults(suiteName: suite)!)
+        let settings = AppSettings(defaults: InMemoryDefaults(suiteName: suite)!)
         settings.cliInstallCheck = { _ in false }
         // Isolated keys: no environment, no Keychain.
         let keys = APIKeyStore(allowsEnvironment: false, environment: { [:] },
@@ -34,7 +35,7 @@ final class ConnectionChangePanelTests: XCTestCase {
         panel.hide()
         ui = nil
         panel = nil
-        UserDefaults().removePersistentDomain(forName: suite)
+        InMemoryDefaults().removePersistentDomain(forName: suite)
         try? FileManager.default.removeItem(at: folder)
     }
 

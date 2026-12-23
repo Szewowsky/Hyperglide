@@ -1,3 +1,4 @@
+import GlideTestSupport
 import XCTest
 @testable import GlideCore
 
@@ -196,7 +197,7 @@ final class HTTPModelRetrySessionTests: XCTestCase {
         urlSession = server.makeURLSession()
         events = []
         suiteName = "glide-tests-\(UUID().uuidString)"
-        defaults = UserDefaults(suiteName: suiteName)
+        defaults = InMemoryDefaults(suiteName: suiteName)
         config = ModelPreset.minimax.makeConfig(apiKey: Self.key, systemPrompt: "S")
     }
 

@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import GlideCore
+import GlideTestSupport
 import XCTest
 @testable import Glide
 
@@ -26,7 +27,7 @@ final class FieldPasteTests: XCTestCase {
     /// Texts: 1 “Nowszy tekst”, 2 of two lines. Images: 1.
     override func setUp() async throws {
         suite = "app.glide.tests.field-paste.\(UUID().uuidString)"
-        settings = AppSettings(defaults: UserDefaults(suiteName: suite)!, preferredLanguages: ["pl-PL"])
+        settings = AppSettings(defaults: InMemoryDefaults(suiteName: suite)!, preferredLanguages: ["pl-PL"])
         root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         archive = NoteArchive(root: root)
         try await archive.save(ClipNote(created: Date(timeIntervalSince1970: 100), kind: .text, source: "", caption: "Dwa\nwiersze"))
@@ -43,7 +44,7 @@ final class FieldPasteTests: XCTestCase {
     override func tearDown() async throws {
         app.board.releaseGlobally()
         L10n.setSelection(.system)
-        UserDefaults().removePersistentDomain(forName: suite)
+        InMemoryDefaults().removePersistentDomain(forName: suite)
         try? FileManager.default.removeItem(at: root)
         router = nil
         shelf = nil
@@ -854,10 +855,11 @@ final class FieldPasteTests: XCTestCase {
         reset()
         await run("Wklej tekst 1", target: nil)
         assertRefused(.unknownPlace)
-        for (language, start) in [(InterfaceLanguage.polish, "Nie mogę potwierdzić"), (.english, "I can’t confirm")] {
+        for (language, start, said) in [(InterfaceLanguage.polish, "Nie mogę potwierdzić", "Wklej tekst 1 do T3 Code"),
+                                        (.english, "I can’t confirm", "Paste text 1 into T3 Code")] {
             L10n.setSelection(language)
             let text = FieldPasteError.t3Hint(for: .paste(1, content: .text, scope: .texts)).errorDescription ?? ""
-            XCTAssertTrue(text.hasPrefix(start) && text.contains("Wklej tekst 1 do T3 Code"), text)
+            XCTAssertTrue(text.hasPrefix(start) && text.contains(said), text)
         }
     }
 

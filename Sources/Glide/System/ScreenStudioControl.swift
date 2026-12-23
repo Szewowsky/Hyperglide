@@ -306,6 +306,18 @@ final class ScreenStudioControl {
         return L10n.format("ss.msg.finished", Self.clock(state.elapsedMs), name)
     }
 
+    /// Whether a recording is running or paused, also one started in Screen Studio itself; nil when that can't be told.
+    /// Only reads: it launches nothing and doesn't report to `onRecordingStatus`.
+    func readIsRecording() async -> Bool? {
+        do {
+            return try await readState(launchIfNeeded: false).phase != .idle
+        } catch ScreenStudioError.appNotRunning, ScreenStudioError.notInstalled {
+            return false
+        } catch {
+            return nil
+        }
+    }
+
     private func status() async throws -> String {
         let state = try await readState(launchIfNeeded: false)
         onRecordingStatus?(state.phase != .idle)

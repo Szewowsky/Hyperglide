@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import GlideTestSupport
 import XCTest
 @testable import GlideCore
 @testable import Glide
@@ -91,7 +92,7 @@ final class ActionConfirmationPanelTests: XCTestCase {
 
     override func setUp() async throws {
         suite = "app.glide.tests.action-confirm-panel-\(UUID().uuidString)"
-        defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults = try XCTUnwrap(InMemoryDefaults(suiteName: suite))
         defaults.removePersistentDomain(forName: suite)
         settings = AppSettings(defaults: defaults, preferredLanguages: ["en-US"])
         settings.cliInstallCheck = { _ in false }
@@ -121,7 +122,7 @@ final class ActionConfirmationPanelTests: XCTestCase {
         delegate = nil
         timeout = nil
         defaults = nil
-        UserDefaults().removePersistentDomain(forName: suite)
+        InMemoryDefaults().removePersistentDomain(forName: suite)
     }
 
     // MARK: Events & helpers
@@ -171,11 +172,11 @@ final class ActionConfirmationPanelTests: XCTestCase {
         let freshSuite = "app.glide.tests.confirm-every-change-a-\(UUID().uuidString)"
         let otherSuite = "app.glide.tests.confirm-every-change-b-\(UUID().uuidString)"
         defer {
-            UserDefaults().removePersistentDomain(forName: freshSuite)
-            UserDefaults().removePersistentDomain(forName: otherSuite)
+            InMemoryDefaults().removePersistentDomain(forName: freshSuite)
+            InMemoryDefaults().removePersistentDomain(forName: otherSuite)
         }
-        let freshDefaults = try XCTUnwrap(UserDefaults(suiteName: freshSuite))
-        let otherDefaults = try XCTUnwrap(UserDefaults(suiteName: otherSuite))
+        let freshDefaults = try XCTUnwrap(InMemoryDefaults(suiteName: freshSuite))
+        let otherDefaults = try XCTUnwrap(InMemoryDefaults(suiteName: otherSuite))
         freshDefaults.removePersistentDomain(forName: freshSuite)
         otherDefaults.removePersistentDomain(forName: otherSuite)
 

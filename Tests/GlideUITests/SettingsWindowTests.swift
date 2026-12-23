@@ -3,6 +3,7 @@ import os
 import SwiftUI
 import XCTest
 import GlideCore
+import GlideTestSupport
 @testable import Glide
 
 @MainActor
@@ -43,7 +44,7 @@ final class SettingsWindowTests: XCTestCase {
     private var tempDirs: [URL] = []
 
     override func tearDown() {
-        for suite in suites { UserDefaults().removePersistentDomain(forName: suite) }
+        for suite in suites { InMemoryDefaults().removePersistentDomain(forName: suite) }
         suites = []
         for dir in tempDirs { try? FileManager.default.removeItem(at: dir) }
         tempDirs = []
@@ -54,7 +55,7 @@ final class SettingsWindowTests: XCTestCase {
     private func makeDefaults() -> UserDefaults {
         let suite = "app.glide.tests.settings-win-\(UUID().uuidString)"
         suites.append(suite)
-        return UserDefaults(suiteName: suite)!
+        return InMemoryDefaults(suiteName: suite)!
     }
 
     private func makeTempDir() throws -> URL {

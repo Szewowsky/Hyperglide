@@ -93,6 +93,37 @@ struct ActuationClipboard: Equatable {
     }
 }
 
+/// One window as the window server lists it.
+struct ScreenWindow: Equatable {
+    var pid: pid_t
+    var layer: Int
+    var frame: CGRect
+    var alpha: Double = 1
+
+    /// Front to back. Needs no permission: titles are not read.
+    static func all() -> [ScreenWindow] {
+        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        return list.compactMap { window in
+            guard let pid = window[kCGWindowOwnerPID as String] as? pid_t, let layer = window[kCGWindowLayer as String] as? Int,
+                  let bounds = window[kCGWindowBounds as String] as? NSDictionary,
+                  let frame = CGRect(dictionaryRepresentation: bounds) else { return nil }
+            return ScreenWindow(pid: pid, layer: layer, frame: frame, alpha: window[kCGWindowAlpha as String] as? Double ?? 1)
+        }
+    }
+
+    /// Down to the first ordinary window: the ones above it may be overlays that let the mouse through.
+    static func owners(at point: CGPoint, in windows: [ScreenWindow], ownPID: pid_t = ProcessInfo.processInfo.processIdentifier) -> [pid_t] {
+        let hits = windows.filter { $0.frame.contains(point) && $0.alpha > 0 && $0.pid != ownPID }
+        let ordinary = hits.firstIndex { $0.layer == 0 } ?? hits.endIndex
+        return hits.prefix(ordinary + 1).map(\.pid)
+    }
+
+    static func menuOwners(in windows: [ScreenWindow]) -> [pid_t] {
+        let menu = Int(CGWindowLevelForKey(.popUpMenuWindow))
+        return windows.filter { $0.layer == menu && $0.alpha > 0 }.map(\.pid)
+    }
+}
+
 /// Abstracts live OS interactions used during consent capture, verification, and action execution.
 /// Default implementations call `ActuationAX`, `NSWorkspace`, `InputController`, and `AppLauncher`;
 /// tests replace it with synthetic fakes to verify before/after changes with zero real side effects.
@@ -126,6 +157,14 @@ struct ActuationConsentEnvironment {
     var clipboard: @MainActor () -> ActuationClipboard = { .current() }
     /// Whether a menu item is the app's Paste, whatever it is called. Nil when it couldn't be read.
     var menuItemPastes: @MainActor (_ element: AXUIElement) async -> Bool? = { await ActuationAX.menuItemPastes($0) }
+    /// The processes whose windows are at a point, front to back, from the window server: for apps that don't say what is there.
+    /// Nil when the list couldn't be read; empty where there is no window.
+    var windowOwners: @MainActor (_ point: CGPoint) -> [pid_t]? = { point in
+        let windows = ScreenWindow.all()
+        return windows.isEmpty ? nil : ScreenWindow.owners(at: point, in: windows)
+    }
+    /// The apps with a menu open, in the menu bar or anywhere else.
+    var menuOwners: @MainActor () -> [pid_t] = { ScreenWindow.menuOwners(in: ScreenWindow.all()) }
     /// Nil for an unknown process.
     var bundleID: @MainActor (_ pid: pid_t) -> String? = { $0 > 0 ? NSRunningApplication(processIdentifier: $0)?.bundleIdentifier : nil }
     /// Cheap enough for the very last moment before a key.

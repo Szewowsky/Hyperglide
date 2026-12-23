@@ -2,21 +2,38 @@ import AppKit
 import SwiftUI
 import GlideCore
 
-/// One spoken phrase in the Commands cheat sheet. `sample` is a full utterance the real parsers
+/// One spoken phrase in the Commands cheat sheet, in the interface language. `sample` is a full utterance the real parsers
 /// (`LocalCommand.recognize`) turn into `expected`, so the sheet can't drift from what Glide understands.
 struct SettingsCommandEntry: Identifiable, Equatable {
+    struct Wording: Equatable {
+        /// What the sheet shows.
+        let phrase: String
+        /// What a click puts on the clipboard (a prefix for commands that take dictated text).
+        let copyText: String
+
+        init(_ phrase: String, copyText: String? = nil) {
+            self.phrase = phrase
+            self.copyText = copyText ?? phrase
+        }
+    }
+
     let id: String
-    /// What the sheet shows.
-    let phrase: String
-    /// What a click puts on the clipboard (a prefix for commands that take dictated text).
-    let copyText: String
-    /// What the command does, in a few Polish words.
+    /// Both are always recognized; the interface language only chooses which one is shown.
+    let polish: Wording
+    let english: Wording
+    /// What the command does, in a few words.
     let detail: String
-    /// A complete utterance for this command.
-    let sample: String
+    /// Words dictated in `sample`, for a command that takes them.
+    var dictation = ""
     let expected: LocalCommand
     /// Glide asks before running it (starting a recording).
     var needsConfirmation: Bool = false
+
+    private var wording: Wording { L10n.currentLanguage == .polish ? polish : english }
+    var phrase: String { wording.phrase }
+    var copyText: String { wording.copyText }
+    /// A complete utterance for this command.
+    var sample: String { copyText + dictation }
 
     var acceptsText: Bool { phrase != copyText }
 
@@ -73,82 +90,118 @@ struct SettingsCommandVariants: Identifiable, Equatable {
     }
 }
 
-/// The Polish voice commands Glide handles locally, grouped for scanning.
+/// The voice commands Glide handles locally, grouped for scanning.
 enum SettingsCommandCatalog {
     static var groups: [SettingsCommandGroup] {
         [
             SettingsCommandGroup(id: "model", title: L10n.tr("settings.commands.group.model"), systemImage: "cpu", entries: [
                 // Same id as `AppSettings.astraClipModelID` (main-actor isolated, so spelled out here; a test checks it).
-                entry("astra", "Przełącz na Astrę", L10n.tr("settings.commands.detail.astra"),
+                entry("astra", "Przełącz na Astrę", "Switch to Astra", L10n.tr("settings.commands.detail.astra"),
                       .glide(.selectModel("codex/gpt-6.3-astra"))),
-                entry("sonnet", "Wróć do Sonneta", L10n.tr("settings.commands.detail.sonnet"), .glide(.selectModel("sonnet"))),
-                entry("opus", "Przełącz na Opusa", L10n.tr("settings.commands.detail.opus"), .glide(.selectModel("opus"))),
-                entry("effort", "Ustaw poziom rozumowania na wysoki", L10n.tr("settings.commands.detail.effort"), .glide(.effort("high"))),
+                entry("sonnet", "Wróć do Sonneta", "Switch back to Sonnet",
+                      L10n.tr("settings.commands.detail.sonnet"), .glide(.selectModel("sonnet"))),
+                entry("opus", "Przełącz na Opusa", "Switch to Opus",
+                      L10n.tr("settings.commands.detail.opus"), .glide(.selectModel("opus"))),
+                entry("effort", "Ustaw poziom rozumowania na wysoki", "Set reasoning effort to high",
+                      L10n.tr("settings.commands.detail.effort"), .glide(.effort("high"))),
             ]),
             SettingsCommandGroup(id: "notes", title: L10n.tr("settings.commands.group.notes"), systemImage: "bookmark", entries: [
-                entry("saveScreen", "Zapisz ekran na półce", L10n.tr("settings.commands.detail.save_screen"), .glide(.note(.save(.screen, "")))),
+                entry("saveScreen", "Zapisz ekran na półce", "Save a screenshot to the Shelf",
+                      L10n.tr("settings.commands.detail.save_screen"), .glide(.note(.save(.screen, "")))),
                 SettingsCommandEntry(
-                    id: "annotateScreen", phrase: "Zapisz ekran na półce z opisem…", copyText: "Zapisz ekran na półce z opisem: ",
+                    id: "annotateScreen",
+                    polish: .init("Zapisz ekran na półce z opisem…", copyText: "Zapisz ekran na półce z opisem: "),
+                    english: .init("Save a screenshot to the Shelf with a caption…",
+                                   copyText: "Save a screenshot to the Shelf with a caption: "),
                     detail: L10n.tr("settings.commands.detail.annotate_screen"),
-                    sample: "Zapisz ekran na półce z opisem: dobry montaż", expected: .glide(.note(.save(.screen, "dobry montaż")))),
+                    dictation: "dobry montaż", expected: .glide(.note(.save(.screen, "dobry montaż")))),
                 SettingsCommandEntry(
-                    id: "note", phrase: "Zapisz na półce…", copyText: "Zapisz na półce: ",
+                    id: "note",
+                    polish: .init("Zapisz na półce…", copyText: "Zapisz na półce: "),
+                    english: .init("Save to the Shelf…", copyText: "Save to the Shelf: "),
                     detail: L10n.tr("settings.commands.detail.note"),
-                    sample: "Zapisz na półce: nowy odcinek", expected: .glide(.note(.save(.text, "nowy odcinek")))),
-                entry("quote", "Zapisz zaznaczenie na półce", L10n.tr("settings.commands.detail.quote"), .glide(.note(.save(.selection, "")))),
-                entry("paste", "Zapisz schowek na półce", L10n.tr("settings.commands.detail.paste"), .glide(.note(.save(.clipboard, "")))),
-                entry("recall", "Skopiuj ostatni wpis z półki", L10n.tr("settings.commands.detail.recall"), .glide(.note(.copyLatest))),
-                entry("shelfSecond", "Wklej drugi wpis z półki do T3", L10n.tr("settings.commands.detail.shelf_position"),
+                    dictation: "nowy odcinek", expected: .glide(.note(.save(.text, "nowy odcinek")))),
+                entry("quote", "Zapisz zaznaczenie na półce", "Save the selection to the Shelf",
+                      L10n.tr("settings.commands.detail.quote"), .glide(.note(.save(.selection, "")))),
+                entry("paste", "Zapisz schowek na półce", "Save the clipboard to the Shelf",
+                      L10n.tr("settings.commands.detail.paste"), .glide(.note(.save(.clipboard, "")))),
+                entry("recall", "Skopiuj ostatni wpis z półki", "Copy the latest entry from the Shelf",
+                      L10n.tr("settings.commands.detail.recall"), .glide(.note(.copyLatest))),
+                entry("shelfSecond", "Wklej drugi wpis z półki do T3", "Paste the second entry from the Shelf into T3",
+                      L10n.tr("settings.commands.detail.shelf_position"),
                       .glide(.note(.draftT3(newThread: false, position: 2)))),
-                entry("shelfSecondImage", "Wklej drugi screen", L10n.tr("settings.commands.detail.shelf_short_image"),
+                entry("shelfSecondImage", "Wklej drugi screen", "Paste the second image",
+                      L10n.tr("settings.commands.detail.shelf_short_image"),
                       .glide(.note(.paste(2, content: .image, scope: .images)))),
-                entry("shelfFourthImageT3", "Wklej screen 4 do T3 Code", L10n.tr("settings.commands.detail.shelf_fourth_image_t3"),
+                entry("shelfFourthImageT3", "Wklej screen 4 do T3 Code", "Paste the fourth image into T3",
+                      L10n.tr("settings.commands.detail.shelf_fourth_image_t3"),
                       .glide(.note(.draftT3(newThread: false, position: 4, content: .image, scope: .images, activeT3Only: true)))),
-                entry("shelfSecondImageCaption", "Wklej drugi screen z opisem", L10n.tr("settings.commands.detail.shelf_short_image_caption"),
+                entry("shelfSecondImageCaption", "Wklej drugi screen z opisem", "Paste the second image with its caption",
+                      L10n.tr("settings.commands.detail.shelf_short_image_caption"),
                       .glide(.note(.paste(2, content: .imageWithCaption, scope: .images)))),
-                entry("shelfSecondEntryCaption", "Wklej drugi wpis z opisem", L10n.tr("settings.commands.detail.shelf_short_entry_caption"),
+                entry("shelfSecondEntryCaption", "Wklej drugi wpis z opisem", "Paste the second entry with its caption",
+                      L10n.tr("settings.commands.detail.shelf_short_entry_caption"),
                       .glide(.note(.paste(2, content: .imageWithCaption)))),
-                entry("shelfFirstText", "Wklej pierwszy tekst", L10n.tr("settings.commands.detail.shelf_short_text"),
+                entry("shelfFirstText", "Wklej pierwszy tekst", "Paste the latest text entry",
+                      L10n.tr("settings.commands.detail.shelf_short_text"),
                       .glide(.note(.paste(1, content: .text, scope: .texts)))),
-                entry("shelfT3Image", "Wklej screen z półki do nowego wątku w T3 Code", L10n.tr("settings.commands.detail.shelf_t3_image"),
+                entry("shelfT3Image", "Wklej screen z półki do nowego wątku w T3 Code",
+                      "Paste the image from the Shelf into a new T3 thread", L10n.tr("settings.commands.detail.shelf_t3_image"),
                       .glide(.note(.draftT3(newThread: true, content: .image)))),
                 entry("shelfT3ImageWithCaption", "Wklej screen z opisem z półki do nowego wątku w T3 Code",
+                      "Paste the image with its caption from the Shelf into a new T3 thread",
                       L10n.tr("settings.commands.detail.shelf_t3_caption"),
                       .glide(.note(.draftT3(newThread: true, content: .imageWithCaption)))),
-                entry("shelfT3ImageHere", "Wklej screen z półki do T3", L10n.tr("settings.commands.detail.shelf_t3_image_here"),
+                entry("shelfT3ImageHere", "Wklej screen z półki do T3", "Paste the image from the Shelf into T3",
+                      L10n.tr("settings.commands.detail.shelf_t3_image_here"),
                       .glide(.note(.draftT3(newThread: false, content: .image)))),
-                entry("shelfT3CaptionHere", "Wklej screen z opisem z półki do T3", L10n.tr("settings.commands.detail.shelf_t3_caption_here"),
+                entry("shelfT3CaptionHere", "Wklej screen z opisem z półki do T3",
+                      "Paste the image with its caption from the Shelf into T3", L10n.tr("settings.commands.detail.shelf_t3_caption_here"),
                       .glide(.note(.draftT3(newThread: false, content: .imageWithCaption)))),
-                entry("shelfT3New", "Wklej z półki do nowego wątku w T3", L10n.tr("settings.commands.detail.shelf_t3"),
+                entry("shelfT3New", "Wklej z półki do nowego wątku w T3", "Paste from the Shelf into a new T3 thread",
+                      L10n.tr("settings.commands.detail.shelf_t3"),
                       .glide(.note(.draftT3(newThread: true)))),
-                entry("shelfT3", "Wklej z półki do T3", L10n.tr("settings.commands.detail.shelf_t3"),
+                entry("shelfT3", "Wklej z półki do T3", "Paste from the Shelf into T3",
+                      L10n.tr("settings.commands.detail.shelf_t3"),
                       .glide(.note(.draftT3(newThread: false)))),
-                entry("show", "Pokaż półkę", L10n.tr("settings.commands.detail.show"), .glide(.note(.show))),
+                entry("show", "Pokaż półkę", "Show the Shelf", L10n.tr("settings.commands.detail.show"), .glide(.note(.show))),
             ]),
             SettingsCommandGroup(id: "t3", title: L10n.tr("settings.commands.group.t3"), systemImage: "chevron.left.forwardslash.chevron.right", entries: [
-                entry("openT3", "Otwórz T3 Code", L10n.tr("settings.commands.detail.open_t3"), .glide(.openT3)),
+                entry("openT3", "Otwórz T3 Code", "Open T3 Code", L10n.tr("settings.commands.detail.open_t3"), .glide(.openT3)),
                 SettingsCommandEntry(
-                    id: "draftT3", phrase: "Wpisz w T3 Code: …", copyText: "Wpisz w T3 Code: ",
+                    id: "draftT3",
+                    polish: .init("Wpisz w T3 Code: …", copyText: "Wpisz w T3 Code: "),
+                    english: .init("Type in T3 Code: …", copyText: "Type in T3 Code: "),
                     detail: L10n.tr("settings.commands.detail.draft_t3"),
-                    sample: "Wpisz w T3 Code: popraw testy", expected: .glide(.draftT3("popraw testy"))),
+                    dictation: "popraw testy", expected: .glide(.draftT3("popraw testy"))),
             ]),
             SettingsCommandGroup(id: "recording", title: L10n.tr("settings.commands.group.recording"), systemImage: "record.circle", entries: [
-                entry("start", "Rozpocznij nagrywanie", L10n.tr("settings.commands.detail.start"),
+                entry("start", "Rozpocznij nagrywanie", "Start recording", L10n.tr("settings.commands.detail.start"),
                       .screenStudio(.start), confirm: true),
-                entry("marker", "Dodaj marker", L10n.tr("settings.commands.detail.marker"), .screenStudio(.marker)),
-                entry("pause", "Wstrzymaj nagrywanie", L10n.tr("settings.commands.detail.pause"), .screenStudio(.pause)),
-                entry("resume", "Wznów nagrywanie", L10n.tr("settings.commands.detail.resume"), .screenStudio(.resume)),
-                entry("finish", "Zakończ nagrywanie", L10n.tr("settings.commands.detail.finish"), .screenStudio(.finish)),
-                entry("status", "Status nagrywania", L10n.tr("settings.commands.detail.status"), .screenStudio(.status)),
+                entry("marker", "Dodaj marker", "Add a marker",
+                      L10n.tr("settings.commands.detail.marker"), .screenStudio(.marker)),
+                entry("pause", "Wstrzymaj nagrywanie", "Pause recording",
+                      L10n.tr("settings.commands.detail.pause"), .screenStudio(.pause)),
+                entry("resume", "Wznów nagrywanie", "Resume recording",
+                      L10n.tr("settings.commands.detail.resume"), .screenStudio(.resume)),
+                entry("finish", "Zakończ nagrywanie", "Stop recording",
+                      L10n.tr("settings.commands.detail.finish"), .screenStudio(.finish)),
+                entry("status", "Status nagrywania", "Am I recording?",
+                      L10n.tr("settings.commands.detail.status"), .screenStudio(.status)),
             ]),
             SettingsCommandGroup(id: "bar", title: L10n.tr("settings.commands.group.bar"), systemImage: "rectangle.bottomhalf.inset.filled", entries: [
-                entry("openSettings", "Otwórz ustawienia Hyperglide", L10n.tr("settings.commands.detail.open_settings"), .settings),
-                entry("newConversation", "Nowy wątek", L10n.tr("settings.commands.detail.new_conversation"), .glide(.newConversation)),
-                entry("startConversation", "Włącz rozmowę", L10n.tr("settings.commands.detail.start_conversation"), .glide(.conversation(true))),
-                entry("endConversation", "Zakończ rozmowę", L10n.tr("settings.commands.detail.end_conversation"), .glide(.conversation(false))),
-                entry("hideBar", "Ukryj pasek", L10n.tr("settings.commands.detail.hide_bar"), .glide(.hideBar)),
-                entry("clearDrawings", "Wyczyść adnotacje", L10n.tr("settings.commands.detail.clear_drawings"), .glide(.clearDrawings)),
-                entry("help", "Pokaż komendy", L10n.tr("settings.commands.detail.help"), .help),
+                entry("openSettings", "Otwórz ustawienia Hyperglide", "Open Hyperglide settings",
+                      L10n.tr("settings.commands.detail.open_settings"), .settings),
+                entry("newConversation", "Nowy wątek", "New thread",
+                      L10n.tr("settings.commands.detail.new_conversation"), .glide(.newConversation)),
+                entry("startConversation", "Włącz rozmowę", "Turn on conversation mode",
+                      L10n.tr("settings.commands.detail.start_conversation"), .glide(.conversation(true))),
+                entry("endConversation", "Zakończ rozmowę", "Turn off conversation mode",
+                      L10n.tr("settings.commands.detail.end_conversation"), .glide(.conversation(false))),
+                entry("hideBar", "Ukryj pasek", "Hide the bar", L10n.tr("settings.commands.detail.hide_bar"), .glide(.hideBar)),
+                entry("clearDrawings", "Wyczyść adnotacje", "Clear annotations",
+                      L10n.tr("settings.commands.detail.clear_drawings"), .glide(.clearDrawings)),
+                entry("help", "Pokaż komendy", "Show commands", L10n.tr("settings.commands.detail.help"), .help),
             ]),
         ]
     }
@@ -158,15 +211,18 @@ enum SettingsCommandCatalog {
     static func basicEntry(id: String) -> SettingsCommandEntry? { allEntries.first { $0.id == id } }
     static var effortTargets: [SettingsCommandEntry] {
         [
-            ("low", "niski"), ("medium", "średni"), ("xhigh", "bardzo wysoki"),
-            ("ultra", "ultra"), ("persistent", "persistent"), ("max", "maksymalny")
-        ].map { entry("effort-\($0.0)", "Ustaw poziom rozumowania na \($0.1)", L10n.tr("settings.commands.detail.effort_target"), .glide(.effort($0.0))) }
+            ("low", "niski", "low"), ("medium", "średni", "medium"), ("xhigh", "bardzo wysoki", "extra high"),
+            ("ultra", "ultra", "ultra"), ("persistent", "persistent", "persistent"), ("max", "maksymalny", "max")
+        ].map {
+            entry("effort-\($0.0)", "Ustaw poziom rozumowania na \($0.1)", "Set reasoning effort to \($0.2)",
+                  L10n.tr("settings.commands.detail.effort_target"), .glide(.effort($0.0)))
+        }
     }
 
-    private static func entry(_ id: String, _ phrase: String, _ detail: String, _ expected: LocalCommand,
+    private static func entry(_ id: String, _ polish: String, _ english: String, _ detail: String, _ expected: LocalCommand,
                               confirm: Bool = false) -> SettingsCommandEntry {
-        SettingsCommandEntry(id: id, phrase: phrase, copyText: phrase, detail: detail,
-                             sample: phrase, expected: expected, needsConfirmation: confirm)
+        SettingsCommandEntry(id: id, polish: .init(polish), english: .init(english), detail: detail,
+                             expected: expected, needsConfirmation: confirm)
     }
 }
 
@@ -209,7 +265,7 @@ final class SettingsCommandClipboard: ObservableObject {
     }
 }
 
-/// The Commands cheat sheet: grouped Polish phrases, a click copies one.
+/// The Commands cheat sheet: grouped phrases in the interface language, a click copies one.
 struct SettingsCommandsSectionView: View {
     @ObservedObject var settings: AppSettings
     var compact: Bool = false
@@ -577,7 +633,7 @@ private struct SettingsCommandGroupCard: View {
         let ink = isOff ? SettingsTheme.inkTertiary : SettingsTheme.ink
         if compact && hasBadges {
             VStack(alignment: .leading, spacing: 4) {
-                Text("„\(activePhrase)”")
+                Text(l10n.format("settings.commands.quoted_phrase", activePhrase))
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(ink)
                     .fixedSize(horizontal: false, vertical: true)
@@ -595,7 +651,7 @@ private struct SettingsCommandGroupCard: View {
             }
         } else {
             HStack(spacing: 7) {
-                Text("„\(activePhrase)”")
+                Text(l10n.format("settings.commands.quoted_phrase", activePhrase))
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(ink)
                     .fixedSize(horizontal: false, vertical: true)

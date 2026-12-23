@@ -1,5 +1,6 @@
 import XCTest
 import GlideCore
+import GlideTestSupport
 @testable import Glide
 
 /// What VoiceOver says about the hint's button follows the action, not its title. Offscreen, no Keychain.
@@ -19,13 +20,13 @@ final class SetupHintActionTests: XCTestCase {
         previousL10n = (L10n.currentSelection, L10n.currentLanguage)
         APIKeyStore.shared.usesKeychain = false
         suite = "app.glide.tests.setup-hint-\(UUID().uuidString)"
-        let settings = AppSettings(defaults: UserDefaults(suiteName: suite)!, preferredLanguages: ["en-US"])
+        let settings = AppSettings(defaults: InMemoryDefaults(suiteName: suite)!, preferredLanguages: ["en-US"])
         panel = CommandPanelController(settings: settings, offscreen: true)
     }
 
     override func tearDown() async throws {
         panel = nil
-        UserDefaults().removePersistentDomain(forName: suite)
+        InMemoryDefaults().removePersistentDomain(forName: suite)
         // The bridge sets both; other tests may have set only `L10n`, so that one goes last.
         // `.system` resolves to the language that was in effect, whatever this Mac prefers.
         AppLocalization.shared.setSelection(previousShared.selection, preferredLanguages: [previousShared.language.rawValue])

@@ -2,6 +2,7 @@ import AVFoundation
 import Combine
 import XCTest
 import GlideCore
+import GlideTestSupport
 @testable import Glide
 
 @MainActor
@@ -12,7 +13,7 @@ final class LocalSpeechModelTests: XCTestCase {
 
     override func setUp() async throws {
         suite = "app.glide.tests.asr-\(UUID())"
-        defaults = UserDefaults(suiteName: suite)!
+        defaults = InMemoryDefaults(suiteName: suite)!
         root = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
     }
 

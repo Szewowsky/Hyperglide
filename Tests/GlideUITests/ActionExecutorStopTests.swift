@@ -1,5 +1,6 @@
 import AppKit
 import GlideCore
+import GlideTestSupport
 import XCTest
 @testable import Glide
 
@@ -44,7 +45,7 @@ final class ActionExecutorStopTests: XCTestCase {
 
     func testInstantKeysRefuseAChangedRecipientBeforePosting() async throws {
         let suite = "app.glide.tests.instant-target-\(UUID())"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let defaults = try XCTUnwrap(InMemoryDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let settings = AppSettings(defaults: defaults)
         let executor = ActionExecutor(resolver: Screen(), overlay: Overlay(), settings: settings, prewarmLauncher: false)
@@ -71,7 +72,7 @@ final class ActionExecutorStopTests: XCTestCase {
 
     func testAnActionCancelledAsItIsAnnouncedNeverHappens() async throws {
         let suite = "app.glide.tests.stop-\(UUID())"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let defaults = try XCTUnwrap(InMemoryDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let overlay = Overlay()
         let screen = Screen()

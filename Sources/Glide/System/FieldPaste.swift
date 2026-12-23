@@ -46,12 +46,10 @@ enum FieldPasteError: LocalizedError, Equatable {
     /// `unknownT3` with the same paste said for T3 Code.
     static func t3Hint(for command: NoteCommand) -> FieldPasteError {
         guard case .paste(let position, let content, let scope) = command else { return .unknownPlace }
-        let noun = switch scope {
-        case .texts: "tekst"
-        case .images: "screen"
-        case .all: "wpis"
-        }
-        return .unknownT3("Wklej \(noun) \(position)\(content == .imageWithCaption ? " z opisem" : "") do T3 Code")
+        let phrase = content == .imageWithCaption
+            ? L10n.format("notes.phrase.paste_t3_caption", scope.spokenNoun, String(position))
+            : L10n.format("notes.phrase.paste_t3", scope.spokenNoun, String(position))
+        return .unknownT3(phrase)
     }
 }
 

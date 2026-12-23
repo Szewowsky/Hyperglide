@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 import XCTest
 import GlideCore
+import GlideTestSupport
 @testable import Glide
 
 /// The card under the orb: which pairs it offers, when a waiting level is applied and what it hands to the bar's
@@ -13,14 +14,14 @@ final class OrbModelCardTests: XCTestCase {
 
     override func tearDown() async throws {
         AppearanceStore.shared.set(AppearanceStyle())
-        for suite in suites { UserDefaults().removePersistentDomain(forName: suite) }
+        for suite in suites { InMemoryDefaults().removePersistentDomain(forName: suite) }
         suites = []
     }
 
     private func makeDefaults() -> UserDefaults {
         let suite = "app.glide.tests.orb-model-card-\(UUID().uuidString)"
         suites.append(suite)
-        return UserDefaults(suiteName: suite)!
+        return InMemoryDefaults(suiteName: suite)!
     }
 
     private func section(_ id: String, _ title: String, _ models: [String]) -> ModelMenuSection {

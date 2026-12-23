@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 import XCTest
 import GlideCore
+import GlideTestSupport
 @testable import Glide
 
 /// People see "Hyperglide" everywhere; identifiers, folders and settings keep the original name.
@@ -20,7 +21,7 @@ final class ProductNameOnScreenTests: XCTestCase {
 
     override func tearDown() {
         AccessibleTexts.enable(false)
-        for suite in suites { UserDefaults().removePersistentDomain(forName: suite) }
+        for suite in suites { InMemoryDefaults().removePersistentDomain(forName: suite) }
         suites = []
         super.tearDown()
     }
@@ -28,7 +29,7 @@ final class ProductNameOnScreenTests: XCTestCase {
     private func makeDefaults() -> UserDefaults {
         let suite = "app.glide.tests.product-name-\(UUID().uuidString)"
         suites.append(suite)
-        return UserDefaults(suiteName: suite)!
+        return InMemoryDefaults(suiteName: suite)!
     }
 
     private func assertNoOldName(_ texts: [String], _ place: String, file: StaticString = #filePath, line: UInt = #line) {

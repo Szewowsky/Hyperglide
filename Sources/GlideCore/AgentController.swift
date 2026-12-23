@@ -488,7 +488,8 @@ public final class AgentController: ActionExecutorDelegate {
         if allowInstant, settings().instantCommands {
             let parse = perf.begin(.instantParse)
             let actions = InstantCommands.actions(for: instruction, frontmostBundleID: frontmostBundleID(),
-                                                  frontIsSelf: frontmostIsSelf(), lastScroll: lastInstantScroll)
+                                                  frontIsSelf: frontmostIsSelf(), lastScroll: lastInstantScroll,
+                                                  tolerant: true)
             perf.end(parse)
             if let actions {
                 if actions.contains(where: { $0.effectDecision.isBlocked }) {

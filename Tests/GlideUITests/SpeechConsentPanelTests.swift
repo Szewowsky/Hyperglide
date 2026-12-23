@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import GlideTestSupport
 import XCTest
 @testable import GlideCore
 @testable import Glide
@@ -39,7 +40,7 @@ final class SpeechConsentPanelTests: XCTestCase {
 
     override func setUp() async throws {
         suite = "app.glide.tests.speech-consent-panel-\(UUID().uuidString)"
-        defaults = UserDefaults(suiteName: suite)!
+        defaults = InMemoryDefaults(suiteName: suite)!
         settings = AppSettings(defaults: defaults, preferredLanguages: ["en-US"])
         settings.cliInstallCheck = { _ in false }
         panel = makePanel(settings: settings)
@@ -53,7 +54,7 @@ final class SpeechConsentPanelTests: XCTestCase {
         settings = nil
         delegate = nil
         defaults = nil
-        UserDefaults().removePersistentDomain(forName: suite)
+        InMemoryDefaults().removePersistentDomain(forName: suite)
     }
 
     private func makePanel(settings: AppSettings) -> CommandPanelController {

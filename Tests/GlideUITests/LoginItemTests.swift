@@ -1,6 +1,7 @@
 import AppKit
 import Carbon
 import GlideCore
+import GlideTestSupport
 import SwiftUI
 import XCTest
 @testable import Glide
@@ -80,7 +81,7 @@ final class LoginItemTests: XCTestCase {
             with: NSNumber(value: false),
             with: "AXEnhancedUserInterface"
         )
-        for suite in suites { UserDefaults().removePersistentDomain(forName: suite) }
+        for suite in suites { InMemoryDefaults().removePersistentDomain(forName: suite) }
         suites = []
         super.tearDown()
     }
@@ -88,7 +89,7 @@ final class LoginItemTests: XCTestCase {
     private func makeDefaults() -> (suite: String, defaults: UserDefaults) {
         let suite = "app.glide.tests.login-item-\(UUID().uuidString)"
         suites.append(suite)
-        return (suite, UserDefaults(suiteName: suite)!)
+        return (suite, InMemoryDefaults(suiteName: suite)!)
     }
 
     private func makeSettingsWindow(

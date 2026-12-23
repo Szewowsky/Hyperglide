@@ -3,6 +3,7 @@ import Combine
 import os
 import XCTest
 import GlideCore
+import GlideTestSupport
 @testable import Glide
 
 /// The editor's model list and connection test belong to the account they were answered for (#11): Codex's account
@@ -51,7 +52,7 @@ final class ProviderAccountInvalidationTests: XCTestCase {
     private var suites: [String] = []
 
     override func tearDown() {
-        for suite in suites { UserDefaults().removePersistentDomain(forName: suite) }
+        for suite in suites { InMemoryDefaults().removePersistentDomain(forName: suite) }
         suites = []
         super.tearDown()
     }
@@ -59,7 +60,7 @@ final class ProviderAccountInvalidationTests: XCTestCase {
     private func makeRig(_ preset: ModelPreset, _ accounts: Accounts) -> Rig {
         let suite = "app.hyperglide.tests.account-invalidation.\(UUID().uuidString)"
         suites.append(suite)
-        let settings = AppSettings(defaults: UserDefaults(suiteName: suite)!, preferredLanguages: ["en-US"])
+        let settings = AppSettings(defaults: InMemoryDefaults(suiteName: suite)!, preferredLanguages: ["en-US"])
         let keys = APIKeyStore(storage: InMemoryAPIKeyStorage(), allowsEnvironment: false, environment: { [:] },
                                address: { [weak settings] in settings?.keyAddress(for: $0) })
         let lists = PendingLists(initialState: [])

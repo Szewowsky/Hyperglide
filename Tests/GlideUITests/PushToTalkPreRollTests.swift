@@ -1,5 +1,6 @@
 import AVFoundation
 import GlideCore
+import GlideTestSupport
 import Speech
 import XCTest
 @testable import Glide
@@ -831,7 +832,7 @@ private final class Rig {
         suite = "app.glide.tests.preroll-\(UUID())"
         folder = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let defaults = UserDefaults(suiteName: suite)!
+        let defaults = InMemoryDefaults(suiteName: suite)!
         profile(defaults)
         settings = AppSettings(defaults: defaults)
         settings.voiceLocale = "pl-PL"
@@ -895,7 +896,7 @@ private final class Rig {
         answerPrompts()
         speech.stop()
         settle()
-        UserDefaults.standard.removePersistentDomain(forName: suite)
+        InMemoryDefaults().removePersistentDomain(forName: suite)
         try? FileManager.default.removeItem(at: folder)
     }
 

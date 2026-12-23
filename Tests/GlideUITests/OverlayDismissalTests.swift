@@ -1,6 +1,7 @@
 import AppKit
 import XCTest
 import GlideCore
+import GlideTestSupport
 @testable import Glide
 
 @MainActor
@@ -11,7 +12,7 @@ final class OverlayDismissalTests: XCTestCase {
     override func setUp() {
         super.setUp()
         suiteName = "OverlayDismissalTests.\(UUID().uuidString)"
-        defaults = UserDefaults(suiteName: suiteName)
+        defaults = InMemoryDefaults(suiteName: suiteName)
         defaults.removePersistentDomain(forName: suiteName)
     }
 

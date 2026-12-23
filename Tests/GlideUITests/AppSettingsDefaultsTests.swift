@@ -1,6 +1,7 @@
 import Foundation
 import XCTest
 import GlideCore
+import GlideTestSupport
 @testable import Glide
 
 @MainActor
@@ -9,7 +10,7 @@ final class AppSettingsDefaultsTests: XCTestCase {
     private var tempDirs: [URL] = []
 
     override func tearDown() {
-        for suite in suites { UserDefaults().removePersistentDomain(forName: suite) }
+        for suite in suites { InMemoryDefaults().removePersistentDomain(forName: suite) }
         suites = []
         for dir in tempDirs { try? FileManager.default.removeItem(at: dir) }
         tempDirs = []
@@ -19,7 +20,7 @@ final class AppSettingsDefaultsTests: XCTestCase {
     private func makeDefaults() -> (suite: String, defaults: UserDefaults) {
         let suite = "app.hyperglide.tests.defaults.\(UUID().uuidString)"
         suites.append(suite)
-        return (suite, UserDefaults(suiteName: suite)!)
+        return (suite, InMemoryDefaults(suiteName: suite)!)
     }
 
     func testFreshDomainUsesNewDefaultsWithoutWritingToDefaults() {

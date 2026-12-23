@@ -3,6 +3,7 @@ import QuartzCore
 import SwiftUI
 import XCTest
 import GlideCore
+import GlideTestSupport
 @testable import Glide
 
 /// The "Appearance" section: every control saves its part of the look at once.
@@ -20,7 +21,7 @@ final class SettingsAppearanceTests: XCTestCase {
 
     override func tearDown() async throws {
         AccessibleTexts.enable(false)
-        for suite in suites { UserDefaults().removePersistentDomain(forName: suite) }
+        for suite in suites { InMemoryDefaults().removePersistentDomain(forName: suite) }
         AppearanceStore.shared.follow(AppSettings(defaults: nil))
         AppearanceStore.shared.set(AppearanceStyle())
         L10n.setSelection(.system)
@@ -29,7 +30,7 @@ final class SettingsAppearanceTests: XCTestCase {
     private func makeDefaults() -> UserDefaults {
         let suite = "app.glide.tests.settings-look-\(UUID().uuidString)"
         suites.append(suite)
-        return UserDefaults(suiteName: suite)!
+        return InMemoryDefaults(suiteName: suite)!
     }
 
     private func open(_ settings: AppSettings, size: NSSize) async throws -> (SettingsWindowController, NSWindow) {
@@ -67,11 +68,20 @@ final class SettingsAppearanceTests: XCTestCase {
         return found
     }
 
-    private func press(_ label: String, in window: NSWindow, line: UInt = #line) async throws {
+    private func press(_ label: String, in window: NSWindow, line: UInt = #line, until saved: (() -> Bool)? = nil) async throws {
         _ = AccessibleTexts.all(in: window) // The first read makes SwiftUI build the tree.
-        let element = try XCTUnwrap(elements(label, in: window).first, "no control named \(label)", line: line)
+        var control: NSObject?
+        try await eventually {
+            control = self.elements(label, in: window).first
+            return control != nil
+        }
+        let element = try XCTUnwrap(control, "no control named \(label)", line: line)
         _ = element.perform(NSSelectorFromString("accessibilityPerformPress"))
-        try await settle(window, milliseconds: 260) // A change of color is saved once it settles.
+        if let saved {
+            try await eventually(saved)
+            XCTAssertTrue(saved(), "control \(label) did not update the look", line: line)
+        }
+        window.contentView?.layoutSubtreeIfNeeded()
     }
 
     private func views<Kind: NSView>(_ kind: Kind.Type, in view: NSView?) -> [Kind] {
@@ -87,51 +97,39 @@ final class SettingsAppearanceTests: XCTestCase {
         defer { controller.forceCloseForTesting() }
 
         for preset in AppearanceStyle.Preset.allCases.reversed() where preset != .hyperglide {
-            try await press(AppearanceCopy.name(preset), in: window)
-            XCTAssertEqual(settings.appearance.preset, preset)
+            try await press(AppearanceCopy.name(preset), in: window) { settings.appearance.preset == preset }
         }
         settings.appearance.apply(.aurora)
         try await settle(window)
         XCTAssertTrue(elements("Przywróć zestaw", in: window).isEmpty)
 
         for palette in AppearanceStyle.Palette.allCases {
-            try await press(AppearanceCopy.name(palette), in: window)
-            XCTAssertEqual(settings.appearance.palette, palette)
+            try await press(AppearanceCopy.name(palette), in: window) { settings.appearance.palette == palette }
         }
         for orb in AppearanceStyle.Orb.allCases {
-            try await press(AppearanceCopy.name(orb), in: window)
-            XCTAssertEqual(settings.appearance.orb, orb)
+            try await press(AppearanceCopy.name(orb), in: window) { settings.appearance.orb == orb }
         }
         for shape in AppearanceStyle.OrbShape.allCases {
-            try await press(AppearanceCopy.name(shape), in: window)
-            XCTAssertEqual(settings.appearance.orbShape, shape)
+            try await press(AppearanceCopy.name(shape), in: window) { settings.appearance.orbShape == shape }
         }
         for line in AppearanceStyle.Line.allCases {
-            try await press(AppearanceCopy.name(line), in: window)
-            XCTAssertEqual(settings.appearance.line, line)
+            try await press(AppearanceCopy.name(line), in: window) { settings.appearance.line == line }
         }
         for weight in AppearanceStyle.Weight.allCases {
-            try await press(AppearanceCopy.name(weight), in: window)
-            XCTAssertEqual(settings.appearance.weight, weight)
+            try await press(AppearanceCopy.name(weight), in: window) { settings.appearance.weight == weight }
         }
         for motion in AppearanceStyle.Motion.allCases {
-            try await press(AppearanceCopy.name(motion), in: window)
-            XCTAssertEqual(settings.appearance.motion, motion)
+            try await press(AppearanceCopy.name(motion), in: window) { settings.appearance.motion == motion }
         }
-        try await press("Na tle", in: window)
-        XCTAssertTrue(settings.appearance.captionPlate)
-        try await press("Sam tekst", in: window)
-        XCTAssertFalse(settings.appearance.captionPlate)
-        try await press("Pokazuj kulkę", in: window)
-        XCTAssertFalse(settings.appearance.showsOrb)
-        try await press("Pokazuj kulkę", in: window)
-        XCTAssertTrue(settings.appearance.showsOrb)
+        try await press("Na tle", in: window) { settings.appearance.captionPlate }
+        try await press("Sam tekst", in: window) { !settings.appearance.captionPlate }
+        try await press("Pokazuj kulkę", in: window) { !settings.appearance.showsOrb }
+        try await press("Pokazuj kulkę", in: window) { settings.appearance.showsOrb }
 
         // The preset chosen before all this comes back, and the orb stays as chosen on its own.
         XCTAssertNil(settings.appearance.preset)
         XCTAssertTrue(AccessibleTexts.all(in: window).contains("Własny, na bazie: Aurora"))
-        try await press("Przywróć zestaw", in: window)
-        XCTAssertEqual(settings.appearance.preset, .aurora)
+        try await press("Przywróć zestaw", in: window) { settings.appearance.preset == .aurora }
         XCTAssertEqual(settings.appearance.orb, AppearanceStyle.Orb.allCases.last)
 
         XCTAssertEqual(AppSettings(defaults: defaults).appearance, settings.appearance, "saved at once")
@@ -148,14 +146,14 @@ final class SettingsAppearanceTests: XCTestCase {
         let slider = try XCTUnwrap(elements("Wielkość", in: window).first { $0.responds(to: increase) })
         let before = settings.appearance.orbSize
         _ = slider.perform(increase)
-        try await settle(window, milliseconds: 300)
+        try await eventually { settings.appearance.orbSize > before }
         XCTAssertGreaterThan(settings.appearance.orbSize, before)
         XCTAssertEqual(settings.appearance.orbSize, settings.appearance.orbSize.rounded(), "whole points")
 
         let well = try XCTUnwrap(views(NSColorWell.self, in: window.contentView).first)
         well.color = NSColor(srgbRed: 1, green: 0, blue: 0.5, alpha: 1)
         _ = well.sendAction(well.action, to: well.target)
-        try await settle(window, milliseconds: 300)
+        try await eventually { settings.appearance.customHex == "#ff0080" }
         XCTAssertEqual(settings.appearance.palette, .custom)
         XCTAssertEqual(settings.appearance.customHex, "#ff0080")
     }
@@ -234,11 +232,17 @@ final class SettingsAppearanceTests: XCTestCase {
             window.isReleasedWhenClosed = false
             window.alphaValue = 0
             window.contentView = host
+            let initial = OrbView.drawnFrames
             window.orderFrontRegardless()
             defer { window.close() }
-            try await settle(window, milliseconds: 300)
+            try await eventually { OrbView.drawnFrames > initial }
+            XCTAssertGreaterThan(OrbView.drawnFrames, initial)
             let before = OrbView.drawnFrames
-            try await settle(window, milliseconds: 400)
+            if isStill {
+                try await Task.sleep(for: .milliseconds(400))
+            } else {
+                try await eventually { OrbView.drawnFrames - before > 3 }
+            }
             return OrbView.drawnFrames - before
         }
         let still = try await frames(isStill: true)
@@ -336,11 +340,7 @@ final class SettingsAppearanceTests: XCTestCase {
         }
     }
 
-    /// Pictures for a visual check in `HG_RENDERS` (default `/private/tmp/hyperglide-appearance-renders`): two sizes and
-    /// languages, several looks, scrolled to the top and to the bottom.
-    func testRendersAtBothSizes() async throws {
-        let folder = URL(fileURLWithPath: ProcessInfo.processInfo.environment["HG_RENDERS"] ?? "/private/tmp/hyperglide-appearance-renders", isDirectory: true)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    func testLooksFitAtBothSizes() async throws {
         var custom = AppearanceStyle(preset: .notebook, customHex: "#ff6b29", captionPlate: true, orb: .wave, orbShape: .tile, orbSize: 64)
         custom.palette = .custom
         var hidden = AppearanceStyle(preset: .ink, showsOrb: false)
@@ -358,19 +358,9 @@ final class SettingsAppearanceTests: XCTestCase {
                 defer { controller.forceCloseForTesting() }
                 XCTAssertLessThanOrEqual(try XCTUnwrap(window.contentView).fittingSize.width, size.width, "\(look.name) fits")
                 if look.name == "custom" { try await press("Jasne tło", in: window) }
-                try await settle(window, milliseconds: 900)
-                let name = "\(look.name)-\(Int(size.width))"
-                XCTAssertTrue(controller.debugSnapshot(to: folder.appendingPathComponent("\(name)-top.png")).hasPrefix("window "))
                 let scroll = try XCTUnwrap(views(NSScrollView.self, in: window.contentView).first)
                 let document = try XCTUnwrap(scroll.documentView)
                 XCTAssertLessThanOrEqual(document.frame.width, scroll.contentView.bounds.width + 1, "nothing runs off the side")
-                for (step, share) in [("middle", 0.5), ("bottom", 1.0)] {
-                    let end = document.frame.height - scroll.contentView.bounds.height
-                    scroll.contentView.scroll(to: NSPoint(x: 0, y: end * share))
-                    scroll.reflectScrolledClipView(scroll.contentView)
-                    try await settle(window, milliseconds: 150)
-                    XCTAssertTrue(controller.debugSnapshot(to: folder.appendingPathComponent("\(name)-\(step).png")).hasPrefix("window "))
-                }
             }
         }
     }

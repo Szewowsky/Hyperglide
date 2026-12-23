@@ -1,4 +1,5 @@
 import AppKit
+import GlideTestSupport
 import XCTest
 @testable import GlideCore
 @testable import Glide
@@ -22,13 +23,9 @@ final class CommandBarComposerSnapshotTests: XCTestCase {
     }
 
     override func tearDown() {
-        UserDefaults().removePersistentDomain(forName: suite)
+        InMemoryDefaults().removePersistentDomain(forName: suite)
         NSApplication.shared.appearance = nil
         super.tearDown()
-    }
-
-    private func pause(_ seconds: Double = 0.6) async {
-        try? await Task.sleep(for: .seconds(seconds))
     }
 
     /// The content height, from the controller's snapshot description.
@@ -41,7 +38,7 @@ final class CommandBarComposerSnapshotTests: XCTestCase {
     func testHybridAnswersStayAboveControlsAndRevertInPlace() async throws {
         APIKeyStore.shared.usesKeychain = false
         suite = "app.glide.tests.hybrid-\(UUID().uuidString)"
-        let settings = AppSettings(defaults: UserDefaults(suiteName: suite)!)
+        let settings = AppSettings(defaults: InMemoryDefaults(suiteName: suite)!)
         settings.hybridBar = true
         settings.activateAI(model: "sonnet")
         settings.effort = "medium"
@@ -56,11 +53,8 @@ final class CommandBarComposerSnapshotTests: XCTestCase {
             if path == nil { try? FileManager.default.removeItem(at: folder) }
         }
         @discardableResult
-        func shot(_ name: String, wait: Double = 0.6) async throws -> CGFloat {
-            await pause(wait)
-            // Then the window's own geometry: the delayed shrink done and nothing laid out again (within pollBar's limit).
-            let settled = await pollBar { panel.debugLayoutSettled }
-            XCTAssertTrue(settled, "hybrid-\(name): the bar's frame did not settle before the shot")
+        func shot(_ name: String) async throws -> CGFloat {
+            await waitForBar("hybrid-\(name): frame did not settle") { panel.debugLayoutSettled }
             let url = folder.appendingPathComponent("hybrid-\(name).png")
             let info = panel.debugSnapshot(to: url)
             let image = try XCTUnwrap(NSImage(contentsOf: url), info)
@@ -92,13 +86,13 @@ final class CommandBarComposerSnapshotTests: XCTestCase {
         panel.setListening(true)
         panel.setLiveTranscript("A jak zostawić je na dłużej?")
         for level: Float in [0.2, 0.7, 0.4, 0.8] { panel.setVoiceLevel(level) }
-        let live = try await shot("voice", wait: 1.2)
+        let live = try await shot("voice")
         XCTAssertEqual(window.frame.midX, original.midX, accuracy: 1)
         XCTAssertEqual(window.frame.maxY, original.maxY, accuracy: 1)
         XCTAssertGreaterThan(live, answer + 30)
         XCTAssertLessThan(live, answer + 75)
         settings.hybridBar = false
-        let classic = try await shot("voice-classic", wait: 1.1)
+        let classic = try await shot("voice-classic")
         XCTAssertGreaterThan(classic, live)
         settings.hybridBar = true
         let restored = try await shot("voice-restored")
@@ -170,7 +164,7 @@ final class CommandBarComposerSnapshotTests: XCTestCase {
     func testComposerStatesRenderInLightAndDark() async throws {
         APIKeyStore.shared.usesKeychain = false
         suite = "app.glide.tests.composer-snap-\(UUID().uuidString)"
-        let settings = AppSettings(defaults: UserDefaults(suiteName: suite)!)
+        let settings = AppSettings(defaults: InMemoryDefaults(suiteName: suite)!)
         settings.hybridBar = false
         settings.activateAI(model: "sonnet")
         settings.effort = "medium"
@@ -186,7 +180,8 @@ final class CommandBarComposerSnapshotTests: XCTestCase {
         var heights: [String: CGFloat] = [:]
         for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", NSAppearance.Name.darkAqua)] {
             NSApplication.shared.appearance = NSAppearance(named: appearance)
-            func shot(_ state: String) {
+            func shot(_ state: String) async {
+                await waitForBar("\(state)-\(name): frame did not settle") { panel.debugLayoutSettled }
                 let url = (folder ?? scratch).appendingPathComponent("composer-\(state)-\(name).png")
                 let description = panel.debugSnapshot(to: url)
                 heights["\(state)-\(name)"] = height(description)
@@ -197,27 +192,22 @@ final class CommandBarComposerSnapshotTests: XCTestCase {
             panel.model.onSelectModel("sonnet")
             panel.show()
             panel.resignKeyFocus()
-            await pause()
-            shot("resting")
+            await shot("resting")
             panel.focusInput()
-            await pause()
-            shot("claude-empty")
+            await shot("claude-empty")
 
             panel.model.onSelectModel("codex/gpt-6.3-astra")
             panel.model.onSelectEffort("xhigh")
             panel.debugSetInput("Zaznacz strzałką miejsce, w którym zmieniam model.")
-            await pause()
-            shot("codex-draft")
+            await shot("codex-draft")
             panel.model.showsEffortDial = true
-            await pause()
-            shot("effort")
+            await shot("effort")
             panel.model.onEscape()
             XCTAssertFalse(panel.model.showsEffortDial)
             XCTAssertTrue(panel.model.canSend)
 
             panel.model.onSelectModel("openai/gpt-5.4-mini")
-            await pause()
-            shot("openai-no-level")
+            await shot("openai-no-level")
 
             panel.debugReset()
             panel.model.onSelectModel("sonnet")
@@ -225,16 +215,13 @@ final class CommandBarComposerSnapshotTests: XCTestCase {
             panel.agentPhaseChanged(.acting)
             panel.agentSaid("Kliknij Sonnet pod polem tekstowym. Z listy możesz wybrać Astrę.")
             panel.agentPhaseChanged(.idle)
-            await pause()
-            shot("reply")
+            await shot("reply")
             panel.setListening(true)
             panel.setLiveTranscript("A jak zmienię poziom rozumowania?")
             for level: Float in [0.2, 0.7, 0.4, 0.8] { panel.setVoiceLevel(level) }
-            await pause(1)
-            shot("followup")
+            await shot("followup")
             panel.setListening(true, pushToTalk: true)
-            await pause()
-            shot("ptt-reply")
+            await shot("ptt-reply")
             panel.setLiveTranscript(nil)
             panel.setListening(false)
             panel.agentTaskStarted("A jak zmienię poziom rozumowania?")
@@ -242,8 +229,7 @@ final class CommandBarComposerSnapshotTests: XCTestCase {
             panel.agentSaid("Kliknij Medium obok nazwy modelu i przesuń suwak.")
             panel.agentPhaseChanged(.idle)
             panel.focusInput()
-            await pause()
-            shot("conversation")
+            await shot("conversation")
 
             panel.debugReset()
             panel.focusInput()
@@ -252,25 +238,21 @@ final class CommandBarComposerSnapshotTests: XCTestCase {
             for level: Float in [0.12, 0.62, 0.67, 0.40, 0.85, 0.45, 0.95] {
                 panel.setVoiceLevel(level)
             }
-            await pause()
-            shot("listening")
+            await shot("listening")
             panel.setListening(true, pushToTalk: true)
-            await pause()
-            shot("ptt")
+            await shot("ptt")
             panel.setListening(false)
             panel.debugReset()
             panel.resignKeyFocus()
             panel.showClipResult("Astra: Na ekranie pojawiły się kody 7314 i 2059. W nagraniu słychać „fioletowa żyrafa” i kod 4826.", autoShown: false)
-            await pause()
-            shot("astra")
+            await shot("astra")
             panel.debugReset()
             panel.agentTaskStarted("Przedstaw szczegóły")
             panel.agentPhaseChanged(.acting)
             panel.agentSaid(String(repeating: "W ustawieniach głosu możesz zmienić mikrofon oraz długość pauzy. ", count: 40))
             panel.agentPhaseChanged(.idle)
             panel.setListening(true)
-            await pause()
-            shot("long-reply")
+            await shot("long-reply")
             panel.debugReset()
         }
         panel.hide()
@@ -426,7 +408,7 @@ final class CommandBarComposerSnapshotTests: XCTestCase {
                 let layout = hybrid ? "hybrid" : "classic"
                 let state = "\(code)-\(layout)"
                 let suiteName = "app.glide.tests.bar-model-check-\(UUID().uuidString)"
-                let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+                let defaults = try XCTUnwrap(InMemoryDefaults(suiteName: suiteName))
                 defaults.removePersistentDomain(forName: suiteName)
                 let settings = AppSettings(defaults: defaults, preferredLanguages: ["en-US"])
                 settings.interfaceLanguage = lang
@@ -485,7 +467,7 @@ final class CommandBarComposerSnapshotTests: XCTestCase {
                     settings.cancelModelSelection()
                     readiness.answerAll()
                     withExtendedLifetime(delegate) {}
-                    UserDefaults().removePersistentDomain(forName: suiteName)
+                    InMemoryDefaults().removePersistentDomain(forName: suiteName)
                 }
 
                 // A conversation with a short current entry and an older repair hint about the active model.
@@ -675,7 +657,7 @@ final class CommandBarComposerSnapshotTests: XCTestCase {
     /// accessibility tree of the offscreen bar (no menu opened, no keyboard); no PNG.
     func testErrorCardOffersTheServiceRepairOnlyForItsOwnError() async throws {
         let suiteName = "app.glide.tests.bar-error-repair-\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let defaults = try XCTUnwrap(InMemoryDefaults(suiteName: suiteName))
         defaults.removePersistentDomain(forName: suiteName)
         let settings = AppSettings(defaults: defaults, preferredLanguages: ["en-US"])
         settings.interfaceLanguage = .english
@@ -691,7 +673,7 @@ final class CommandBarComposerSnapshotTests: XCTestCase {
             panel.hide()
             AccessibleTexts.enable(false)
             AppLocalization.shared.resetToSystem()
-            UserDefaults().removePersistentDomain(forName: suiteName)
+            InMemoryDefaults().removePersistentDomain(forName: suiteName)
         }
         let language = settings.resolvedInterfaceLanguage
         let problem = CodexAccountDisplay.status(.signedOut).title

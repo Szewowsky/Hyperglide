@@ -1,6 +1,7 @@
 import AppKit
 import XCTest
 import GlideCore
+import GlideTestSupport
 @testable import Glide
 
 @MainActor
@@ -28,7 +29,7 @@ final class AnnotationLayoutTests: XCTestCase {
     func testRealCommandsBecomeOneCaptionedLayerWithoutUsingFieldValues() async throws {
         usePolishInterface()
         let suite = "app.glide.tests.drawings-\(UUID())"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let defaults = try XCTUnwrap(InMemoryDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let mode = GlideStudioMode(defaults: defaults)
         let overlay = OverlayController(studioMode: mode, offscreen: true)
@@ -78,7 +79,7 @@ final class AnnotationLayoutTests: XCTestCase {
     }
 
     func testNeighborLabelsStaySeparateThroughPresentationModeAndScreenRebuild() throws {
-        let mode = GlideStudioMode()
+        let mode = GlideStudioMode(defaults: InMemoryDefaults())
         let overlay = OverlayController(studioMode: mode, offscreen: true)
         let a = CGRect(x: 320, y: 235, width: 42, height: 36)
         let left = overlay.showAnnotation(.init(kind: .circle, rect: a, points: [], label: "Ustawienia dźwięku", color: nil))
@@ -118,7 +119,7 @@ final class AnnotationLayoutTests: XCTestCase {
     }
 
     func testStepNumbersFollowTargetOrderNotRedrawsNotesOrStudioToggles() throws {
-        let mode = GlideStudioMode()
+        let mode = GlideStudioMode(defaults: InMemoryDefaults())
         let overlay = OverlayController(studioMode: mode, offscreen: true)
         func add(_ x: CGFloat, _ name: String, kind: Annotation.Kind = .box) -> UUID {
             overlay.showAnnotation(.init(kind: kind, rect: CGRect(x: x, y: 200, width: 70, height: 24),

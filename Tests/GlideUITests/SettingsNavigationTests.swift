@@ -1,6 +1,7 @@
 import AppKit
 import XCTest
 import GlideCore
+import GlideTestSupport
 @testable import Glide
 
 @MainActor
@@ -26,7 +27,7 @@ final class SettingsNavigationTests: XCTestCase {
     }
 
     override func tearDown() {
-        for suite in suites { UserDefaults().removePersistentDomain(forName: suite) }
+        for suite in suites { InMemoryDefaults().removePersistentDomain(forName: suite) }
         suites = []
         L10n.setSelection(.system)
         super.tearDown()
@@ -35,7 +36,7 @@ final class SettingsNavigationTests: XCTestCase {
     private func makeSettings() -> AppSettings {
         let suite = "app.glide.tests.settings-nav-\(UUID().uuidString)"
         suites.append(suite)
-        return AppSettings(defaults: UserDefaults(suiteName: suite)!, preferredLanguages: ["en-US"])
+        return AppSettings(defaults: InMemoryDefaults(suiteName: suite)!, preferredLanguages: ["en-US"])
     }
 
     func testSectionsExposeConsistentMetadataAndKeyboardNavigation() {

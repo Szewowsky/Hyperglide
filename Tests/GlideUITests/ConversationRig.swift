@@ -1,5 +1,6 @@
 import AVFoundation
 import GlideCore
+import GlideTestSupport
 import XCTest
 @testable import Glide
 
@@ -119,7 +120,7 @@ final class ConversationRig {
         suite = "app.glide.tests.conversation-\(UUID())"
         folder = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        settings = AppSettings(defaults: UserDefaults(suiteName: suite)!)
+        settings = AppSettings(defaults: InMemoryDefaults(suiteName: suite)!)
         if appleSpeech != .undecided { settings.setAppleSpeechConsent(appleSpeech) }
         settings.voiceLocale = "pl-PL"
         settings.voiceAccuracy = .parakeetV3
@@ -244,7 +245,7 @@ final class ConversationRig {
         speech.stop()
         clock.finish()
         await drain()
-        UserDefaults.standard.removePersistentDomain(forName: suite)
+        InMemoryDefaults().removePersistentDomain(forName: suite)
         try? FileManager.default.removeItem(at: folder)
     }
 

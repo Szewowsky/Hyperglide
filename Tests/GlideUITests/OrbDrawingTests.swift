@@ -4,8 +4,7 @@ import XCTest
 @testable import GlideCore
 @testable import Glide
 
-/// The orb at rest costs nothing, and every orb, shape and size stays inside its room. Pictures are written only when
-/// GLIDE_ORB_SNAPSHOTS names a folder.
+/// The orb at rest costs nothing, and every orb, shape and size stays inside its room.
 @MainActor
 final class OrbDrawingTests: XCTestCase {
     private typealias Orb = AppearanceStyle.Orb
@@ -212,98 +211,18 @@ final class OrbDrawingTests: XCTestCase {
         }
     }
 
-    // MARK: Contact sheets
-
     private struct Still: View {
         var pose: OrbPose
         var style: AppearanceStyle
         var size: CGFloat
-        var onDark = true
 
         var body: some View {
             let side = size + 2 * OrbDrawing.margin(size: size)
             Canvas { context, area in
-                OrbDrawing(pose: pose, colors: style.colors, shape: style.orbShape, size: size, onDark: onDark)
+                OrbDrawing(pose: pose, colors: style.colors, shape: style.orbShape, size: size, onDark: true)
                     .draw(in: context, center: CGPoint(x: area.width / 2, y: area.height / 2))
             }
             .frame(width: side, height: side)
-        }
-    }
-
-    private func save(_ name: String, onDark: Bool, scale: CGFloat = 2, _ rows: [[Still]]) throws {
-        guard let folder = ProcessInfo.processInfo.environment["GLIDE_ORB_SNAPSHOTS"], !folder.isEmpty else { return }
-        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
-        let sheet = VStack(alignment: .leading, spacing: 0) {
-            ForEach(rows.indices, id: \.self) { row in
-                HStack(spacing: 0) { ForEach(rows[row].indices, id: \.self) { rows[row][$0] } }
-            }
-        }
-        .padding(8)
-        .background(onDark ? Color(HexColor(0x15171f)) : Color(HexColor(0xf1f2f5)))
-        let renderer = ImageRenderer(content: sheet)
-        renderer.scale = scale
-        let image = try XCTUnwrap(renderer.cgImage)
-        let data = try XCTUnwrap(NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]))
-        try data.write(to: URL(fileURLWithPath: folder).appendingPathComponent(name + (onDark ? "-dark" : "-light") + ".png"))
-    }
-
-    private func settled(_ orb: Orb, _ state: OrbState) -> OrbPose { OrbMotion(orb: orb, state: state).pose }
-
-    func testContactSheets() throws {
-        for onDark in [true, false] {
-            func still(_ style: AppearanceStyle, _ state: OrbState, _ size: CGFloat) -> Still {
-                Still(pose: settled(style.orb, state), style: style, size: size, onDark: onDark)
-            }
-            try save("states", onDark: onDark, Orb.allCases.map { orb in states.map { still(AppearanceStyle(orb: orb), $0, 44) } })
-            try save("palettes", onDark: onDark, [Array(AppearanceStyle.Palette.allCases.prefix(4)), Array(AppearanceStyle.Palette.allCases.dropFirst(4).prefix(4))].map { palettes in
-                palettes.flatMap { palette in
-                    var style = AppearanceStyle()
-                    style.palette = palette
-                    return [still(style, .idle, 52), still(style, .listening(level: 0.7), 52)]
-                }
-            })
-            try save("shapes", onDark: onDark, Shape.allCases.map { shape in
-                Orb.allCases.flatMap { orb in [OrbState.idle, .listening(level: 0.6), .failed].map { still(AppearanceStyle(orb: orb, orbShape: shape), $0, 44) } }
-            })
-            try save("sizes", onDark: onDark, [28, 36, 44, 64].map { size in
-                [OrbState.idle, .listening(level: 0.7), .thinking, .asking, .done, .failed].map { still(AppearanceStyle(), $0, size) }
-            })
-        }
-    }
-
-    /// Large, to see how the ribbons bend at the ends of the hump's way.
-    func testCloseUps() throws {
-        for orb in Orb.allCases {
-            var rows: [[Still]] = []
-            for state in [OrbState.thinking, .listening(level: 1), .answering, .done] {
-                var motion = OrbMotion(orb: orb, state: .idle)
-                motion.change(to: state)
-                rows.append((0..<7).map { _ in
-                    for _ in 0..<18 { motion.step(1.0 / 60) }
-                    return Still(pose: motion.pose, style: AppearanceStyle(orb: orb), size: 44)
-                })
-            }
-            try save("closeup-\(orb)", onDark: true, scale: 4, rows)
-        }
-    }
-
-    func testMotionStrips() throws {
-        let story: [(OrbState, Double)] = [(.listening(level: 0.8), 0.7), (.thinking, 1.6), (.answering, 0.6), (.done, 0.7)]
-        for orb in [Orb.buddy, .wave, .drop, .clasp, .frame] {
-            var motion = OrbMotion(orb: orb, state: .idle)
-            var rows: [[Still]] = []
-            for (state, seconds) in story {
-                motion.change(to: state)
-                var row = [Still(pose: motion.pose, style: AppearanceStyle(orb: orb), size: 44)]
-                for step in 1...Int(seconds * 60) {
-                    motion.step(1.0 / 60)
-                    let every = max(1, Int(seconds * 60) / 9)
-                    // The first moments tell the most.
-                    if row.count < 10, step <= 12 ? step % 3 == 0 : step % every == 0 { row.append(Still(pose: motion.pose, style: AppearanceStyle(orb: orb), size: 44)) }
-                }
-                rows.append(row)
-            }
-            try save("motion-\(orb)", onDark: true, rows)
         }
     }
 }

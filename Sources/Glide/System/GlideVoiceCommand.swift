@@ -1,7 +1,8 @@
 import Foundation
 import GlideCore
 
-/// Short, anchored Polish voice commands handled directly by Glide without invoking the AI model.
+/// Short, anchored Polish voice commands handled directly by Glide without invoking the AI model. `EnglishCommand` knows
+/// the same ones in English.
 ///
 /// Matches exact command phrases (tolerating Polish STT capitalization, punctuation, diacritics,
 /// declensions, and common phonetic mishearings like "te trzy kod" / "T trzy Code"), respects
@@ -251,7 +252,7 @@ enum GlideVoiceCommand: Equatable, Sendable {
 
     // MARK: - Simple Commands
 
-    private static let hideBarPhrases: Set<String> = [
+    static let hideBarPhrases: Set<String> = [
         "ukryj pasek",
         "ukryj pasek hyperglide",
         "schowaj pasek",
@@ -260,7 +261,7 @@ enum GlideVoiceCommand: Equatable, Sendable {
         "zwin pasek hyperglide",
     ]
 
-    private static let clearDrawingsPhrases: Set<String> = [
+    static let clearDrawingsPhrases: Set<String> = [
         "wyczysc adnotacje",
         "wyczysc adnotacje hyperglide",
         "usun adnotacje",
@@ -271,7 +272,7 @@ enum GlideVoiceCommand: Equatable, Sendable {
         "wyczysc rysunki hyperglide",
     ]
 
-    private static let conversationPhrases: [String: Bool] = {
+    static let conversationPhrases: [String: Bool] = {
         var phrases: [String: Bool] = [:]
         for (verb, on) in ["wlacz": true, "rozpocznij": true, "wylacz": false, "zakoncz": false] {
             phrases["\(verb) rozmowe"] = on
@@ -287,7 +288,7 @@ enum GlideVoiceCommand: Equatable, Sendable {
         return slice.joined(separator: " ")
     }
 
-    private static let newConversationPhrases: Set<String> = {
+    static let newConversationPhrases: Set<String> = {
         var phrases: Set<String> = []
         let nameSuffixes = ["", " \(ProductName.spoken)", " z \(ProductName.spoken)"]
 
@@ -399,7 +400,7 @@ enum GlideVoiceCommand: Equatable, Sendable {
         "codex astra", "codex astre",
     ]
 
-    private static let exactModelTargets: [String: String] = {
+    static let exactModelTargets: [String: String] = {
         var map: [String: String] = [:]
 
         for base in astra63Bases {
@@ -620,7 +621,7 @@ enum GlideVoiceCommand: Equatable, Sendable {
     private static let shelfImageTokenRegex = #"^(?:screen(?:a|shot|shota)?|skrin(?:a)?|zrzut|obraz(?:ek)?|zdjecie|grafike)$"#
     private static let shelfAnyNumberedNounPattern = #"\b(?:screen(?:a|u|shot|shota)?|skrin(?:a)?|zrzut(?:u)?(?: ekranu)?|obraz(?:ek|ka)?|zdjeci[ea]|grafik[ei]|wpis(?:u)?|tekst(?:u)?)\b"#
 
-    private static func hasPayloadContent(_ text: String) -> Bool {
+    static func hasPayloadContent(_ text: String) -> Bool {
         text.contains { $0.isLetter || $0.isNumber }
     }
 
@@ -936,7 +937,7 @@ enum GlideVoiceCommand: Equatable, Sendable {
         text.unicodeScalars.contains { $0.properties.isQuotationMark || $0 == "`" }
     }
 
-    private static func hasNegativeShelfNumber(_ text: String) -> Bool {
+    static func hasNegativeShelfNumber(_ text: String) -> Bool {
         text.range(of: #"[\p{Pd}−﹣－]\s*\d"#, options: .regularExpression) != nil
     }
 

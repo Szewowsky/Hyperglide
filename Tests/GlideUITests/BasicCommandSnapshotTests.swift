@@ -1,5 +1,6 @@
 import AppKit
 import GlideCore
+import GlideTestSupport
 import SwiftUI
 import XCTest
 @testable import Glide
@@ -16,7 +17,7 @@ final class BasicCommandSnapshotTests: XCTestCase {
 
     override func tearDown() {
         for suite in suites {
-            UserDefaults().removePersistentDomain(forName: suite)
+            InMemoryDefaults().removePersistentDomain(forName: suite)
         }
         suites = []
         AccessibleTexts.enable(false)
@@ -74,7 +75,7 @@ final class BasicCommandSnapshotTests: XCTestCase {
         for (lang, code) in [(InterfaceLanguage.polish, "pl"), (InterfaceLanguage.english, "en")] {
             let suite = "app.glide.tests.basic-commands-ui-\(code)-\(UUID().uuidString)"
             suites.append(suite)
-            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite), code)
+            let defaults = try XCTUnwrap(InMemoryDefaults(suiteName: suite), code)
             defaults.removePersistentDomain(forName: suite)
 
             let settings = AppSettings(defaults: defaults, preferredLanguages: ["en-US"])
@@ -154,6 +155,32 @@ final class BasicCommandSnapshotTests: XCTestCase {
         }
     }
 
+    /// One open sheet follows the interface language. Exports it untouched as `commands-(pl|en).png`.
+    func testOpenSheetFollowsTheInterfaceLanguage() async throws {
+        let previews = try previewFolder()
+        NSApplication.shared.appearance = NSAppearance(named: .darkAqua)
+        AccessibleTexts.enable(true)
+        let suite = "app.glide.tests.basic-commands-language-\(UUID().uuidString)"
+        suites.append(suite)
+        let settings = AppSettings(defaults: try XCTUnwrap(InMemoryDefaults(suiteName: suite)), preferredLanguages: ["en-US"])
+        settings.interfaceLanguage = .polish
+        let window = makeOffscreenWindow(view: SettingsCommandsSectionView(settings: settings), size: NSSize(width: 860, height: 2_500))
+        defer { window.close() }
+        for (language, code) in [(InterfaceLanguage.polish, "pl"), (.english, "en")] {
+            settings.interfaceLanguage = language
+            _ = AccessibleTexts.all(in: window)
+            try await Task.sleep(for: .milliseconds(80))
+            window.contentView?.layoutSubtreeIfNeeded()
+            let texts = AccessibleTexts.all(in: window)
+            for entry in SettingsCommandCatalog.allEntries {
+                XCTAssertTrue(texts.contains(entry.phrase), "\(code): \(entry.phrase) missing")
+                let other = language == .polish ? entry.english : entry.polish
+                XCTAssertFalse(texts.contains(other.phrase), "\(code): \(other.phrase) leaked")
+            }
+            try exportPreview("commands-\(code)", from: window, to: previews)
+        }
+    }
+
     /// The model commands turned off, first alone and then with their phrase given to a shortcut: the switch, the state
     /// and the conflict are said in words, and what stops a recording has no switch.
     func testDisabledCommandAndConflictExposeLocalizedStateInPolishAndEnglish() async throws {
@@ -166,7 +193,7 @@ final class BasicCommandSnapshotTests: XCTestCase {
         for (lang, code) in [(InterfaceLanguage.polish, "pl"), (InterfaceLanguage.english, "en")] {
             let suite = "app.glide.tests.basic-commands-off-\(code)-\(UUID().uuidString)"
             suites.append(suite)
-            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite), code)
+            let defaults = try XCTUnwrap(InMemoryDefaults(suiteName: suite), code)
             defaults.removePersistentDomain(forName: suite)
             let settings = AppSettings(defaults: defaults, preferredLanguages: ["en-US"])
             settings.interfaceLanguage = lang

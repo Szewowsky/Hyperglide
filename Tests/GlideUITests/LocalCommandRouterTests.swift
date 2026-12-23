@@ -1,5 +1,6 @@
 import AppKit
 import GlideCore
+import GlideTestSupport
 import XCTest
 @testable import Glide
 
@@ -32,7 +33,7 @@ final class LocalCommandRouterTests: XCTestCase {
 
     override func setUp() async throws {
         suite = "app.glide.tests.localcommand.\(UUID().uuidString)"
-        defaults = UserDefaults(suiteName: suite)!
+        defaults = InMemoryDefaults(suiteName: suite)!
         settings = AppSettings(defaults: defaults, preferredLanguages: ["pl-PL"])
         settings.activateAI(model: "sonnet")
         events = []
@@ -898,6 +899,26 @@ final class LocalCommandRouterTests: XCTestCase {
         answer(true)
         await finish()
         XCTAssertEqual(events, ["confirm"], "stopped: neither a recording nor a marker")
+    }
+
+    /// Written as it sounds, a command asks the same question as spelled right, and a no runs nothing.
+    func testCommandWrittenAsItSoundsAsksTheSameQuestion() async {
+        settings.confirmEveryChange = true
+        for (proper, heard) in [("Rozpocznij nagrywanie", "Rospocznij nagrywanie"), ("Otwórz T3 Code", "Otfusz T3 Code"),
+                                ("Wstrzymaj nagrywanie", "Fstszymaj nagrywanie"),
+                                ("Wznów nagrywanie", "Wznuf nagrywanie")] {
+            prompts = []
+            for text in [proper, heard] {
+                XCTAssertTrue(router.handle(text, agentBusy: false), text)
+                await waitForPrompt()
+                answer(false)
+                await finish()
+            }
+            XCTAssertEqual(prompts.count, 2, heard)
+            XCTAssertEqual(prompts.first, prompts.last, heard)
+        }
+        XCTAssertTrue(events.allSatisfy { $0 == "confirm" })
+        XCTAssertTrue(t3Drafts.isEmpty)
     }
 
     /// The phrase of a command that is off, given to T3 Code: “ask before every change” holds for the new command.

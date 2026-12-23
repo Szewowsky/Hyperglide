@@ -1,6 +1,7 @@
 import AppKit
 import XCTest
 import GlideCore
+import GlideTestSupport
 @testable import Glide
 
 /// The composer: field over a toolbar with model and level pills, microphone and send. Driven through the
@@ -377,7 +378,7 @@ final class CommandBarComposerTests: XCTestCase {
     private func makePanel(model: String, hybridBar: Bool = false) -> (CommandPanelController, Delegate) {
         APIKeyStore.shared.usesKeychain = false
         suite = "app.glide.tests.composer-\(UUID().uuidString)"
-        settings = AppSettings(defaults: UserDefaults(suiteName: suite)!, preferredLanguages: ["en-US"])
+        settings = AppSettings(defaults: InMemoryDefaults(suiteName: suite)!, preferredLanguages: ["en-US"])
         settings.hybridBar = hybridBar
         settings.activateAI(model: model)
         settings.effort = "medium"
@@ -389,7 +390,7 @@ final class CommandBarComposerTests: XCTestCase {
     }
 
     override func tearDown() {
-        UserDefaults().removePersistentDomain(forName: suite)
+        InMemoryDefaults().removePersistentDomain(forName: suite)
         settings = nil
         delegate = nil
         L10n.setSelection(.system)

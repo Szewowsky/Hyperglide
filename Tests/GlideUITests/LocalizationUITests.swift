@@ -1,5 +1,6 @@
 import AppKit
 import GlideCore
+import GlideTestSupport
 import SwiftUI
 import XCTest
 @testable import Glide
@@ -10,7 +11,7 @@ final class LocalizationUITests: XCTestCase {
 
     override func tearDown() {
         for suite in suites {
-            UserDefaults().removePersistentDomain(forName: suite)
+            InMemoryDefaults().removePersistentDomain(forName: suite)
         }
         suites = []
         L10n.setSelection(.system)
@@ -20,7 +21,7 @@ final class LocalizationUITests: XCTestCase {
     private func makeDefaults() -> UserDefaults {
         let suite = "app.hyperglide.tests.localization.\(UUID().uuidString)"
         suites.append(suite)
-        return UserDefaults(suiteName: suite)!
+        return InMemoryDefaults(suiteName: suite)!
     }
 
     func testInterfaceLanguagePersistsAndLeavesSpeechCommandsAndPromptsUntouched() {

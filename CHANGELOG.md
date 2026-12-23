@@ -6,6 +6,21 @@ All notable changes to Hyperglide, and to Glide before the fork took its own nam
 
 This version is being delivered as a series of Preview builds for testing.
 
+### Preview 8 - 2026-12-23 (build 33)
+
+#### Added
+
+- **Updates in the app:** Hyperglide checks GitHub for a new version when it starts and once a day, and says so in a small window and in its menu. **Download** gets it, **Restart** installs it. Before anything is replaced, the file's checksum, its signature, Apple's notarization and the version are checked; if something is wrong, you keep your current version. The window waits until a task, listening, a recording, a clip or a question is over, and a restart never drops an unsent draft or an unsaved key. **Settings → Behavior → Updates** has a switch for the automatic check and **Check Now**. Preview 7.1 and older have to be updated by hand once.
+- **English voice commands:** Local commands now work in English as well as Polish. **Settings → Commands**, its phrase test, help and hints follow the interface language right away, and both languages are always recognized. Your own phrases, changed phrases and turned-off commands stay as they were. Turning a command off, or changing its phrase, applies to both languages.
+
+#### Fixed
+
+- **Commands heard in Cyrillic:** With the Parakeet speech model, short commands like “Pokaż półkę” or “Show the Shelf” could come out in Cyrillic and do nothing. Hyperglide now tells the model which language you chose in **Settings → Voice**.
+- **Polish commands written the way they sound:** A command now also works when speech recognition spells its words by ear, such as “pokasz pułkę” for “Pokaż półkę”. Notes, dictated text and app names stay exactly as they were heard.
+- **Keys in an open terminal menu:** While a menu is open in a terminal, Hyperglide presses neither Space nor Return, which could choose **Paste** there.
+- **Terminals that say nothing about themselves:** A terminal in the background, or under the icon being dragged, is now recognized by its window. Where nobody can tell whose window it is, nothing is dropped and the middle button isn't pressed.
+- **Questions before a field is replaced:** When the model asks for your OK, the question now comes before Hyperglide replaces a field's text, and the text goes only into the field you were asked about.
+
 ### Preview 7.1 - 2026-12-23 (build 30)
 
 #### Fixed

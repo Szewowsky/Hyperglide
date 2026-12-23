@@ -1,5 +1,6 @@
 import AppKit
 import GlideCore
+import GlideTestSupport
 import XCTest
 @testable import Glide
 
@@ -14,7 +15,7 @@ final class LicensesTests: XCTestCase {
     }
 
     override func tearDown() {
-        for suite in suites { UserDefaults().removePersistentDomain(forName: suite) }
+        for suite in suites { InMemoryDefaults().removePersistentDomain(forName: suite) }
         suites = []
         for dir in tempDirs { try? FileManager.default.removeItem(at: dir) }
         tempDirs = []
@@ -24,7 +25,7 @@ final class LicensesTests: XCTestCase {
     private func makeDefaults() -> UserDefaults {
         let suite = "app.glide.tests.licenses-\(UUID().uuidString)"
         suites.append(suite)
-        return UserDefaults(suiteName: suite)!
+        return InMemoryDefaults(suiteName: suite)!
     }
 
     private func makeTempBundle(withFiles: Bool) throws -> Bundle {

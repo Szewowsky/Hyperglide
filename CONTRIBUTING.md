@@ -132,5 +132,11 @@ Release packaging requires an Apple Silicon Mac (Xcode 26+ / Swift 6.2+), a vali
    ```
 
 4. Tag the release commit (`git tag vX.Y.Z`) and upload the notarized `Hyperglide-<version>-arm64.dmg` and its SHA-256 checksum to the repository's **Releases** tab.
+5. Tell installed copies about it: download the DMG from the release, compare its SHA-256, then write `updates/preview.json` and push it to `main` last. The script reads version and build from the DMG, refuses one that isn't notarized or whose build isn't greater than the current file's, and sends nothing (options at the top of the file):
+
+   ```sh
+   python3 scripts/update_manifest.py <the DMG> --name "0.6.0 Preview 8" --url <DMG address> --release-url <release page> \
+       --pl "..." --pl "..." --en "..." --en "..."
+   ```
 
 The OpenRouter preset sends `HTTP-Referer: https://github.com/Szewowsky/hyperglide` and `X-Title: Hyperglide` (`Sources/GlideCore/HTTPModelConfig.swift`, asserted in `HTTPModelOpenAITests.swift`). If the repository lives at another URL, change the header and its tests to match before a release.

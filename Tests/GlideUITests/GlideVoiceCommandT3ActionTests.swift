@@ -439,7 +439,7 @@ final class GlideVoiceCommandT3ActionTests: XCTestCase {
         )
         XCTAssertEqual(
             NoteError.missingCaption.errorDescription,
-            "This image has no caption. Add one on the Shelf or repeat the command without “z opisem”."
+            "This image has no caption. Add one on the Shelf or repeat the command without “with its caption”."
         )
     }
 

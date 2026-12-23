@@ -12,9 +12,46 @@ enum LocalCommand: Equatable, Sendable {
     case help, settings
 
     /// The local command `text` is, or nil for free-form text meant for the agent. `strict` leaves out what is recognized
-    /// only by correcting a misheard paste or refusing an incomplete one: the user may give such a phrase a meaning of
-    /// their own (`CommandAlias`), and that one wins.
-    static func recognize(_ text: String, strict: Bool = false) -> LocalCommand? {
+    /// only by correcting a mishearing or refusing an incomplete paste: the user may give such a phrase a meaning of
+    /// their own (`CommandAlias`), and that one wins. Both languages count, whatever the interface language; `english` off
+    /// leaves the Polish commands alone.
+    static func recognize(_ text: String, strict: Bool = false, english: Bool = true) -> LocalCommand? {
+        let written = recognizeAsWritten(text, strict: strict, english: english)
+        guard !strict, written.map(\.isUnclear) ?? true else { return written }
+        return recognizeAsHeard(text.trimmingCharacters(in: .whitespacesAndNewlines)) ?? written
+    }
+
+    /// A Polish command whose words are written as they sound (`HeardSpelling`), the same one as spelled right. Never a
+    /// hint: an unclear sentence stays where it was. The dictated words come from `text`, not from the corrected copy.
+    private static func recognizeAsHeard(_ text: String) -> LocalCommand? {
+        guard let corrected = HeardSpelling.corrected(text),
+              let command = recognizeAsWritten(corrected, strict: false, english: false), !command.isUnclear else { return nil }
+        let dictation: String
+        switch command {
+        case .glide(.draftT3(let words)), .glide(.note(.save(_, let words))): dictation = words
+        default: dictation = ""
+        }
+        guard !dictation.isEmpty else { return HeardSpelling.isPlain(text) ? command : nil }
+
+        // Both texts have the same words between the same separators, so the dictation is found by counting them.
+        guard corrected.hasSuffix(dictation) else { return nil }
+        let start = corrected.index(corrected.endIndex, offsetBy: -dictation.count)
+        let dictated = GlideVoiceCommand.tokenize(corrected).filter { $0.range.lowerBound >= start }
+        let lead = corrected.distance(from: start, to: dictated.first?.range.lowerBound ?? corrected.endIndex)
+        let first = GlideVoiceCommand.tokenize(text).suffix(dictated.count).first?.range.lowerBound ?? text.endIndex
+        let own = text[text.index(first, offsetBy: -lead)...]
+        // A command broken by a full stop or a colon has the dictation already in it (“Fpisz w T3. Kot śpi.”).
+        let order = text[..<own.startIndex].trimmingCharacters(in: CharacterSet(charactersIn: " :.,-–—\n"))
+        guard HeardSpelling.isPlain(order), !order.contains(where: { ".:;!\n".contains($0) }),
+              own.first != "?", own.first != "？" else { return nil }
+        switch command {
+        case .glide(.draftT3): return .glide(.draftT3(String(own)))
+        case .glide(.note(.save(let kind, _))): return .glide(.note(.save(kind, String(own))))
+        default: return nil
+        }
+    }
+
+    private static func recognizeAsWritten(_ text: String, strict: Bool, english: Bool) -> LocalCommand? {
         let phrase = ProductName.canonicalized(ScreenStudioCommand.normalizedWords(text)).joined(separator: " ")
         if helpPhrases.contains(phrase) { return .help }
         if ["ustawienia hyperglide", "otworz ustawienia hyperglide", "pokaz ustawienia hyperglide"].contains(phrase) {
@@ -22,7 +59,7 @@ enum LocalCommand: Equatable, Sendable {
         }
         if let command = GlideVoiceCommand.parse(text, tolerant: !strict) { return .glide(command) }
         if let command = ScreenStudioCommand.parse(text) { return .screenStudio(command) }
-        return nil
+        return english ? EnglishCommand.parse(text, tolerant: !strict) : nil
     }
 
     /// See `NoteCommand.withDestination`.
@@ -39,6 +76,11 @@ enum LocalCommand: Equatable, Sendable {
         }
     }
 
+    /// Refused with a hint instead of run.
+    private var isUnclear: Bool {
+        isShelfPasteHint || self == .glide(.clarifyNote) || self == .glide(.clarifyShelfTransfer)
+    }
+
     /// A choice of model or of its reasoning level. `AppDelegate` asks this of the expanded text before it ends a clip
     /// (`supersedeAstraClip`): such a command meets the clip still running, and the one activation rule refuses it,
     /// instead of ending the clip first.
@@ -52,7 +94,7 @@ enum LocalCommand: Equatable, Sendable {
     /// `recognize(text)?.changesModelOrEffort`, for the already expanded text (aliases included).
     static func changesModelOrEffort(_ text: String) -> Bool { recognize(text)?.changesModelOrEffort ?? false }
 
-    private static let helpPhrases: Set<String> = [
+    static let helpPhrases: Set<String> = [
         "pokaz komendy", "pokaz polecenia", "pokaz komendy glosowe", "pokaz polecenia glosowe",
         "pomoc glosowa", "komendy glosowe", "polecenia glosowe", "lista komend", "jakie sa komendy",
     ]
@@ -389,7 +431,8 @@ final class LocalCommandRouter {
     private func isInstantCommand(_ text: String) -> Bool {
         let now = Date()
         return settings.instantCommands && InstantCommands.actions(for: text, frontmostBundleID: "com.apple.Safari",
-                                                                   lastScroll: (at: now, dy: 1), now: now) != nil
+                                                                   lastScroll: (at: now, dy: 1), now: now,
+                                                                   tolerant: true) != nil
     }
 
     /// Asks the model which Shelf command `text` means, when every condition of D1 holds. False when one doesn't: nothing
@@ -884,18 +927,15 @@ final class LocalCommandRouter {
         /// The short form pastes into the current draft, so a command for a new thread gets the full one.
         static func shelfPasteHelp(scope: NoteCommand.PositionScope?, position: Int?, newThread: Bool = false) -> String {
             let number = String(position ?? 1)
-            let noun: String
-            switch scope {
-            case .texts: noun = "tekst"
-            case .images: noun = "screen"
-            case .all: noun = "wpis"
-            case nil:
+            guard let scope else {
                 return newThread
                     ? L10n.format("notes.paste_help.any_new_thread", number)
                     : L10n.format("notes.paste_help.any", number, number, number)
             }
-            let destination = newThread ? " z półki do nowego wątku w T3 Code" : ""
-            return L10n.format("notes.paste_help.one", "Wklej \(noun) \(number)\(destination)")
+            let phrase = newThread
+                ? L10n.format("notes.phrase.paste_new_thread", scope.spokenNoun, number)
+                : L10n.format("notes.phrase.paste", scope.spokenNoun, number)
+            return L10n.format("notes.paste_help.one", phrase)
         }
     }
 }

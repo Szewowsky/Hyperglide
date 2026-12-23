@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import XCTest
 import GlideCore
+import GlideTestSupport
 @testable import Glide
 
 /// One list of connections for Settings and both bars' menus: why a provider is on it, hiding and restoring it,
@@ -16,7 +17,7 @@ final class ProviderVisibilityTests: XCTestCase {
     override func setUp() {
         super.setUp()
         suite = "app.glide.tests.provider-visibility.\(UUID().uuidString)"
-        defaults = UserDefaults(suiteName: suite)!
+        defaults = InMemoryDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
         storage = InMemoryAPIKeyStorage()
     }

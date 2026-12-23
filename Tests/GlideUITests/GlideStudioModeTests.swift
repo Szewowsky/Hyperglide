@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 import XCTest
 import GlideCore
+import GlideTestSupport
 @testable import Glide
 
 @MainActor
@@ -12,7 +13,7 @@ final class GlideStudioModeTests: XCTestCase {
     override func setUp() {
         super.setUp()
         suiteName = "GlideStudioModeTests.\(UUID().uuidString)"
-        defaults = UserDefaults(suiteName: suiteName)
+        defaults = InMemoryDefaults(suiteName: suiteName)
         defaults.removePersistentDomain(forName: suiteName)
     }
 

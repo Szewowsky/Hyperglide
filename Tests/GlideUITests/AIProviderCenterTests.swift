@@ -3,6 +3,7 @@ import os
 import SwiftUI
 import XCTest
 import GlideCore
+import GlideTestSupport
 @testable import Glide
 
 final class InMemoryAPIKeyStorage: APIKeyStorage {
@@ -85,7 +86,7 @@ final class AIProviderCenterTests: XCTestCase {
 
     override func tearDown() {
         for suite in suites {
-            UserDefaults().removePersistentDomain(forName: suite)
+            InMemoryDefaults().removePersistentDomain(forName: suite)
         }
         suites = []
         APIKeyStore.shared.usesKeychain = previousKeychain
@@ -97,7 +98,7 @@ final class AIProviderCenterTests: XCTestCase {
     private func makeDefaults(label: String = "ai-center") -> UserDefaults {
         let suite = "app.hyperglide.tests.\(label).\(UUID().uuidString)"
         suites.append(suite)
-        let defaults = UserDefaults(suiteName: suite)!
+        let defaults = InMemoryDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
         return defaults
     }

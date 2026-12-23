@@ -1,4 +1,5 @@
 import GlideCore
+import GlideTestSupport
 import XCTest
 @testable import Glide
 
@@ -7,8 +8,8 @@ final class VoiceCommitSettingTests: XCTestCase {
     private let suite = "app.glide.tests.voice-commit-\(UUID())"
     private var defaults: UserDefaults!
 
-    override func setUp() { defaults = UserDefaults(suiteName: suite) }
-    override func tearDown() { UserDefaults.standard.removePersistentDomain(forName: suite) }
+    override func setUp() { defaults = InMemoryDefaults(suiteName: suite) }
+    override func tearDown() { InMemoryDefaults().removePersistentDomain(forName: suite) }
 
     func testAPauseSavedEarlierSurvivesTheNewDefault() {
         defaults.set(1.5, forKey: "voiceCommitPause") // Saved by 0.3.2.

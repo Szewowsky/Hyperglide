@@ -1,5 +1,6 @@
 import AppKit
 import GlideCore
+import GlideTestSupport
 import XCTest
 @testable import Glide
 
@@ -22,7 +23,7 @@ final class SpeechConsentIntegrationTests: XCTestCase {
     override func setUp() async throws {
         try await super.setUp()
         suite = "app.glide.tests.speech-consent-integration-\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let defaults = try XCTUnwrap(InMemoryDefaults(suiteName: suite))
         settings = AppSettings(defaults: defaults, preferredLanguages: ["pl-PL"])
         settings.cliInstallCheck = { _ in false }
         let keys = APIKeyStore(allowsEnvironment: false, environment: { [:] },
@@ -53,7 +54,7 @@ final class SpeechConsentIntegrationTests: XCTestCase {
         router = nil
         panel = nil
         settings = nil
-        UserDefaults().removePersistentDomain(forName: suite)
+        InMemoryDefaults().removePersistentDomain(forName: suite)
         try await super.tearDown()
     }
 

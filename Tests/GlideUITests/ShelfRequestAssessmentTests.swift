@@ -1,7 +1,7 @@
 import XCTest
 @testable import Glide
 
-/// The two tables of D1a (docs/specs/2026-12-22_komendy-z-interpretacji.md), row by row.
+/// The two tables of D1a, row by row.
 @MainActor
 final class ShelfRequestAssessmentTests: XCTestCase {
     private typealias Reason = ShelfRequestAssessment.HardReason
@@ -27,15 +27,16 @@ final class ShelfRequestAssessmentTests: XCTestCase {
 
     private func assertAllowed(_ texts: [String], file: StaticString = #filePath, line: UInt = #line) {
         for text in texts {
-            XCTAssertEqual(assess(text), .init(isQualified: true, hardReasons: []), text, file: file, line: line)
-            XCTAssertTrue(assess(text).allowsInterpretation, text, file: file, line: line)
+            let assessment = assess(text)
+            XCTAssertEqual(assessment, .init(isQualified: true, hardReasons: []), text, file: file, line: line)
+            XCTAssertTrue(assessment.allowsInterpretation, text, file: file, line: line)
         }
     }
 
     // MARK: Qualified request
 
     func testQualifiedRequestsOfTheThreeOperations() {
-        for text in [
+        assertAllowed([
             "Weź, proszę, wklej screen jeden z półki",
             "Dobra, słuchaj, wklej mi drugi zrzut ekranu z mojej półki",
             "Czy możesz mi wkleić tekst 2 z półki do T3 Code?",
@@ -47,10 +48,7 @@ final class ShelfRequestAssessmentTests: XCTestCase {
             "Drugi screen z półki wklej do te trzy kod",
             "Weź w klej screen 2 z opisem z półki do nowego wątku w T3",
             "Weź, proszę, przenieś wpis 3 z półką",
-        ] {
-            XCTAssertEqual(assess(text), .init(isQualified: true, hardReasons: []), text)
-            XCTAssertTrue(assess(text).allowsInterpretation, text)
-        }
+        ])
     }
 
     /// The lists are written out here, so that a word added to or dropped from the constant is noticed.
@@ -86,21 +84,23 @@ final class ShelfRequestAssessmentTests: XCTestCase {
                            "Pokaż zdjęcie z półki sklepowej", "Wklej screen 2 z półki, zapisz plik"])
     }
 
-    func testTheClipboardAsAnotherSourceDoesNotQualify() {
-        assertUnqualified(["Skopiuj tekst ze schowka, Półka", "Półka, wklej tekst ze schowka",
-                           "Wklej tekst z półki, ten ze schowka"])
-    }
-
-    func testRequestWithoutTheShelfDoesNotQualify() {
-        assertUnqualified(["Weź, proszę, wklej screen jeden", "Weź, proszę, wklej screen 4 do Safari"])
-    }
-
-    func testRequestWithoutAnEntryNounDoesNotQualify() {
-        assertUnqualified(["Weź, proszę, wklej to z półki", "Weź, proszę, pokaż półkę"])
-    }
-
-    func testRequestWhoseFirstVerbIsNoOperationDoesNotQualify() {
-        assertUnqualified(["Weź screen 2 z półki", "Zapisz screen 2 z półki", "- wklej screen 2 z półki"])
+    func testMissingShelfEntryOrOperationAndConflictingSourcesDoNotQualify() {
+        assertUnqualified([
+            "Skopiuj tekst ze schowka, Półka",
+            "Półka, wklej tekst ze schowka",
+            "Wklej tekst z półki, ten ze schowka",
+            "Weź, proszę, wklej screen jeden",
+            "Weź, proszę, wklej screen 4 do Safari",
+            "Weź, proszę, wklej to z półki",
+            "Weź, proszę, pokaż półkę",
+            "Weź screen 2 z półki",
+            "Zapisz screen 2 z półki",
+            "- wklej screen 2 z półki",
+            "Półka, wklej tekst z pliku",
+            "Półka, wklej tekst z maila",
+            "Półka, skopiuj screen z pulpitu",
+            "Wklej tekst z pliku z półki",
+        ])
         // Since ticket 38 the grammar has a hint for this future form; the request still does not qualify.
         XCTAssertFalse(assess("Wkleję screen 2 z półki").isQualified)
         XCTAssertFalse(assess("Wkleję screen 2 z półki").allowsInterpretation)
@@ -210,22 +210,16 @@ final class ShelfRequestAssessmentTests: XCTestCase {
                        ("Weź, proszę, przenieś ten tekst do półki", [.ontoShelf])])
     }
 
-    func testQuestionIsAHardReason() {
+    func testQuestionsAndSubordinateClausesExceptPoliteRequests() {
         assertReasons(["Jak", "Gdzie", "Dlaczego", "Czemu", "Kiedy", "Czy mogę", "Czy da się", "No to jak"].map {
             ("\($0) wkleić tekst z półki?", [.questionOrClause])
         })
-    }
-
-    func testQuestionMarkAloneIsAHardReasonExceptInAPoliteRequest() {
         assertReasons([("Wkleić screen 2 z półki?", [.questionOrClause]),
                        ("Słuchaj, skopiować tekst z półki?", [.questionOrClause]),
                        ("Wklej screen? 2 z półki", [.questionOrClause]),
                        ("Możesz wkleić screen 2 z półki? Teraz", [.questionOrClause])])
         assertAllowed(["Czy możesz wkleić screen 2 z półki?", "Możesz wkleić screen 2 z półki?",
                        "Słuchaj, czy możesz skopiować tekst z półki?!"])
-    }
-
-    func testSubordinateClauseIsAHardReason() {
         assertReasons([("Pokaż mi, jak wkleić tekst 2 z półki", [.questionOrClause]),
                        ("Pokaż mi, gdzie wkleić tekst 2 z półki", [.questionOrClause]),
                        ("Napisz Ani, że ma wkleić screen 2 z półki", [.questionOrClause]),
@@ -293,11 +287,6 @@ final class ShelfRequestAssessmentTests: XCTestCase {
         assertAllowed(["Wklej screen z wykresem z półki", "Wklej screen o sprzedaży z półki",
                        "Wklej z półki screen z mapą Krakowa", "Pokaż tekst z ładnym cytatem z mojej półki",
                        "Wklej screen z wykresem za marzec z półki"])
-    }
-
-    func testAnotherSourceDoesNotQualifyAlsoAfterTheVocative() {
-        assertUnqualified(["Półka, wklej tekst z pliku", "Półka, wklej tekst z maila", "Półka, skopiuj screen z pulpitu",
-                           "Wklej tekst z pliku z półki"])
     }
 
     func testCurrentPlaceMustEndTheDestination() {

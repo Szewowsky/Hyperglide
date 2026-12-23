@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import Foundation
+import GlideTestSupport
 import os
 import SwiftUI
 import XCTest
@@ -23,7 +24,7 @@ final class AIActivationMigrationTests: XCTestCase {
 
     override func tearDown() async throws {
         for suite in suites {
-            UserDefaults().removePersistentDomain(forName: suite)
+            InMemoryDefaults().removePersistentDomain(forName: suite)
         }
         suites = []
         AppLocalization.shared.setSelection(
@@ -40,7 +41,7 @@ final class AIActivationMigrationTests: XCTestCase {
     private func makeDefaults(label: String = "ai-activation") -> (name: String, defaults: UserDefaults) {
         let name = "app.hyperglide.tests.\(label).\(UUID().uuidString)"
         suites.append(name)
-        let defaults = UserDefaults(suiteName: name)!
+        let defaults = InMemoryDefaults(suiteName: name)!
         defaults.removePersistentDomain(forName: name)
         return (name, defaults)
     }

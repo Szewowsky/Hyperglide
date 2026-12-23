@@ -20,6 +20,8 @@ final class CodexAccountStatusModel: ObservableObject {
     @Published private(set) var accountToReplace: CodexAccountStatus?
     /// Goes up with every check or sign-in in this panel that confirmed a ChatGPT account.
     @Published private(set) var signInsCompleted = 0
+    /// Sign-ins waiting in the browser, in any panel. Quitting the app would end them.
+    static private(set) var signInsUnderWay = 0
     /// What is shown was started with a button, so it is worth announcing to VoiceOver.
     private(set) var startedByUser = false
 
@@ -201,6 +203,8 @@ final class CodexAccountStatusModel: ObservableObject {
             Task { @MainActor [weak self] in self?.browserOpened(current) }
         }
         task = Task { @MainActor [weak self] in
+            Self.signInsUnderWay += 1
+            defer { Self.signInsUnderWay -= 1 }
             let outcome = try? await run(replacing, inUse, browserOpened)
             guard let self, !Task.isCancelled, self.generation == current else { return }
             self.task = nil

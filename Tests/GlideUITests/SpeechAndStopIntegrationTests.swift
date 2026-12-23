@@ -1,5 +1,6 @@
 import AppKit
 import GlideCore
+import GlideTestSupport
 import XCTest
 @testable import Glide
 
@@ -56,7 +57,7 @@ final class SpeechAndStopIntegrationTests: XCTestCase {
         panel = nil
         settings = nil
         bar = nil
-        UserDefaults().removePersistentDomain(forName: suite)
+        InMemoryDefaults().removePersistentDomain(forName: suite)
         if let folder { try? FileManager.default.removeItem(at: folder) }
         try await super.tearDown()
     }
@@ -77,9 +78,9 @@ final class SpeechAndStopIntegrationTests: XCTestCase {
     private func build(older: Bool = false, aiSkipped: Bool = false, legacyWorkMode: String? = nil,
                        confirmEveryChange: Bool? = nil) throws {
         panel?.hide()
-        if !suite.isEmpty { UserDefaults().removePersistentDomain(forName: suite) }
+        if !suite.isEmpty { InMemoryDefaults().removePersistentDomain(forName: suite) }
         suite = "app.glide.tests.speech-stop-integration-\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let defaults = try XCTUnwrap(InMemoryDefaults(suiteName: suite))
         if older { defaults.set(true, forKey: "hasCompletedOnboarding") }
         if aiSkipped { defaults.set(AIActivationState.skipped.rawValue, forKey: "aiActivationState") }
         if let legacyWorkMode { defaults.set(legacyWorkMode, forKey: "workMode") }

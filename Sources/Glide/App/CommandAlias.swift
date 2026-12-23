@@ -51,14 +51,16 @@ struct CommandAlias: Identifiable, Codable, Equatable, Sendable {
         "anuluj", "stop", "cancel", "przerwij", "zatrzymaj",
     ]
 
-    private func conflictsWithCatalogPhrase(_ key: [String], disabled: Set<CommandFamily>) -> Bool {
+    private func conflictsWithCatalogPhrase(_ key: [String], disabled: Set<CommandFamily>, english: Bool) -> Bool {
         SettingsCommandCatalog.allEntries.contains { entry in
             if let family = entry.family, disabled.contains(family) { return false }
-            let entryWords = GlideVoiceCommand.tokenize(entry.copyText).map(\.normalized)
-            if entryWords == key { return true }
-            if acceptsText && entryWords.starts(with: key) { return true }
-            if entry.acceptsText && key.starts(with: entryWords) { return true }
-            return false
+            return (english ? [entry.polish, entry.english] : [entry.polish]).contains { wording in
+                let entryWords = GlideVoiceCommand.tokenize(wording.copyText).map(\.normalized)
+                if entryWords == key { return true }
+                if acceptsText && entryWords.starts(with: key) { return true }
+                if entry.acceptsText && key.starts(with: entryWords) { return true }
+                return false
+            }
         }
     }
 
@@ -69,7 +71,7 @@ struct CommandAlias: Identifiable, Codable, Equatable, Sendable {
         if LocalCommand.recognize(text) != nil || CommandFamily.owner(of: text) != nil { return true }
         let now = Date()
         if InstantCommands.actions(for: text, frontmostBundleID: "com.apple.Safari",
-                                   lastScroll: (at: now, dy: 1), now: now) != nil { return true }
+                                   lastScroll: (at: now, dy: 1), now: now, tolerant: true) != nil { return true }
         // Another phrase of the user counts only where the router would read it: from the first character. A prompt
         // that opens with a dash or a quote is plain text for the model.
         let said = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -79,9 +81,10 @@ struct CommandAlias: Identifiable, Codable, Equatable, Sendable {
     }
 
     /// Why this phrase can't be used, or nil. The phrases of the built-in commands in `disabled` are free.
-    /// `checksInstruction` off tells whether a local command as the assistant prompt is the only problem.
+    /// `checksInstruction` off tells whether a local command as the assistant prompt is the only problem. `isSaved`: the
+    /// phrase is already the user's. The English commands came later, so they never take it back; a new phrase must avoid them.
     func problem(among aliases: [CommandAlias], disabled: Set<CommandFamily> = [],
-                 checksInstruction: Bool = true) -> String? {
+                 checksInstruction: Bool = true, isSaved: Bool = false) -> String? {
         let trimmed = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
         let tokens = GlideVoiceCommand.tokenize(trimmed)
         let key = tokens.map(\.normalized)
@@ -110,14 +113,15 @@ struct CommandAlias: Identifiable, Codable, Equatable, Sendable {
         // A phrase of a command that is off never gets as far as the instant commands (“Otwórz T3 Code” opens no app).
         let isFreed = !disabled.isEmpty
             && CommandFamily.owner(of: trimmed, strict: true).map { disabled.contains($0) } == true
-        guard isFreed || (LocalCommand.recognize(trimmed, strict: true) == nil
+        guard isFreed || (LocalCommand.recognize(trimmed, strict: true, english: !isSaved) == nil
                 && InstantCommands.actions(for: trimmed, frontmostBundleID: "com.apple.Safari",
                                            lastScroll: (at: now, dy: 1), now: now) == nil),
-              !conflictsWithCatalogPhrase(key, disabled: disabled)
+              !conflictsWithCatalogPhrase(key, disabled: disabled, english: !isSaved)
         else { return L10n.tr("alias.problem.builtin") }
         if acceptsText {
             guard key != ["otworz"], key != ["wpisz"],
                   !GlideVoiceCommand.conflictsWithPayloadCommandPrefix(key, disabled: disabled),
+                  isSaved || !EnglishCommand.conflictsWithDictation(key, disabled: disabled),
                   InstantCommands.actions(for: "\(trimmed) Safari", frontmostBundleID: "com.apple.Safari") == nil
             else { return L10n.tr("alias.problem.builtin") }
         }
@@ -192,7 +196,7 @@ extension AppSettings {
         commandAliases.removeAll { $0.isBuiltinReplacement && $0.targetID == targetID }
     }
 
-    /// True when `input` matches the exact default phrase of a basic command the user replaced.
+    /// True when `input` matches the exact default phrase, Polish or English, of a basic command the user replaced.
     /// Checked on the raw utterance before `expandedCommand` so the old default phrase stops locally
     /// (without model or side effects), while the new phrase, phrasing variants, and aliases keep working.
     func isReplacedBuiltin(_ input: String) -> Bool {
@@ -207,20 +211,23 @@ extension AppSettings {
         let tokens = GlideVoiceCommand.tokenize(text)
         guard let first = tokens.first, first.range.lowerBound == text.startIndex else { return nil }
         guard let recognized = LocalCommand.recognize(text) else { return nil }
-        let words = tokens.map(\.normalized)
+        // The user's own phrase may be a default in the other language (“Add a marker” instead of “Dodaj marker”).
+        if case .expansion? = ownPhrase(in: input) { return nil }
+        // Heard as it sounds, the default phrase is still the default phrase.
+        let heard = LocalCommand.recognize(text, strict: true) == nil ? HeardSpelling.corrected(text) : nil
+        let words = heard.map { GlideVoiceCommand.tokenize($0).map(\.normalized) } ?? tokens.map(\.normalized)
         for replacement in replacements {
             guard let entry = SettingsCommandCatalog.basicEntry(id: replacement.targetID) else { continue }
-            let defaultWords = GlideVoiceCommand.tokenize(entry.copyText).map(\.normalized)
-            guard !defaultWords.isEmpty, words.count >= defaultWords.count else { continue }
-            guard entry.matchesAction(recognized), problem(for: replacement) == nil else { continue }
-            if entry.acceptsText {
-                guard Array(words.prefix(defaultWords.count)) == defaultWords else { continue }
-                let prefixEnd = tokens[defaultWords.count - 1].range.upperBound
-                guard !CommandAlias.containsQuotes(text[text.startIndex..<prefixEnd]) else { continue }
-                return (entry, replacement)
-            } else {
-                guard words == defaultWords else { continue }
-                guard !CommandAlias.containsQuotes(text) else { continue }
+            guard entry.matchesAction(recognized), savedProblem(for: replacement) == nil else { continue }
+            for wording in [entry.polish, entry.english] {
+                let defaultWords = GlideVoiceCommand.tokenize(wording.copyText).map(\.normalized)
+                guard !defaultWords.isEmpty, words.starts(with: defaultWords) else { continue }
+                if entry.acceptsText {
+                    let prefixEnd = tokens[defaultWords.count - 1].range.upperBound
+                    guard !CommandAlias.containsQuotes(text[text.startIndex..<prefixEnd]) else { continue }
+                } else {
+                    guard words.count == defaultWords.count, !CommandAlias.containsQuotes(text) else { continue }
+                }
                 return (entry, replacement)
             }
         }
@@ -251,7 +258,7 @@ extension AppSettings {
         let tokens = GlideVoiceCommand.tokenize(text)
         // The same first match as in `ownPhrase`.
         return commandAliases.first {
-            !$0.isReplacement(in: disabledCommands) && $0.expansion(for: text, tokens: tokens) != nil && problem(for: $0) == nil
+            !$0.isReplacement(in: disabledCommands) && $0.expansion(for: text, tokens: tokens) != nil && savedProblem(for: $0) == nil
         }?.targetID == CommandAlias.agent
     }
 
@@ -269,10 +276,11 @@ extension AppSettings {
     }
 
     /// The meaning of the user's own phrase in `input`, or nil without one. It loses only to the strict grammar of the
-    /// commands that are on, never to a corrected mishearing or a hint, also while its command is off.
+    /// commands that are on, never to a corrected mishearing or a hint, also while its command is off. An English command
+    /// takes no phrase that is already saved.
     private func ownPhrase(in input: String) -> OwnPhrase? {
         guard !commandAliases.isEmpty else { return nil }
-        let isStrict = LocalCommand.recognize(input, strict: true) != nil
+        let isStrict = LocalCommand.recognize(input, strict: true, english: false) != nil
         if isStrict {
             guard !disabledCommands.isEmpty, let owner = CommandFamily.owner(of: input, strict: true),
                   disabledCommands.contains(owner) else { return nil }
@@ -282,9 +290,9 @@ extension AppSettings {
         guard tokens.first?.range.lowerBound == text.startIndex else { return nil }
         for alias in commandAliases where !alias.isReplacement(in: disabledCommands) {
             guard let expansion = alias.expansion(for: text, tokens: tokens) else { continue }
-            if problem(for: alias) == nil { return .expansion(expansion) }
+            if savedProblem(for: alias) == nil { return .expansion(expansion) }
             if alias.targetID == CommandAlias.agent, alias.problem(among: commandAliases, disabled: disabledCommands,
-                                                                   checksInstruction: false) == nil {
+                                                                   checksInstruction: false, isSaved: true) == nil {
                 return .localInstruction
             }
         }
@@ -292,10 +300,10 @@ extension AppSettings {
         for alias in said where alias.isReplacement(in: disabledCommands) {
             // “Stop” in damaged preferences means nothing.
             guard let family = alias.target?.family,
-                  alias.problem(among: [], disabled: disabledCommands) == nil else { continue }
+                  alias.problem(among: [], disabled: disabledCommands, isSaved: true) == nil else { continue }
             return .off(family)
         }
-        if !isStrict, said.contains(where: { $0.acceptsText && problem(for: $0) == nil }),
+        if !isStrict, said.contains(where: { $0.acceptsText && savedProblem(for: $0) == nil }),
            LocalCommand.recognize(text) != nil { return .missingText }
         return nil
     }
@@ -303,6 +311,11 @@ extension AppSettings {
     /// Why `alias` can't be used with the saved phrases and the commands that are off now, or nil.
     func problem(for alias: CommandAlias) -> String? {
         alias.problem(among: commandAliases, disabled: disabledCommands)
+    }
+
+    /// Why the saved `alias` doesn't run, or nil.
+    private func savedProblem(for alias: CommandAlias) -> String? {
+        alias.problem(among: commandAliases, disabled: disabledCommands, isSaved: true)
     }
 
     func saveAlias(_ alias: CommandAlias) {

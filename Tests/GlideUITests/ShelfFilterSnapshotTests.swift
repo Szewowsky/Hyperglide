@@ -1,4 +1,5 @@
 import AppKit
+import GlideTestSupport
 import SwiftUI
 import XCTest
 @testable import GlideCore
@@ -92,14 +93,14 @@ extension CommandBarComposerSnapshotTests {
             let root = FileManager.default.temporaryDirectory
                 .appendingPathComponent("glide-shelf-filter-\(code)-\(UUID().uuidString)", isDirectory: true)
             let suiteName = "app.glide.tests.shelf-filter-\(code)-\(UUID().uuidString)"
-            let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName), code)
+            let defaults = try XCTUnwrap(InMemoryDefaults(suiteName: suiteName), code)
             defaults.removePersistentDomain(forName: suiteName)
             let board = NSPasteboard.withUniqueName()
             board.clearContents()
             board.setString("Zachowaj", forType: .string)
             defer {
                 board.releaseGlobally()
-                UserDefaults().removePersistentDomain(forName: suiteName)
+                InMemoryDefaults().removePersistentDomain(forName: suiteName)
                 try? FileManager.default.removeItem(at: root)
             }
 

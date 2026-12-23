@@ -3,6 +3,7 @@ import os
 import SwiftUI
 import XCTest
 import GlideCore
+import GlideTestSupport
 @testable import Glide
 
 @MainActor
@@ -15,7 +16,7 @@ final class CodexProviderTests: XCTestCase {
     override func setUp() {
         super.setUp()
         suiteName = "app.glide.tests.codex.\(UUID().uuidString)"
-        defaults = UserDefaults(suiteName: suiteName)!
+        defaults = InMemoryDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
         settings = AppSettings(defaults: defaults, preferredLanguages: ["en-US"])
         // Keys in memory only: never the Keychain, never a GLIDE_*_API_KEY from the environment.

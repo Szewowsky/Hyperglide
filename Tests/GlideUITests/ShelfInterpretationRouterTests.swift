@@ -1,4 +1,5 @@
 import AppKit
+import GlideTestSupport
 @testable import GlideCore
 import XCTest
 @testable import Glide
@@ -99,7 +100,7 @@ final class ShelfInterpretationRouterTests: XCTestCase {
 
     override func setUp() async throws {
         suite = "app.glide.tests.shelf-interpretation.\(UUID().uuidString)"
-        defaults = UserDefaults(suiteName: suite)!
+        defaults = InMemoryDefaults(suiteName: suite)!
         settings = AppSettings(defaults: defaults, preferredLanguages: ["pl-PL"])
         settings.activateAI(model: "anthropic/claude-haiku-5-5")
         settings.markInterpretationNoticeSeen()

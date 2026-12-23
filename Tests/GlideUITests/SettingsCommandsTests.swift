@@ -1,4 +1,5 @@
 import GlideCore
+import GlideTestSupport
 import XCTest
 @testable import Glide
 
@@ -8,7 +9,7 @@ final class SettingsCommandsTests: XCTestCase {
 
     override func tearDown() {
         for suite in suites {
-            UserDefaults().removePersistentDomain(forName: suite)
+            InMemoryDefaults().removePersistentDomain(forName: suite)
         }
         suites = []
         super.tearDown()
@@ -17,7 +18,7 @@ final class SettingsCommandsTests: XCTestCase {
     private func makeDefaults() throws -> UserDefaults {
         let suite = "app.glide.tests.settings-commands.\(UUID().uuidString)"
         suites.append(suite)
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let defaults = try XCTUnwrap(InMemoryDefaults(suiteName: suite))
         defaults.removePersistentDomain(forName: suite)
         return defaults
     }
@@ -483,7 +484,7 @@ final class SettingsCommandsTests: XCTestCase {
         XCTAssertEqual(settings.commandPreview(for: "Wklej drugi teks"), "Nie wkleiłem. Powiedz „Wklej tekst 2”.")
         XCTAssertEqual(settings.commandPreview(for: "Wklej trzecią notatkę"), "Nie wkleiłem. Powiedz „Wklej wpis 3”.")
         XCTAssertEqual(settings.commandPreview(for: "Wkleję screen 4"), "Nie wkleiłem. Powiedz „Wklej screen 4”.")
-        XCTAssertTrue(L10n.format("notes.paste_help.any", language: .english, "1", "1", "1").contains("“Wklej wpis 1”"))
+        XCTAssertTrue(L10n.format("notes.paste_help.any", language: .english, "1", "1", "1").contains("“Paste entry 1”"))
         XCTAssertTrue(L10n.format("notes.paste_help.one", language: .english, "Wklej tekst 1").contains("“Wklej tekst 1”"))
         // Every phrase the hint tells the user to say is a real command.
         for phrase in ["Wklej tekst 1", "Wklej screen 1", "Wklej wpis 1"] {
@@ -586,7 +587,7 @@ final class SettingsCommandsTests: XCTestCase {
             "Nie wkleiłem. Powiedz „Wklej tekst 2\(full)”. Zamiast „tekst” możesz powiedzieć „screen” albo „wpis”."
         )
         let english = L10n.format("notes.paste_help.any_new_thread", language: .english, "2")
-        XCTAssertTrue(english.hasPrefix("Nothing was pasted.") && english.contains("“Wklej tekst 2\(full)”"), english)
+        XCTAssertTrue(english.hasPrefix("Nothing was pasted.") && english.contains("“Paste text 2 from the Shelf into a new T3 thread”"), english)
         // Every suggested phrase is a real command for a new thread.
         for (noun, content, scope) in [("tekst", .text, .texts), ("screen", .image, .images), ("wpis", .entry, .all)]
             as [(String, NoteCommand.Content, NoteCommand.PositionScope)] {
@@ -621,7 +622,7 @@ final class SettingsCommandsTests: XCTestCase {
             )
         }
         let english = L10n.tr("notes.paste_source_help", language: .english)
-        XCTAssertTrue(english.contains("“Wklej pierwszy tekst z półki do T3”"), english)
+        XCTAssertTrue(english.contains("“Paste the latest text entry from the Shelf into T3”"), english)
         XCTAssertTrue(english.contains("press ⌘V") && english.hasSuffix("Nothing was pasted."), english)
         XCTAssertEqual(LocalCommand.recognize("Wklej pierwszy tekst z półki do T3"),
                        .glide(.note(.draftT3(newThread: false, position: 1, content: .text, scope: .texts))))

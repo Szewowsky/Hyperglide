@@ -12,21 +12,18 @@ final class OrbPlacementTests: XCTestCase {
     private let monitor = OrbScreen(id: "monitor", frame: CGRect(x: 1512, y: 0, width: 2560, height: 1440),
                                     visible: CGRect(x: 1512, y: 0, width: 2560, height: 1415))
 
-    func testHomeIsRightUnderTheNotch() {
-        let home = OrbPlacement.home(ball, on: laptop)
-        XCTAssertEqual(home.x, 756)
-        XCTAssertEqual(home.y + 22, laptop.visible.maxY - OrbPlacement.edge)
-    }
-
-    func testHomeStaysUnderTheNotchWhenTheMenuBarHides() {
+    func testHomeUnderTheNotchOrMenuBar() {
         let hidden = OrbScreen(id: "laptop", frame: laptop.frame, visible: laptop.frame, notch: 664...848, notchHeight: 32)
-        XCTAssertEqual(OrbPlacement.home(ball, on: hidden).y + 22, 982 - 32 - OrbPlacement.edge)
-    }
-
-    func testHomeWithoutANotchIsTheTopCenterUnderTheMenuBar() {
-        let home = OrbPlacement.home(OrbBody(size: 64), on: monitor)
-        XCTAssertEqual(home.x, monitor.frame.midX)
-        XCTAssertEqual(home.y + 32, 1415 - OrbPlacement.edge)
+        let cases: [(OrbScreen, OrbBody, CGFloat, CGFloat)] = [
+            (laptop, ball, 756, laptop.visible.maxY),
+            (hidden, ball, 756, 982 - 32),
+            (monitor, OrbBody(size: 64), monitor.frame.midX, 1415),
+        ]
+        for (screen, body, x, top) in cases {
+            let home = OrbPlacement.home(body, on: screen)
+            XCTAssertEqual(home.x, x, screen.id)
+            XCTAssertEqual(home.y + body.size / 2, top - OrbPlacement.edge, screen.id)
+        }
     }
 
     func testTheOrbAndItsStopStayInsideTheVisibleFrame() {

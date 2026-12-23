@@ -413,6 +413,8 @@ final class AppSettings: ObservableObject {
     @Published var modelInterpretsCommands: Bool {
         didSet { defaults?.set(modelInterpretsCommands, forKey: InterpretationKeys.enabled) }
     }
+    /// Ask GitHub once a day whether there is a newer Hyperglide. Off: only "Check now" in Settings asks. On by default.
+    @Published var checksForUpdates: Bool { didSet { defaults?.set(checksForUpdates, forKey: UpdateKeys.checks) } }
     /// The user was told, once, that captions of screenshots may go to the model. Nothing is sent before that.
     private(set) var hasSeenInterpretationNotice: Bool
     /// Ask for confirmation before every external change (clicks, typing, shortcuts, app/file actions),
@@ -510,6 +512,7 @@ final class AppSettings: ObservableObject {
         pauseOnUserInput = defaults?.object(forKey: Keys.pauseOnInput) as? Bool ?? true
         instantCommands = defaults?.object(forKey: Keys.instantCommands) as? Bool ?? true
         modelInterpretsCommands = defaults?.object(forKey: InterpretationKeys.enabled) as? Bool ?? true
+        checksForUpdates = defaults?.object(forKey: UpdateKeys.checks) as? Bool ?? true
         hasSeenInterpretationNotice = defaults?.bool(forKey: InterpretationKeys.noticeSeen) ?? false
         confirmEveryChange = defaults.map(Self.migrateLegacyWorkModeIfNeeded(defaults:)) ?? false
         hasCompletedOnboarding = defaults?.bool(forKey: Keys.onboarded) ?? false
@@ -1401,6 +1404,11 @@ final class AppSettings: ObservableObject {
     private enum InterpretationKeys {
         static let enabled = "modelInterpretsCommands"
         static let noticeSeen = "notice.shelfInterpretation.v060"
+    }
+
+    /// Keys of updates (0.6.0 stable), outside `Keys` like `SpeechConsentKeys`. Never rename them.
+    private enum UpdateKeys {
+        static let checks = "checksForUpdates"
     }
 
     /// Keys of action confirmation preferences (0.6.0 stable), outside `Keys` like `SpeechConsentKeys`. Never rename them.

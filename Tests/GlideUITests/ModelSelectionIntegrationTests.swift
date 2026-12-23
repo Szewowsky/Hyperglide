@@ -1,3 +1,4 @@
+import GlideTestSupport
 import XCTest
 @testable import GlideCore
 @testable import Glide
@@ -16,7 +17,7 @@ final class ModelSelectionIntegrationTests: XCTestCase {
 
     override func setUp() async throws {
         suite = "app.glide.tests.model-selection-integration.\(UUID().uuidString)"
-        defaults = UserDefaults(suiteName: suite)!
+        defaults = InMemoryDefaults(suiteName: suite)!
         settings = AppSettings(defaults: defaults, preferredLanguages: ["pl-PL"])
         settings.cliInstallCheck = { _ in false }
         keys = APIKeyStore(storage: InMemoryAPIKeyStorage(), allowsEnvironment: false, environment: { [:] })

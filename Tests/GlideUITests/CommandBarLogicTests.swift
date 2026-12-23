@@ -7,26 +7,20 @@ import GlideCore
 final class CommandBarAnchorTests: XCTestCase {
     private let visible = CGRect(x: 0, y: 58, width: 1920, height: 992)
 
-    func testFramesSitBelowTheTopAndAwayFromTheSides() {
-        let size = CGSize(width: 220, height: 36)
-        let leading = CommandBarAnchor.leading.frame(size: size, in: visible)
-        let center = CommandBarAnchor.center.frame(size: size, in: visible)
-        let trailing = CommandBarAnchor.trailing.frame(size: size, in: visible)
-        for frame in [leading, center, trailing] {
-            XCTAssertEqual(frame.maxY, visible.maxY - 8)
-            XCTAssertEqual(frame.size, size)
+    func testFramesOnBothDisplays() {
+        let secondary = CGRect(x: -1440, y: 0, width: 1440, height: 875)
+        for (screen, size) in [(visible, CGSize(width: 220, height: 36)), (secondary, CGSize(width: 520, height: 44))] {
+            for anchor in CommandBarAnchor.allCases {
+                let frame = anchor.frame(size: size, in: screen)
+                XCTAssertEqual(frame.maxY, screen.maxY - 8)
+                XCTAssertEqual(frame.size, size)
+                switch anchor {
+                case .leading: XCTAssertEqual(frame.minX, screen.minX + 12)
+                case .center: XCTAssertEqual(frame.midX, screen.midX)
+                case .trailing: XCTAssertEqual(frame.maxX, screen.maxX - 12)
+                }
+            }
         }
-        XCTAssertEqual(leading.minX, 12)
-        XCTAssertEqual(center.midX, visible.midX)
-        XCTAssertEqual(trailing.maxX, visible.maxX - 12)
-    }
-
-    func testFramesOnASecondaryScreen() {
-        let screen = CGRect(x: -1440, y: 0, width: 1440, height: 875)
-        let frame = CommandBarAnchor.trailing.frame(size: CGSize(width: 520, height: 44), in: screen)
-        XCTAssertEqual(frame.maxX, -12)
-        XCTAssertEqual(frame.maxY, 867)
-        XCTAssertEqual(frame.minY, 823)
     }
 
     func testSnapPicksTheThirdHoldingTheCenter() {
@@ -53,52 +47,33 @@ final class CommandBarAnchorTests: XCTestCase {
 final class CommandBarSurfaceTests: XCTestCase {
     typealias Inputs = CommandBarSurface.Inputs
 
-    func testRestingByDefault() {
-        XCTAssertEqual(CommandBarSurface.resolve(Inputs()), .resting)
+    func testSurfacePrecedence() {
+        let cases: [(Inputs, CommandBarSurface)] = [
+            (Inputs(confirming: true, listening: true, settling: true, busy: true, panelIsKey: true,
+                    hasInput: true, newestIsError: true, messageCount: 5, hasOutcome: true), .confirming),
+            (Inputs(), .resting),
+            (Inputs(listening: true), .listening),
+            (Inputs(listening: true, busy: true), .steering),
+            (Inputs(settling: true, panelIsKey: true), .transcribing),
+            (Inputs(busy: true), .working),
+            (Inputs(busy: true, panelIsKey: true), .steering),
+            (Inputs(busy: true, hasInput: true), .steering),
+            (Inputs(busy: true, newestIsError: true), .working),
+            (Inputs(panelIsKey: true, newestIsError: true, messageCount: 3), .error),
+            (Inputs(panelIsKey: true, newestIsError: true, errorDismissed: true, messageCount: 3), .conversation),
+            (Inputs(newestIsError: true, errorDismissed: true), .resting),
+            (Inputs(panelIsKey: true, messageCount: 1), .typing),
+            (Inputs(panelIsKey: true, messageCount: 2), .conversation),
+            (Inputs(panelIsKey: true, messageCount: 2, hasOutcome: true), .conversation),
+            (Inputs(messageCount: 2, hasOutcome: true), .finished),
+            (Inputs(hasInput: true), .typing),
+            (Inputs(hasInput: true, hasOutcome: true), .finished),
+        ]
+        for (inputs, expected) in cases {
+            XCTAssertEqual(CommandBarSurface.resolve(inputs), expected, String(describing: inputs))
+        }
         XCTAssertEqual(CommandBarSurface.resting.width, 220)
         XCTAssertEqual(CommandBarSurface.typing.width, 520)
-    }
-
-    func testConfirmationWinsOverEverything() {
-        let inputs = Inputs(confirming: true, listening: true, settling: true, busy: true, panelIsKey: true,
-                            hasInput: true, newestIsError: true, messageCount: 5, hasOutcome: true)
-        XCTAssertEqual(CommandBarSurface.resolve(inputs), .confirming)
-    }
-
-    func testListeningSteersWhileBusy() {
-        XCTAssertEqual(CommandBarSurface.resolve(Inputs(listening: true)), .listening)
-        XCTAssertEqual(CommandBarSurface.resolve(Inputs(listening: true, busy: true)), .steering)
-    }
-
-    func testTranscribingBeforeBusy() {
-        XCTAssertEqual(CommandBarSurface.resolve(Inputs(settling: true, panelIsKey: true)), .transcribing)
-    }
-
-    func testBusyIsWorkingUnlessFocusedOrDrafting() {
-        XCTAssertEqual(CommandBarSurface.resolve(Inputs(busy: true)), .working)
-        XCTAssertEqual(CommandBarSurface.resolve(Inputs(busy: true, panelIsKey: true)), .steering)
-        XCTAssertEqual(CommandBarSurface.resolve(Inputs(busy: true, hasInput: true)), .steering)
-        // An old error doesn't show while a new task runs.
-        XCTAssertEqual(CommandBarSurface.resolve(Inputs(busy: true, newestIsError: true)), .working)
-    }
-
-    func testErrorUntilDismissed() {
-        XCTAssertEqual(CommandBarSurface.resolve(Inputs(panelIsKey: true, newestIsError: true, messageCount: 3)), .error)
-        XCTAssertEqual(CommandBarSurface.resolve(Inputs(panelIsKey: true, newestIsError: true, errorDismissed: true,
-                                                        messageCount: 3)), .conversation)
-        XCTAssertEqual(CommandBarSurface.resolve(Inputs(newestIsError: true, errorDismissed: true)), .resting)
-    }
-
-    func testFocusedIdleBar() {
-        XCTAssertEqual(CommandBarSurface.resolve(Inputs(panelIsKey: true, messageCount: 1)), .typing)
-        XCTAssertEqual(CommandBarSurface.resolve(Inputs(panelIsKey: true, messageCount: 2)), .conversation)
-        XCTAssertEqual(CommandBarSurface.resolve(Inputs(panelIsKey: true, messageCount: 2, hasOutcome: true)), .conversation)
-    }
-
-    func testFinishedThenDraft() {
-        XCTAssertEqual(CommandBarSurface.resolve(Inputs(messageCount: 2, hasOutcome: true)), .finished)
-        XCTAssertEqual(CommandBarSurface.resolve(Inputs(hasInput: true)), .typing)
-        XCTAssertEqual(CommandBarSurface.resolve(Inputs(hasInput: true, hasOutcome: true)), .finished)
     }
 }
 
@@ -170,7 +145,6 @@ final class CommandBarTimingTests: XCTestCase {
         var arming = CommandBarEscapeArming()
         let result = arming.handlePress(at: 1, confirming: false, busy: true, hasInput: false, showsError: false)
         XCTAssertEqual(result, CommandBarEscapeResult(armStop: true))
-        XCTAssertFalse(result.hide)
     }
 
     func testCollapseDelay() {

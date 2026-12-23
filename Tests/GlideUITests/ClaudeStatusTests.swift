@@ -2,6 +2,7 @@ import Combine
 import Foundation
 import XCTest
 import GlideCore
+import GlideTestSupport
 @testable import Glide
 
 /// A Claude Code check that answers only when the test says so, in the order the checks started (a cancelled one
@@ -41,7 +42,7 @@ final class ClaudeStatusTests: XCTestCase {
     private var subscriptions: Set<AnyCancellable> = []
 
     override func tearDown() {
-        for suite in suites { UserDefaults().removePersistentDomain(forName: suite) }
+        for suite in suites { InMemoryDefaults().removePersistentDomain(forName: suite) }
         suites = []
         subscriptions = []
         super.tearDown()
@@ -50,7 +51,7 @@ final class ClaudeStatusTests: XCTestCase {
     private func makeSettings(_ label: String) -> AppSettings {
         let suite = "app.hyperglide.tests.claude-status.\(label).\(UUID().uuidString)"
         suites.append(suite)
-        let defaults = UserDefaults(suiteName: suite)!
+        let defaults = InMemoryDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
         let settings = AppSettings(defaults: defaults, preferredLanguages: ["en-US"])
         settings.claudePath = "/a/claude"

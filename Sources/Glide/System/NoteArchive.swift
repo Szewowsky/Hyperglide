@@ -7,6 +7,15 @@ enum NoteCommand: Equatable, Sendable {
     enum PositionScope: Hashable, Sendable {
         case all, images, texts
 
+        /// What a command calls an entry of this kind, in the interface language.
+        var spokenNoun: String {
+            switch self {
+            case .all: L10n.tr("notes.phrase.entry")
+            case .images: L10n.tr("notes.phrase.image")
+            case .texts: L10n.tr("notes.phrase.text")
+            }
+        }
+
         func includes(_ note: ClipNote) -> Bool {
             self == .all || (note.hasImage ? self == .images : self == .texts)
         }

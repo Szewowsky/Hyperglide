@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 import XCTest
 import GlideCore
+import GlideTestSupport
 @testable import Glide
 
 /// The first run's pages, the window that follows them, and the picker of the bar and the orb.
@@ -20,7 +21,7 @@ final class OnboardingLookTests: XCTestCase {
 
     override func tearDown() async throws {
         AccessibleTexts.enable(false)
-        for suite in suites { UserDefaults().removePersistentDomain(forName: suite) }
+        for suite in suites { InMemoryDefaults().removePersistentDomain(forName: suite) }
         AppearanceStore.shared.follow(AppSettings(defaults: nil))
         AppearanceStore.shared.set(AppearanceStyle())
         L10n.setSelection(.system)
@@ -29,7 +30,7 @@ final class OnboardingLookTests: XCTestCase {
     private func makeDefaults() -> UserDefaults {
         let suite = "app.glide.tests.onboarding-look-\(UUID().uuidString)"
         suites.append(suite)
-        return UserDefaults(suiteName: suite)!
+        return InMemoryDefaults(suiteName: suite)!
     }
 
     private func makeSettings(_ defaults: UserDefaults? = nil, language: InterfaceLanguage = .polish) -> AppSettings {
@@ -311,10 +312,15 @@ final class OnboardingLookTests: XCTestCase {
         defer { window.close() }
         for page in OnboardingPage.allCases {
             pager.go(to: page)
-            try await settle(window)
+            window.contentView?.layoutSubtreeIfNeeded()
+            try await eventually { pager.heights[page] != nil }
             let height = try XCTUnwrap(pager.heights[page])
-            XCTAssertEqual(window.frame.height, ceil(height) + OnboardingFooterBar.height, accuracy: 1, "\(page)")
-            XCTAssertFalse(pager.overflows)
+            // The screen of a CI machine is lower than some pages.
+            let whole = ceil(height) + OnboardingFooterBar.height
+            let room = try XCTUnwrap(window.screen ?? NSScreen.main).visibleFrame.height
+            try await eventually { abs(window.frame.height - min(whole, room)) <= 1 && pager.overflows == (whole > room) }
+            XCTAssertEqual(window.frame.height, min(whole, room), accuracy: 1, "\(page)")
+            XCTAssertEqual(pager.overflows, whole > room, "\(page)")
             XCTAssertEqual(window.frame.width, 560)
         }
     }
@@ -327,38 +333,46 @@ final class OnboardingLookTests: XCTestCase {
         window.contentView?.layoutSubtreeIfNeeded()
         XCTAssertNotNil(pager.heights[.climate], "known before the window is shown")
         try await settle(window)
-        window.setFrameTopLeftPoint(NSPoint(x: 100, y: (NSScreen.main?.visibleFrame.maxY ?? 900) - 5))
+        let visible = try XCTUnwrap(window.screen ?? NSScreen.main).visibleFrame
+        window.setFrameTopLeftPoint(NSPoint(x: visible.minX, y: visible.maxY))
         window.orderFrontRegardless()
         try XCTSkipIf(!window.isVisible || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
-        try await settle(window)
         let top = window.frame.maxY
-        func sample(milliseconds: Int) async throws -> [CGFloat] {
+        let tall = min(ceil(try XCTUnwrap(pager.heights[.presence])) + OnboardingFooterBar.height, visible.height)
+        // Leave a measurable travel distance even when the screen clips both pages.
+        if tall - window.frame.height < 50 {
+            pager.measured(tall - OnboardingFooterBar.height - 100, of: .climate)
+            try await eventually { abs(window.frame.height - (tall - 100)) <= 1 }
+        }
+        let short = window.frame.height
+        XCTAssertGreaterThan(tall, short)
+
+        func sample(until done: (CGFloat) -> Bool) async throws -> [CGFloat] {
             var heights: [CGFloat] = []
-            let end = Date().addingTimeInterval(Double(milliseconds) / 1000)
-            while Date() < end {
+            let deadline = ContinuousClock.now + .seconds(5)
+            repeat {
                 try await Task.sleep(for: .milliseconds(8))
                 heights.append(window.frame.height)
                 XCTAssertEqual(window.frame.maxY, top, accuracy: 1)
-            }
+            } while !done(window.frame.height) && ContinuousClock.now < deadline
             return heights
         }
-        func target(_ page: OnboardingPage) throws -> CGFloat { try ceil(XCTUnwrap(pager.heights[page])) + OnboardingFooterBar.height }
 
-        let short = window.frame.height
         pager.next()
-        let growing = try await sample(milliseconds: 500)
+        let growing = try await sample { abs($0 - tall) <= 1 }
         XCTAssertEqual(growing, growing.sorted(), "never back and forth")
-        XCTAssertGreaterThan(Set(growing.map { $0.rounded() }).count, 5, "a glide, not a jump: \(growing)")
-        XCTAssertEqual(try XCTUnwrap(growing.last), try target(.presence), accuracy: 1)
+        let distinct = Set(growing.map { $0.rounded() })
+        XCTAssertGreaterThan(distinct.count, max(1, min(5, growing.count / 5)), "a glide, not a jump: \(growing)")
+        XCTAssertEqual(try XCTUnwrap(growing.last), tall, accuracy: 1)
 
         pager.back()
-        let turned = try await sample(milliseconds: 90)
+        let turned = try await sample { $0 < tall - 1 }
         let middle = try XCTUnwrap(turned.last)
-        XCTAssertTrue(middle > short && middle < growing.last!, "\(turned)")
+        XCTAssertTrue(middle > short && middle < tall, "\(turned)")
         pager.next()
-        let again = try await sample(milliseconds: 500)
-        XCTAssertGreaterThanOrEqual(again.min()!, short + 1, "turns round where it is")
-        XCTAssertEqual(try XCTUnwrap(again.last), try target(.presence), accuracy: 1)
+        let again = try await sample { abs($0 - tall) <= 1 }
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(again.min()), short + 1, "turns round where it is")
+        XCTAssertEqual(try XCTUnwrap(again.last), tall, accuracy: 1)
     }
 
     func testAPageTallerThanTheScreenScrolls() async throws {
@@ -369,13 +383,13 @@ final class OnboardingLookTests: XCTestCase {
         let screen = try XCTUnwrap((window.screen ?? NSScreen.main)?.visibleFrame.height)
         pager.measured(screen + 200, of: .climate)
         XCTAssertTrue(pager.overflows)
-        try await settle(window)
+        try await eventually { abs(window.frame.height - screen) <= 1 }
         XCTAssertEqual(window.frame.height, screen, accuracy: 1)
         // Hidden and shown again, or on another display: still reachable.
         pager.overflows = false
         controller.windowDidChangeScreen(Notification(name: NSWindow.didChangeScreenNotification))
         XCTAssertTrue(pager.overflows)
-        pager.measured(400, of: .climate)
+        pager.measured(screen / 2, of: .climate)
         XCTAssertFalse(pager.overflows)
     }
 
@@ -444,7 +458,7 @@ final class OnboardingLookTests: XCTestCase {
 
     /// Pictures for a visual check in `HG_ONB_RENDERS`; skipped without it.
     func testRendersAllPagesAndTheBehaviorSection() async throws {
-        guard let path = ProcessInfo.processInfo.environment["HG_ONB_RENDERS"], !path.isEmpty else { return }
+        guard let path = ProcessInfo.processInfo.environment["HG_ONB_RENDERS"], !path.isEmpty else { throw XCTSkip("manual onboarding previews") }
         let folder = URL(fileURLWithPath: path, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         func save(_ window: NSWindow, _ name: String) { XCTAssertTrue(window.uiDebugSnapshot(to: folder.appendingPathComponent("\(name).png")).hasPrefix("window ")) }

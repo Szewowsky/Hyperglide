@@ -17,8 +17,28 @@ public enum InstantCommands {
     ///     own windows ("paste" into a Settings field), so they all go to the model, which hands activation
     ///     back first. Scrolls and `open` stay instant.
     ///   - lastScroll: The last instant scroll and when it ran, for "again" / "more".
+    ///   - tolerant: Also reads Polish command words written as they sound (`HeardSpelling`). Off, only the words as
+    ///     written count: the user's own phrases are checked against those.
     public static func actions(for instruction: String, frontmostBundleID: String? = nil, frontIsSelf: Bool = false,
-                               lastScroll: (at: Date, dy: Int)? = nil, now: Date = Date()) -> [Action]? {
+                               lastScroll: (at: Date, dy: Int)? = nil, now: Date = Date(),
+                               tolerant: Bool = false) -> [Action]? {
+        func read(_ text: String) -> [Action]? {
+            actionsAsWritten(for: text, frontmostBundleID: frontmostBundleID, frontIsSelf: frontIsSelf,
+                             lastScroll: lastScroll, now: now)
+        }
+        if let actions = read(instruction) { return actions }
+        guard tolerant, HeardSpelling.isPlain(instruction), let corrected = HeardSpelling.corrected(instruction),
+              let actions = read(corrected) else { return nil }
+        guard case .open(let target)? = actions.first else { return actions }
+        // Only the verb is corrected. The app's name stays as it was said and passes the same checks.
+        let said = normalized(instruction).split(separator: " ")
+        guard said.count == normalized(corrected).split(separator: " ").count else { return nil }
+        let name = said.suffix(target.split(separator: " ").count).joined(separator: " ")
+        return open("open \(name)", original: instruction).map { [$0] }
+    }
+
+    private static func actionsAsWritten(for instruction: String, frontmostBundleID: String?, frontIsSelf: Bool,
+                                         lastScroll: (at: Date, dy: Int)?, now: Date) -> [Action]? {
         let text = normalized(instruction)
         guard !text.isEmpty, text.count <= 60 else { return nil }
         if frontIsSelf, globalShortcuts[text] != nil || tabShortcuts[text] != nil || browserShortcuts[text] != nil {
@@ -41,7 +61,7 @@ public enum InstantCommands {
     // MARK: Grammar
 
     /// Shortcuts that mean the same in nearly every Mac app.
-    private static let globalShortcuts: [String: KeyCombo] = [
+    static let globalShortcuts: [String: KeyCombo] = [
         "new window": KeyCombo(modifiers: [.command], key: "n"),
         "open a new window": KeyCombo(modifiers: [.command], key: "n"),
         "nowe okno": KeyCombo(modifiers: [.command], key: "n"),
@@ -96,7 +116,7 @@ public enum InstantCommands {
     ]
 
     /// Tab shortcuts, only for apps with tabs (`KnownApps.tabbedBundleIDs`).
-    private static let tabShortcuts: [String: KeyCombo] = [
+    static let tabShortcuts: [String: KeyCombo] = [
         "new tab": KeyCombo(modifiers: [.command], key: "t"),
         "open a new tab": KeyCombo(modifiers: [.command], key: "t"),
         "open new tab": KeyCombo(modifiers: [.command], key: "t"),
@@ -143,7 +163,7 @@ public enum InstantCommands {
     ]
 
     /// Browser shortcuts, only for browsers (`KnownApps.browserBundleIDs`).
-    private static let browserShortcuts: [String: KeyCombo] = [
+    static let browserShortcuts: [String: KeyCombo] = [
         "reload": KeyCombo(modifiers: [.command], key: "r"),
         "reload the page": KeyCombo(modifiers: [.command], key: "r"),
         "refresh": KeyCombo(modifiers: [.command], key: "r"),
@@ -189,7 +209,7 @@ public enum InstantCommands {
     /// Lines in a "page down".
     static let pageLines = 25
 
-    private static let scrollCommands: [String: Action] = {
+    static let scrollCommands: [String: Action] = {
         var map: [String: Action] = [:]
         let enAmounts: [String: Int] = ["": 5, " a bit": 2, " a little": 2, " a lot": 15, " more": 5, " a page": pageLines]
         for (direction, sign) in [("down", 1), ("up", -1)] {
@@ -306,7 +326,11 @@ public enum InstantCommands {
                   target.allSatisfy({ $0.isLetter || $0.isNumber || $0 == " " || $0 == "-" || $0 == "." }) else { return nil }
         }
         // The user's own spelling (the app name's case matters for display, not for launching).
-        return .open(extractOriginalTarget(from: original, foldedTarget: target))
+        let said = extractOriginalTarget(from: original, foldedTarget: target)
+        // Anything the launcher may take for an address (“straße.digital” too) and that can't be read back as written
+        // could be another site.
+        if looksLikeAddress || target.contains("."), !original.contains(said) { return nil }
+        return .open(said)
     }
 
     private static func isAddress(_ target: String) -> Bool {

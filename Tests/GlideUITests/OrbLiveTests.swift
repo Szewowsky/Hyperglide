@@ -1,6 +1,7 @@
 import AppKit
 import XCTest
 import GlideCore
+import GlideTestSupport
 @testable import Glide
 
 /// What only a window on the real screen can show: which pixels take a click, the spring, a press on a SwiftUI button and
@@ -36,8 +37,8 @@ final class OrbLiveTests: XCTestCase {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["GLIDE_ORB_LIVE"] == "1", "shows a window; run by hand")
         _ = NSApplication.shared
         let suite = "OrbLiveTests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { UserDefaults().removePersistentDomain(forName: suite) }
+        let defaults = try XCTUnwrap(InMemoryDefaults(suiteName: suite))
+        defer { InMemoryDefaults().removePersistentDomain(forName: suite) }
         let settings = AppSettings(defaults: defaults, preferredLanguages: ["pl-PL"])
         let bar = CommandPanelController(settings: settings, offscreen: true, studioMode: GlideStudioMode(defaults: defaults))
         let delegate = Bar()

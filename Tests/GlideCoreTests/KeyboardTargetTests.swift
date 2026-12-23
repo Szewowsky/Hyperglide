@@ -6,34 +6,23 @@ final class KeyboardTargetTests: XCTestCase {
 
     // MARK: - verdict
 
-    func testNoPendingAppProceeds() {
-        XCTAssertEqual(KeyboardTarget.verdict(pending: nil, front: 7, ownPID: own, deadlinePassed: false), .proceed)
-        XCTAssertEqual(KeyboardTarget.verdict(pending: nil, front: nil, ownPID: own, deadlinePassed: true), .proceed)
-    }
-
-    func testMatchingFrontAppProceeds() {
-        XCTAssertEqual(KeyboardTarget.verdict(pending: 42, front: 42, ownPID: own, deadlinePassed: false), .proceed)
-        XCTAssertEqual(KeyboardTarget.verdict(pending: 42, front: 42, ownPID: own, deadlinePassed: true), .proceed)
-        XCTAssertEqual(KeyboardTarget.verdict(pending: -1, front: -1, ownPID: own, deadlinePassed: true), .refuse, "two apps may both be -1")
-    }
-
-    func testGlideInFrontWaitsThenRefuses() {
-        XCTAssertEqual(KeyboardTarget.verdict(pending: 42, front: own, ownPID: own, deadlinePassed: false), .wait)
-        XCTAssertEqual(KeyboardTarget.verdict(pending: 42, front: own, ownPID: own, deadlinePassed: true), .refuse)
-    }
-
-    func testOwnPIDNeverCountsAsTheTarget() {
-        XCTAssertEqual(KeyboardTarget.verdict(pending: own, front: own, ownPID: own, deadlinePassed: false), .wait)
-    }
-
-    func testOtherAppWaitsThenRefusesAtDeadline() {
-        XCTAssertEqual(KeyboardTarget.verdict(pending: 42, front: 7, ownPID: own, deadlinePassed: false), .wait)
-        XCTAssertEqual(KeyboardTarget.verdict(pending: 42, front: 7, ownPID: own, deadlinePassed: true), .refuse)
-    }
-
-    func testUnreadableFrontAppWaits() {
-        XCTAssertEqual(KeyboardTarget.verdict(pending: 42, front: nil, ownPID: own, deadlinePassed: false), .wait)
-        XCTAssertEqual(KeyboardTarget.verdict(pending: 42, front: nil, ownPID: own, deadlinePassed: true), .refuse)
+    func testVerdictBeforeAndAtDeadline() {
+        let cases: [(Int32?, Int32?, KeyboardTarget.Verdict, KeyboardTarget.Verdict)] = [
+            (nil, 7, .proceed, .proceed),
+            (nil, nil, .proceed, .proceed),
+            (42, 42, .proceed, .proceed),
+            (-1, -1, .wait, .refuse), // Two apps may both be -1.
+            (42, own, .wait, .refuse),
+            (own, own, .wait, .refuse),
+            (42, 7, .wait, .refuse),
+            (42, nil, .wait, .refuse),
+        ]
+        for (pending, front, before, atDeadline) in cases {
+            for (expired, expected) in [(false, before), (true, atDeadline)] {
+                XCTAssertEqual(KeyboardTarget.verdict(pending: pending, front: front, ownPID: own, deadlinePassed: expired),
+                               expected, "pending \(String(describing: pending)), front \(String(describing: front)), expired \(expired)")
+            }
+        }
     }
 
     func testRefusalMessageNamesBothAppsAndAsksToLook() {

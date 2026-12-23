@@ -10,7 +10,7 @@ import Speech
 /// with a sibling `.txt` (the reference transcript) is transcribed by
 ///   - Apple SpeechAnalyzer + SpeechTranscriber in file mode (macOS 26+), the live engine's model,
 ///   - Cohere Transcribe 2.0 Nano (clean mode), a local final-text option, and
-///   - Parakeet TDT v3,
+///   - Parakeet TDT v3, without a language and with the one of `--locale`, as the app asks,
 /// and the word error rate and per-clip time of each are printed. Times are warm: each engine first
 /// transcribes the first clip once untimed, and that first-call time (Neural Engine compile, model
 /// load) is reported separately, as are download and load times. Models download on first use: Cohere
@@ -65,7 +65,10 @@ enum TranscribeBench {
         runs.append(await runApple(clips, locale: Locale(identifier: localeID)))
         runs.append(await runCohere(clips, localeID: localeID))
         if !arguments.contains("--no-parakeet") {
-            runs.append(await runParakeet(clips))
+            let language = VoiceModelLanguages.language(forLocaleIdentifier: localeID, model: .parakeetV3)
+                .flatMap(VoiceModelStore.parakeetLanguage)
+            runs.append(await runParakeet(clips, language: nil))
+            if let language { runs.append(await runParakeet(clips, language: language)) }
         }
         report(clips: clips, runs: runs, verbose: verbose)
 
@@ -193,8 +196,8 @@ enum TranscribeBench {
         return run
     }
 
-    private static func runParakeet(_ clips: [Clip]) async -> EngineRun {
-        var run = EngineRun(name: "Parakeet TDT v3 (comparison)")
+    private static func runParakeet(_ clips: [Clip], language: Language?) async -> EngineRun {
+        var run = EngineRun(name: "Parakeet TDT v3 (\(language.map { "language \($0.rawValue)" } ?? "no language"))")
         do {
             print("Parakeet TDT v3: downloading if needed and loading…")
             let load = try await timed {
@@ -205,11 +208,11 @@ enum TranscribeBench {
             let manager = load.value
             let layers = await manager.decoderLayerCount
             var warmState = TdtDecoderState.make(decoderLayers: layers)
-            let first = try await timed { try await manager.transcribe(clips[0].samples, decoderState: &warmState) }
+            let first = try await timed { try await manager.transcribe(clips[0].samples, decoderState: &warmState, language: language) }
             run.setupNotes.append("first call \(format(first.seconds))")
             for clip in clips {
                 var state = TdtDecoderState.make(decoderLayers: layers)
-                let result = try await timed { try await manager.transcribe(clip.samples, decoderState: &state) }
+                let result = try await timed { try await manager.transcribe(clip.samples, decoderState: &state, language: language) }
                 run.texts.append(result.value.text)
                 run.seconds.append(result.seconds)
             }

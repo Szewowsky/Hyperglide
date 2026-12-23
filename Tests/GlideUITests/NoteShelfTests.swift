@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 import XCTest
 import GlideCore
+import GlideTestSupport
 @testable import Glide
 
 @MainActor
@@ -178,8 +179,8 @@ final class NoteShelfTests: XCTestCase {
 
     func testNeverScreenshotsIsARealBlocker() async throws {
         let domain = "glide.notes.test-\(UUID().uuidString)"
-        defer { UserDefaults.standard.removePersistentDomain(forName: domain) }
-        let settings = AppSettings(defaults: UserDefaults(suiteName: domain)!)
+        defer { InMemoryDefaults().removePersistentDomain(forName: domain) }
+        let settings = AppSettings(defaults: InMemoryDefaults(suiteName: domain)!)
         settings.screenshotPolicy = .never
         do { _ = try await NoteCapture.read(.screen, settings: settings); XCTFail() } catch NoteError.disabled {}
         let text = try await NoteCapture.read(.text, settings: settings)
@@ -242,8 +243,8 @@ final class NoteShelfTests: XCTestCase {
 
     func testNoteShelfCaptureConsentAppliesOnOpenLiveCloseReopenAndPresentationModeWithoutAutoOpening() async throws {
         let domain = "glide.notes.capture.test-\(UUID().uuidString)"
-        defer { UserDefaults.standard.removePersistentDomain(forName: domain) }
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
+        defer { InMemoryDefaults().removePersistentDomain(forName: domain) }
+        let defaults = try XCTUnwrap(InMemoryDefaults(suiteName: domain))
         let mode = GlideStudioMode(defaults: defaults)
         let shelf = NoteShelf(archive: archive, studioMode: mode, offscreen: true) { _ in
             XCTFail("No capture")
@@ -312,8 +313,8 @@ final class NoteShelfTests: XCTestCase {
     func testNoteShelfCaptureConsentIsSessionOnlyAndSettingsToggleRendersInPolishAndEnglish() throws {
         addTeardownBlock { L10n.setSelection(.system) }
         let domain = "glide.notes.settings.test-\(UUID().uuidString)"
-        defer { UserDefaults.standard.removePersistentDomain(forName: domain) }
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
+        defer { InMemoryDefaults().removePersistentDomain(forName: domain) }
+        let defaults = try XCTUnwrap(InMemoryDefaults(suiteName: domain))
 
         let mode = GlideStudioMode(defaults: defaults)
         XCTAssertNil(defaults.persistentDomain(forName: domain))

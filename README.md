@@ -1,16 +1,16 @@
 # Hyperglide
 
-**[Download Hyperglide 0.6.0 Preview 7.1 for Mac (DMG)](https://github.com/Szewowsky/Hyperglide/releases/download/v0.6.0-preview.7.1/Hyperglide-0.6.0-preview.7.1-arm64.dmg)**
+**[Download Hyperglide 0.6.0 Preview 8 for Mac (DMG)](https://github.com/Szewowsky/Hyperglide/releases/download/v0.6.0-preview.8/Hyperglide-0.6.0-preview.8-arm64.dmg)**
 
-Apple Silicon · macOS 14+ · Build 30 · Signed with Developer ID and notarized by Apple
+Apple Silicon · macOS 14+ · Build 33 · Signed with Developer ID and notarized by Apple
 
-This is a test build. The source on `main` matches it (0.6.0 Preview 7.1, build 30). See [what's new](CHANGELOG.md).
+This is a test build. The source on `main` matches it (0.6.0 Preview 8, build 33). See [what's new](CHANGELOG.md).
 
 [Installation and SHA-256](#install) · [Instrukcja po polsku](docs/INSTRUKCJA.md) · [Upstream Glide](https://github.com/kendrekaran/glide)
 
 <p align="center"><img src="docs/images/settings-en.png" alt="Appearance settings with a live preview, six presets and colors" width="720"></p>
 
-Hyperglide is a fork of [Glide](https://github.com/kendrekaran/glide). It adds a dark command bar, push-to-talk, a local notebook, Polish voice shortcuts for Screen Studio and T3 Code, and opt-in screen and audio analysis through Codex.
+Hyperglide is a fork of [Glide](https://github.com/kendrekaran/glide). It adds a dark command bar, push-to-talk, a local notebook, English and Polish voice shortcuts for Screen Studio and T3 Code, and opt-in screen and audio analysis through Codex.
 
 Hyperglide is an open-source macOS menu-bar app that lets an AI model operate your Mac in real time. You tell it what you want, by typing or by talking, and it clicks, types and scrolls for you while you watch. You can change your mind halfway through, grab the mouse to pause it, or ask it to point something out on screen instead of doing it.
 
@@ -88,6 +88,22 @@ The dark Hyperglide capsule opens into a composer. Pick a model, click the reaso
 - **Replies.** The reply stays visible while you speak again. When idle, it stays for 8 to 30 seconds based on length, with the timer paused on hover or focus. Click the copy icon to copy it. Focus the bar to review up to 200 messages in memory. New Conversation clears this history.
 - **Minimize.** Rest the pointer on the bar and an X replaces its icon. Clicking it hides the bar; a running task keeps going, and the menu-bar icon changes to a pointer with motion lines until it ends, or to a microphone while Hyperglide listens. A minimized bar comes back by itself only to ask for a confirmation or to show an error that ended the task. With the orb off, it also comes back to show the final reply; with the orb on, the reply appears in the bubble. When it came back for an error or the final reply, it hides again once that collapses, unless you use it; after a confirmation it stays.
 
+### Local voice commands
+
+Hyperglide runs short commands itself, without the model. Say or type the whole phrase:
+
+| Say | What happens |
+| --- | --- |
+| “Switch to Opus”, “Set reasoning effort to high” | Changes the model or its effort |
+| “Save to the Shelf: …”, “Save a screenshot to the Shelf” | Saves your words or a screenshot on the Hyperglide Shelf |
+| “Show the Shelf”, “Copy the latest entry from the Shelf” | Opens the Shelf or copies from it |
+| “Paste the second image”, “Paste the fourth image into T3” | Pastes a Shelf entry without sending |
+| “Open T3 Code”, “Type in T3 Code: …” | Opens T3 Code or prepares a draft there |
+| “Start recording”, “Pause recording”, “Add a marker”, “Stop recording” | Controls Screen Studio; starting asks first |
+| “New thread”, “Turn on conversation mode”, “Hide the bar”, “Clear annotations” | Controls Hyperglide |
+
+**Settings → Commands** has the full list, in Polish when the interface is Polish and in English otherwise. Commands in both languages always work. You can change a phrase, add your own or turn a command off, which turns it off in both languages. Longer sentences, questions and negations go to the model.
+
 ### Keyboard shortcuts
 
 | Keys | Where | What it does |
@@ -99,7 +115,7 @@ The dark Hyperglide capsule opens into a composer. Pick a model, click the reaso
 | Escape, Escape | Anywhere, while a task runs | Stop the task. The first press in the bar shows "Esc again to stop"; the second must follow within a second. |
 | Escape | Command bar | Decline a confirmation; otherwise clear the field, dismiss an error, or hide an idle bar. |
 | ⌘D | Focused command bar | Same as the microphone. Each pause sends an instruction to Hyperglide. Press again to send the last words and stop listening, or press Escape to discard the current utterance. |
-| ⌘, | Focused command bar | Open Settings. The gear button and “Otwórz ustawienia Hyperglide” also work. |
+| ⌘, | Focused command bar | Open Settings. The gear button and “Open Hyperglide settings” also work. |
 
 ## Quick start
 
@@ -114,9 +130,9 @@ The dark Hyperglide capsule opens into a composer. Pick a model, click the reaso
 
 You can compare the downloaded file with this SHA-256 checksum.
 
-`97bc64ffa7efb49840acf1c276001b6f37095a4e4c8a3917a6b3e74973ff7558`
+`1aba7dc9ae25427abf47bc6b6f0f468093f80188a768f890dd497c4e66f248bc`
 
-1. [Download the signed Preview 7.1 DMG](https://github.com/Szewowsky/Hyperglide/releases/download/v0.6.0-preview.7.1/Hyperglide-0.6.0-preview.7.1-arm64.dmg) and quit any running copy of Hyperglide. Other versions are on the repository's [Releases](https://github.com/Szewowsky/Hyperglide/releases) page.
+1. [Download the signed Preview 8 DMG](https://github.com/Szewowsky/Hyperglide/releases/download/v0.6.0-preview.8/Hyperglide-0.6.0-preview.8-arm64.dmg) and quit any running copy of Hyperglide. Other versions are on the repository's [Releases](https://github.com/Szewowsky/Hyperglide/releases) page.
 2. Open the DMG and drag `Hyperglide.app` onto the `Applications` shortcut. If an older `Glide.app` is running, quit it first; on first launch Hyperglide migrates your settings, Keychain keys, notes, and voice models automatically without deleting the old `Glide` preferences domain.
 3. Open **Hyperglide** from Applications. Hyperglide has no Dock icon - it lives in the menu bar, and **⌃⌥Space** (Control-Option-Space) opens the command bar.
 4. On first launch, follow the setup prompt to grant **Accessibility**, **Screen Recording**, and (for voice) **Microphone** and **Speech Recognition** in **System Settings → Privacy & Security** (see [Grant permissions](#grant-permissions)). Because Hyperglide uses its own bundle identifier (`app.hyperglide.mac`), re-grant permissions and re-enable **Launch at login** if you are upgrading from `Glide.app`.
@@ -255,11 +271,12 @@ Drawings accept a color name or hex value at the end: `circle #4 "here" red`.
 - **Voice** selects the microphone for Hyperglide, recognition language and push-to-talk. The pause length applies to continuous listening (⌘D).
 - **Transcription** offers Apple Speech or one local model at a time. Installed voice models stay in `~/Library/Application Support/Hyperglide/Models`. Cohere uses roughly 600 MB, Parakeet roughly 640 MB. First load may take longer while Core ML prepares the Neural Engine.
 - **Speak replies**: read the model's messages aloud.
-- **Commands** lists the local Polish shortcuts. Clicking a phrase copies it for use in the bar.
+- **Commands** lists the [local voice commands](#local-voice-commands) in the interface language. Clicking a phrase copies it for use in the bar.
 - **Shortcuts** lets you record separate combinations for Hyperglide and Astra clips.
 - **Astra clips** is off by default. Choose **Codex (ChatGPT sign-in)** and `gpt-6.3-astra`, enable the option, then hold **⌃⌥V** during playback. Hyperglide displays a Polish description and reads it aloud if **Speak replies** is on. The clip response is displayed as text only.
 - **Behavior → Screen drawings** controls pointer dismissal and the 8-second timer independently. Disable both to keep marks until cleared or the next task starts. With pointer dismissal off, hover reveals a remove button outside presentation mode.
 - **Launch at login** (**Behavior → Uruchamiaj przy starcie systemu**, also in the menu-bar menu): registers Hyperglide with macOS Login Items (`SMAppService.mainApp`) so it starts quietly in the background without opening the bar or settings.
+- **Updates** (**Behavior → Updates**): your version, a switch for the daily check and **Check Now**. The window with a new version waits until Hyperglide is idle, and nothing downloads, installs or restarts without a click.
 - **Pause when I use the mouse or keyboard**: on by default.
 - **Run simple requests instantly**: "open Safari", "go to github.com", "new tab", "undo", "scroll down", "page down" and similar requests run at once, without asking the model; "again" or "more" shortly after an instant scroll repeats it. Shortcuts that mean different things in different apps only run instantly where they mean what you asked: "reload", "go back" and "go forward" in browsers, tab shortcuts in browsers, Finder and the terminals. Anything else, anything longer, or an `open` that fails, goes to the model as usual. On by default.
 - **App notes**: short tips about common apps (⌘L in browsers, ⇧⌘G in Finder, Return sends in Slack) are added to what the model sees. Add your own, or hide a built-in one with an empty string, in `~/Library/Application Support/Hyperglide/AppNotes.json`, keyed by bundle id: `{"com.apple.Safari": "I keep work tabs pinned on the left"}`. Read at launch.
@@ -295,7 +312,7 @@ When I ask "how" or "where" to do something in an app, point to the controls on 
 
 ## Privacy
 
-Hyperglide has no server. What it sends, and where, depends only on the provider you select.
+Hyperglide has no server. What it sends, and where, depends only on the provider you select. The one exception is the update check below.
 
 **What is sent with each step:**
 
@@ -315,7 +332,9 @@ Hyperglide has no server. What it sends, and where, depends only on the provider
 | Ollama, LM Studio | The server at the address you chose. With a server on another computer, screen data travels to that computer. |
 | Custom endpoints | The server you entered. A change of host, port or protocol requires your approval before Hyperglide can send the saved key there. |
 
-**Shelf requests in your own words.** When you ask for a Shelf entry in words the local grammar doesn't know and an API model or Claude Code is active, that model gets one separate request: your sentence, a list of at most 50 newest entries (number, kind, source app, highlighted row) and the **captions of screenshots**, cut to 120 characters. Images and the content of text notes, selections and clipboard entries are never included, and the list never becomes part of an ordinary task. Hyperglide tells you about this once before the first list goes out. Turn it off with **Settings → Commands → Let the model recognize commands I don't know**; then the list is never sent. With Claude Code it goes to a separate one-time process without tools. Codex and OpenCode don't get it yet. An entry you paste is on screen from then on and can reach the model with the next task, as after pasting it by hand.
+**Shelf requests in your own words.** (Polish requests only for now.) When you ask for a Shelf entry in words the local grammar doesn't know and an API model or Claude Code is active, that model gets one separate request: your sentence, a list of at most 50 newest entries (number, kind, source app, highlighted row) and the **captions of screenshots**, cut to 120 characters. Images and the content of text notes, selections and clipboard entries are never included, and the list never becomes part of an ordinary task. Hyperglide tells you about this once before the first list goes out. Turn it off with **Settings → Commands → Let the model recognize commands I don't know**; then the list is never sent. With Claude Code it goes to a separate one-time process without tools. Codex and OpenCode don't get it yet. An entry you paste is on screen from then on and can reach the model with the next task, as after pasting it by hand.
+
+**Updates.** At launch and once a day Hyperglide reads a small file on GitHub to learn whether there is a newer version. GitHub then sees your IP address and the app's version, nothing else. A new version downloads, also from GitHub, only when you click. Turn the check off in **Settings → Behavior → Updates**; **Check Now** there still works.
 
 **Speech.** Apple SpeechAnalyzer or SFSpeechRecognizer provides live words in conversation mode, and in hold mode when no local model is ready or you turned local-only holds off. Apple may use its servers when device recognition is unavailable. The selected local model processes a rolling buffer of up to 35 seconds in memory. Hold mode with a ready local model skips Apple's recognizer entirely. It starts recording when the shortcut goes down; a tap erases that at once. If you turned local-only holds on yourself, Hyperglide refuses to record when the local engine is unavailable. The microphone test uses local input only. After transcription, ordinary requests and custom assistant prompts still go to the selected assistant.
 
@@ -510,7 +529,7 @@ What the fork adds:
 
 - push-to-talk, a hands-free conversation started from any app, and a microphone choice for the app alone;
 - a dark command bar in two layouts, with model and reasoning controls, and redesigned Settings;
-- local Polish voice commands, your own command phrases, and control of Screen Studio and T3 Code;
+- local voice commands in English and Polish, your own command phrases, and control of Screen Studio and T3 Code;
 - the Hyperglide Shelf for dictated text, selections and screenshots;
 - Codex with a ChatGPT sign-in, and opt-in screen and audio clips analyzed by GPT-6.3 Astra;
 - Parakeet TDT v3 as a second local speech model, numbered on-screen steps, and an opt-in latency log.

@@ -2,6 +2,7 @@ import os
 import Security
 import XCTest
 import GlideCore
+import GlideTestSupport
 @testable import Glide
 
 @MainActor
@@ -89,7 +90,7 @@ final class APIKeyStoreTests: XCTestCase {
 
     override func setUp() async throws {
         suite = "app.glide.tests.keys.\(UUID().uuidString)"
-        defaults = UserDefaults(suiteName: suite)
+        defaults = InMemoryDefaults(suiteName: suite)
         settings = AppSettings(defaults: defaults, preferredLanguages: ["en-US"])
         fake = FakeSecItems()
         keys = makeStore()

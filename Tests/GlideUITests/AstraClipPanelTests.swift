@@ -1,5 +1,6 @@
 import XCTest
 import GlideCore
+import GlideTestSupport
 @testable import Glide
 
 /// What the real command bar shows for an Astra clip, driven through the calls AppDelegate makes.
@@ -26,7 +27,7 @@ final class AstraClipPanelTests: XCTestCase {
         APIKeyStore.shared.usesKeychain = false
         usePolishInterface()
         suite = "app.glide.tests.clip-panel-\(UUID().uuidString)"
-        let settings = AppSettings(defaults: UserDefaults(suiteName: suite)!, preferredLanguages: ["pl-PL"])
+        let settings = AppSettings(defaults: InMemoryDefaults(suiteName: suite)!, preferredLanguages: ["pl-PL"])
         settings.hybridBar = false
         let panel = CommandPanelController(settings: settings, offscreen: true)
         let delegate = Delegate()
@@ -35,7 +36,7 @@ final class AstraClipPanelTests: XCTestCase {
     }
 
     override func tearDown() {
-        UserDefaults().removePersistentDomain(forName: suite)
+        InMemoryDefaults().removePersistentDomain(forName: suite)
         super.tearDown()
     }
 

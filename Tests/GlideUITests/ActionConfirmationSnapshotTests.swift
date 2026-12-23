@@ -1,4 +1,5 @@
 import AppKit
+import GlideTestSupport
 import XCTest
 @testable import GlideCore
 @testable import Glide
@@ -174,9 +175,9 @@ extension CommandBarComposerSnapshotTests {
         }
         for (lang, code) in [(InterfaceLanguage.polish, "pl"), (InterfaceLanguage.english, "en")] {
             let suiteName = "app.glide.tests.confirm-private-\(UUID().uuidString)"
-            let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName), code)
+            let defaults = try XCTUnwrap(InMemoryDefaults(suiteName: suiteName), code)
             defaults.removePersistentDomain(forName: suiteName)
-            defer { UserDefaults().removePersistentDomain(forName: suiteName) }
+            defer { InMemoryDefaults().removePersistentDomain(forName: suiteName) }
 
             let settings = AppSettings(defaults: defaults, preferredLanguages: ["en-US"])
             settings.interfaceLanguage = lang
@@ -243,9 +244,9 @@ extension CommandBarComposerSnapshotTests {
         }
         for (lang, code) in [(InterfaceLanguage.polish, "pl"), (InterfaceLanguage.english, "en")] {
             let suiteName = "app.glide.tests.confirm-settings-\(UUID().uuidString)"
-            let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName), code)
+            let defaults = try XCTUnwrap(InMemoryDefaults(suiteName: suiteName), code)
             defaults.removePersistentDomain(forName: suiteName)
-            defer { UserDefaults().removePersistentDomain(forName: suiteName) }
+            defer { InMemoryDefaults().removePersistentDomain(forName: suiteName) }
 
             let settings = AppSettings(defaults: defaults, preferredLanguages: ["en-US"])
             settings.interfaceLanguage = lang

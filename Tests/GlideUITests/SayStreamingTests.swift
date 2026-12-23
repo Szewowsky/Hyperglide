@@ -1,4 +1,5 @@
 import CoreGraphics
+import GlideTestSupport
 import XCTest
 @testable import GlideCore
 @testable import Glide
@@ -84,7 +85,7 @@ final class SayStreamingTests: XCTestCase {
     override func setUp() async throws {
         APIKeyStore.shared.usesKeychain = false
         suite = "app.glide.tests.say-\(UUID().uuidString)"
-        settings = AppSettings(defaults: UserDefaults(suiteName: suite)!)
+        settings = AppSettings(defaults: InMemoryDefaults(suiteName: suite)!)
         build()
     }
 
@@ -104,7 +105,7 @@ final class SayStreamingTests: XCTestCase {
         panel.hide()
         controller = nil
         panel = nil
-        UserDefaults().removePersistentDomain(forName: suite)
+        InMemoryDefaults().removePersistentDomain(forName: suite)
     }
 
     private func until(_ what: String, file: StaticString = #filePath, line: UInt = #line, _ condition: () -> Bool) async {

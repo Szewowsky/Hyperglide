@@ -133,6 +133,8 @@ final class ActionExecutor: ActionExecuting {
         /// Read only in a terminal, and in a browser for what may send a message. Elsewhere the app is enough.
         var focus: ActuationAX.KeyFocus?
 
+        /// The key can choose the marked item of an open menu.
+        var mayChooseMenuItem = false
         var isTerminal: Bool { RiskGate.isTerminal(bundleID: app?.bundleID) }
         /// Nil outside a browser.
         var page: FocusedPage.Kind? { focus?.page?.kind }
@@ -833,7 +835,8 @@ final class ActionExecutor: ActionExecuting {
         try Task.checkCancellation()
         guard let hit else {
             // A Paste in a menu may cover it.
-            if isTerminal(nil) || target.element.map({ isTerminal($0.pid) }) == true { throw ExecutorError.consentStopped(.unverifiable) }
+            if isTerminal(nil, at: target.point) || target.element.map({ isTerminal($0.pid) }) == true
+                || (button == .middle && isOwnerUnknown(at: target.point, hit: nil)) { throw ExecutorError.consentStopped(.unverifiable) }
             if target.element != nil { return false } // `verifyClickPoint` has just checked it, as far as it can be read
             guard before.hit == nil, !before.isRisky else { throw ExecutorError.consentStopped(.unverifiable) }
             guard env.frontmostApp()?.pid == before.frontPID else { throw ExecutorError.consentStopped(.changed) }
@@ -877,7 +880,12 @@ final class ActionExecutor: ActionExecuting {
     /// Asked when the click is judged and again right before it. `hit`: what is at the point, when that was read.
     private func refuseTerminalPaste(_ target: ResolvedTarget, hit: ActuationAX.HitElement?, button: MouseButton) async throws {
         try Task.checkCancellation()
-        guard isTerminal(target.element?.pid ?? hit?.pid) || hit.map({ isTerminal($0.pid) }) == true else { return }
+        guard target.element.map({ isTerminal($0.pid) }) == true || isTerminal(hit?.pid, at: target.point)
+            || (button == .middle && terminalWindow(at: target.point) != nil) else {
+            // What was read may be an overlay that lets the mouse through to the window under it.
+            if button == .middle, isOwnerUnknown(at: target.point, hit: hit) { throw ExecutorError.consentStopped(.unverifiable) }
+            return
+        }
         var candidates: [ActuationAX.HitElement.Control] = []
         var refuses = button == .middle || hit.map { Self.pastes($0, button: button) } == true
         if let element = target.element {
@@ -908,9 +916,37 @@ final class ActionExecutor: ActionExecuting {
         button == .middle || RiskGate.pastes(hit.info) || hit.controls.contains { RiskGate.pastes($0.info) }
     }
 
-    /// By the process, or by the app in front when that can't be told.
-    private func isTerminal(_ pid: pid_t?) -> Bool {
-        RiskGate.isTerminal(bundleID: pid.flatMap(env.bundleID) ?? env.frontmostApp()?.bundleID)
+    /// By the process. When that can't be told, by the app in front and the windows at `point`.
+    private func isTerminal(_ pid: pid_t?, at point: CGPoint? = nil) -> Bool {
+        if let bundleID = pid.flatMap(env.bundleID) { return RiskGate.isTerminal(bundleID: bundleID) }
+        if RiskGate.isTerminal(bundleID: env.frontmostApp()?.bundleID) { return true }
+        return point.flatMap(terminalWindow) != nil
+    }
+
+    private func terminalWindow(at point: CGPoint) -> pid_t? {
+        env.windowOwners(point)?.first { RiskGate.isTerminal(bundleID: env.bundleID($0)) }
+    }
+
+    /// Nothing says whose window is at `point`, so it may be a terminal's. Where no window is, that is the desktop.
+    private func isOwnerUnknown(at point: CGPoint, hit: ActuationAX.HitElement?) -> Bool {
+        guard let owners = env.windowOwners(point) else { return true }
+        // Only the last one counts: the system's own windows above it have no app. One that says what is there is no riddle.
+        return owners.last.map { env.bundleID($0) == nil && $0 != hit?.pid } ?? false
+    }
+
+    /// The process of the terminal a drop at `point` would land in, 0 when there may be one, nil when there is none.
+    /// The windows count also when something was read there: that may be the icon being dragged.
+    private func dropTerminal(at point: CGPoint, hit: ActuationAX.HitElement?) -> pid_t? {
+        if let hit, isTerminal(hit.pid) { return hit.pid }
+        if let owner = terminalWindow(at: point) { return owner }
+        return (hit == nil && isTerminal(nil)) || isOwnerUnknown(at: point, hit: hit) ? 0 : nil
+    }
+
+    /// Return and Space choose the marked item of an open menu, which may be Paste, and nothing says reliably which one it is.
+    /// An open menu takes the keys whatever app is in front.
+    private func refuseTerminalMenuKey(at place: KeyPlace) throws {
+        guard place.mayChooseMenuItem, env.menuOwners().contains(where: { RiskGate.isTerminal(bundleID: env.bundleID($0)) }) else { return }
+        throw ExecutorError.failed("a menu is open in the terminal: click the item you need, or press escape first")
     }
 
     private struct ClickRisk {
@@ -1033,13 +1069,8 @@ final class ActionExecutor: ActionExecuting {
         if case .element(let id) = target, let named = end.element {
             look.pid = named.pid
             // A terminal may cover the named element, also one that doesn't say what is at the point.
-            if let hit, isTerminal(hit.pid) {
-                look.terminal = hit.pid
-            } else if isTerminal(named.pid) {
-                look.terminal = named.pid
-            } else if hit == nil, isTerminal(nil) {
-                look.terminal = 0
-            }
+            look.terminal = dropTerminal(at: end.point, hit: hit)
+            if look.terminal ?? 0 == 0, isTerminal(named.pid) { look.terminal = named.pid }
             look.element = named.axElement
             if let axElement = named.axElement {
                 let live = env.elementIdentity(axElement)
@@ -1061,7 +1092,7 @@ final class ActionExecutor: ActionExecuting {
             }
             return look
         }
-        if isTerminal(hit?.pid) { look.terminal = hit?.pid ?? 0 }
+        look.terminal = dropTerminal(at: end.point, hit: hit)
         guard let hit else { return look }
         let landing = Self.riskyLanding(hit)
         look.landing = landing
@@ -1125,7 +1156,7 @@ final class ActionExecutor: ActionExecuting {
             let point = CGPoint(x: start.x + dx, y: start.y + dy)
             guard let hit = await env.hitElement(point), !RiskGate.committingRoles.contains(hit.info.role), hit.controls.isEmpty, !hit.missesControls,
                   !RiskGate.menuOpenerRoles.contains(hit.info.role), !RiskGate.isTrash(hit.info.label),
-                  !isTerminal(hit.pid) || hit.pid == terminal else { continue }
+                  dropTerminal(at: point, hit: hit).map({ $0 == terminal }) ?? true else { continue }
             return point
         }
         if let press = hooks.press { await press([KeyCombo(key: "escape")]) } else { input.cancelDrag() }
@@ -1135,6 +1166,7 @@ final class ActionExecutor: ActionExecuting {
     /// Text or a file dropped into a terminal is a paste nobody was asked about. Only a drag that selects text may end there: one
     /// that starts in the same terminal, with nothing selected yet that it could carry along.
     private func requireSelecting(from start: ResolvedTarget, in terminal: pid_t) async throws {
+        if terminal == 0, !isTerminal(nil) { throw ExecutorError.consentStopped(.unverifiable) }
         let hit = await env.hitElement(start.point)
         var selected: Int?
         if let hit { selected = await env.textState(hit.element)?.selectionLength }
@@ -1211,6 +1243,14 @@ final class ActionExecutor: ActionExecuting {
         let moreFollows = settings.confirmEveryChange && !isShell && !willPaste(text) && Self.hasText(String(text.dropFirst(ownPart.count)))
         let shownText = moreFollows ? ownPart.filter { $0 != "\t" && !$0.isNewline } + " …" : text
 
+        // Coordinates alone don't say which field the user was asked about.
+        var isAsked = false
+        var askedField: AXUIElement?
+        func rememberField() async {
+            isAsked = true
+            if resolved.element == nil { askedField = await env.hitElement(resolved.point)?.element }
+        }
+
         // Approve before clicking into a field if known risky or confirmEveryChange is active.
         var approvedSet: ApprovedConsent?
         if ConsentGuard.shouldConfirm(action: action, isRisky: setRisky, confirmEveryChange: settings.confirmEveryChange) {
@@ -1227,7 +1267,14 @@ final class ActionExecutor: ActionExecuting {
                 typedText: shownText,
                 typedTextIsSensitive: knownSecure || !kindKnown
             )
+            await rememberField()
             approvedSet = try await requestLiveConsent(request, generation: gen)
+        } else if owedQuestion?.generation == gen {
+            // Before the field is touched: replacing its text is an effect, too. It may have changed during the question.
+            await rememberField()
+            try await askOwedQuestion(gen)
+            guard let now = try? resolve(target), now.point == resolved.point else { throw ExecutorError.consentStopped(.changed) }
+            _ = try await refusePasswordTarget(resolved)
         }
 
         let field: ActuationAX.FocusedField
@@ -1248,6 +1295,10 @@ final class ActionExecutor: ActionExecuting {
                     guard case .point = target, let hit = await env.hitElement(resolved.point),
                           hit.info.isTextInput, hit.info.enabled,
                           hit.pid == env.frontmostApp()?.pid else { throw ExecutorError.consentStopped(.unverifiable) }
+                    if isAsked {
+                        guard let askedField else { throw ExecutorError.consentStopped(.unverifiable) }
+                        guard CFEqual(askedField, hit.element) else { throw ExecutorError.consentStopped(.changed) }
+                    }
                     try refusePassword(hit)
                     try Task.checkCancellation()
                 }
@@ -1258,7 +1309,7 @@ final class ActionExecutor: ActionExecuting {
             }
             try Task.checkCancellation()
             await prepareKeyboard()
-            field = try await focusAfterClick(on: resolved, target: target)
+            field = try await focusAfterClick(on: resolved.element?.axElement ?? askedField, target: target)
         }
         try checkCurrent(gen)
         focusBeforeKey = nil // this target has the focus now
@@ -1458,8 +1509,7 @@ final class ActionExecutor: ActionExecuting {
 
     /// After `set` clicked its target, reads the focus until it lands on the target (see
     /// `SetFocusCheck.decide`) and returns that reading; throws when it never does.
-    private func focusAfterClick(on resolved: ResolvedTarget, target: Target) async throws -> ActuationAX.FocusedField {
-        let axTarget = resolved.element?.axElement
+    private func focusAfterClick(on axTarget: AXUIElement?, target: Target) async throws -> ActuationAX.FocusedField {
         let name: String
         switch target {
         case .element(let id): name = "#\(id)"
@@ -1769,6 +1819,8 @@ final class ActionExecutor: ActionExecuting {
             try Task.checkCancellation()
             let front = place.app
             try refuseControlCharacters(in: part, bundleID: front?.bundleID)
+            place.mayChooseMenuItem = true // also a space, or a letter and then a Return
+            try refuseTerminalMenuKey(at: place)
             var textBefore: ActuationAX.TextState?
             if !pastes, part.hasSuffix("\t") { textBefore = await textBeforeTab(in: field) }
             // Set when the user approved this part.
@@ -2020,6 +2072,8 @@ final class ActionExecutor: ActionExecuting {
             RiskGate.isTerminal(bundleID: bundleID) || (Self.isBrowser(bundleID) && RiskGate.returnSendsInChat(combo))
         }
         try Task.checkCancellation()
+        place.mayChooseMenuItem = !byUser && ["return", "keypadenter", "space"].contains(combo.key)
+        try refuseTerminalMenuKey(at: place)
         let bundleID = place.app?.bundleID
         let appName = place.app?.name ?? L10n.tr("risk.app_fallback")
         let kindUnknown = textField?.security == .unknown
@@ -2143,6 +2197,7 @@ final class ActionExecutor: ActionExecuting {
 
     private func confirmApp(of place: KeyPlace) throws {
         try checkInstantKeyTarget()
+        try refuseTerminalMenuKey(at: place)
         guard let was = place.app, let now = env.frontmostApp() else { throw ExecutorError.consentStopped(.unverifiable) }
         guard now.pid == was.pid, now.bundleID == was.bundleID else { throw ExecutorError.consentStopped(.changed) }
         // Two apps without a process number look the same. Their bundle is enough for a harmless key; text and everything

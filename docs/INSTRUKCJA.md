@@ -4,9 +4,9 @@
 
 ## Instalacja
 
-**[Pobierz Hyperglide 0.6.0 Preview 7.1 (DMG)](https://github.com/Szewowsky/Hyperglide/releases/download/v0.6.0-preview.7.1/Hyperglide-0.6.0-preview.7.1-arm64.dmg)** · build 30 · Apple Silicon · macOS 14 lub nowszy
+**[Pobierz Hyperglide 0.6.0 Preview 8 (DMG)](https://github.com/Szewowsky/Hyperglide/releases/download/v0.6.0-preview.8/Hyperglide-0.6.0-preview.8-arm64.dmg)** · build 33 · Apple Silicon · macOS 14 lub nowszy
 
-To wersja testowa podpisana certyfikatem Developer ID i notaryzowana przez Apple. Publiczny kod na gałęzi `main` odpowiada tej wersji (0.6.0 Preview 7.1, build 30). Suma SHA-256 instalatora wynosi `97bc64ffa7efb49840acf1c276001b6f37095a4e4c8a3917a6b3e74973ff7558`.
+To wersja testowa podpisana certyfikatem Developer ID i notaryzowana przez Apple. Publiczny kod na gałęzi `main` odpowiada tej wersji (0.6.0 Preview 8, build 33). Suma SHA-256 instalatora wynosi `1aba7dc9ae25427abf47bc6b6f0f468093f80188a768f890dd497c4e66f248bc`.
 
 1. Pobierz DMG z linku powyżej i zamknij działającą kopię Hyperglide.
 2. Otwórz obraz DMG i przeciągnij `Hyperglide.app` na skrót folderu `Applications`. Jeśli masz uruchomione starsze `Glide.app`, zamknij je wcześniej; przy pierwszym starcie Hyperglide przeniesie automatycznie Twoje ustawienia, klucze z Pęku kluczy, notatki i pobrane modele mowy (bez usuwania starych ustawień Glide).
@@ -115,9 +115,9 @@ Gdy model lokalny jest gotowy, przytrzymanie skrótu korzysta tylko z niego: w t
 
 ## Własne komendy
 
-W **Ustawienia → Komendy** możesz zmienić frazę startową albo dodać drugi sposób wywołania tej samej czynności.
+W **Ustawienia → Komendy** możesz zmienić frazę startową albo dodać drugi sposób wywołania tej samej czynności. Lista jest w języku interfejsu, a komendy zawsze działają po polsku i po angielsku.
 
-- **Ołówek przy wbudowanej komendzie** zmienia jej brzmienie. Przy „Wklej screen 4 do T3 Code” wpisz np. „Czwarty kadr”. Zapisz i sprawdź nową oraz starą frazę w polu **Sprawdź frazę bez uruchamiania…**. Stara fraza wyświetli lokalną wskazówkę. Inne rozpoznawane sformułowania i dodatkowe skróty nadal działają. Przywrócisz domyślną frazę strzałką lub przez **Przywróć oryginał**.
+- **Ołówek przy wbudowanej komendzie** zmienia jej brzmienie. Przy „Wklej screen 4 do T3 Code” wpisz np. „Czwarty kadr”. Zapisz i sprawdź nową oraz starą frazę w polu **Sprawdź frazę bez uruchamiania…**. Stara fraza i jej angielska wersja wyświetlą lokalną wskazówkę. Inne rozpoznawane sformułowania i dodatkowe skróty nadal działają. Przywrócisz domyślną frazę strzałką lub przez **Przywróć oryginał**.
 - **Plus** dodaje skrót obok obecnej frazy. Przy poleceniu z wielokropkiem dopowiedz tekst, np. treść wpisu. W swoich komendach ołówkiem zmienisz skrót, a koszem go usuniesz.
 - **Dodaj komendę** pozwala też wybrać **Własne polecenie dla asystenta**. Taka instrukcja trafi po wywołaniu do modelu.
 
@@ -287,6 +287,8 @@ Polecenia rozpoznane lokalnie obsługuje aplikacja. Swobodny tekst trafia do wyb
 **Półka i model.** Gdy poprosisz o wpis z Półki słowami, których Hyperglide nie zna („Weź, proszę, wklej screen jeden z półki”), a aktywny jest model podłączony przez API albo Claude Code, wybrany model dostaje osobne, jednorazowe zapytanie. Zawiera ono Twoje zdanie, spis najwyżej 50 najnowszych wpisów (numer, rodzaj, aplikacja, zaznaczony wiersz) i **opisy screenów**, skrócone do 120 znaków. Obrazy oraz treść tekstów, zaznaczeń i wpisów ze schowka nie wychodzą z Maca. Spis nie trafia do zwykłych zadań asystenta. Zanim pójdzie pierwszy raz, Hyperglide raz o tym poinformuje. Wyłączysz to przełącznikiem **Ustawienia → Komendy → Model rozpoznaje komendy, których nie znam**; wtedy spis nie jest wysyłany nigdy. Przy Claude Code spis trafia do osobnego, jednorazowego procesu bez narzędzi. Codex i OpenCode na razie nie dostają spisu.
 
 Wpis wklejony do aplikacji jest od tej chwili na ekranie. Może trafić do modelu w kolejnym zadaniu, tak jak po ręcznym wklejeniu.
+
+**Aktualizacje.** Przy starcie i raz dziennie Hyperglide sprawdza na GitHubie, czy jest nowsza wersja. GitHub widzi wtedy Twój adres IP i wersję aplikacji, nic więcej. Nowa wersja pobiera się, też z GitHuba, dopiero po Twoim kliknięciu. Sprawdzanie wyłączysz w **Ustawienia → Zachowanie → Aktualizacje**. **Sprawdź teraz** dalej tam działa.
 
 Przed zrzutem usuń z ekranu poufne treści. Hyperglide pomija wartości zabezpieczonych pól w drzewie dostępności. Widoczne informacje mogą jednak zostać uwiecznione na obrazie.
 

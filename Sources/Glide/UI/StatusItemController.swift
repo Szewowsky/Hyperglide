@@ -8,6 +8,10 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     private static let brandTitle = Brand.name
 
     private let statusItem: NSStatusItem
+    /// Where the update is; hidden without one.
+    private let updateItem: StatusMenuItem
+    private let updateSeparator = NSMenuItem.separator()
+    private var update: UpdateState = .none
     private let openItem: StatusMenuItem
     private let notesItem: StatusMenuItem
     private let stopItem: StatusMenuItem
@@ -47,10 +51,13 @@ final class StatusItemController: NSObject, NSMenuDelegate {
          onQuit: @escaping () -> Void,
          studioMode: GlideStudioMode,
          loginItem: LoginItemController? = nil,
-         onLoginItemNeedsAttention: @escaping () -> Void = {}) {
+         onLoginItemNeedsAttention: @escaping () -> Void = {},
+         onShowUpdate: @escaping () -> Void = {}) {
         let activeLoginItem = loginItem ?? LoginItemController(service: InertLoginItemService())
         self.loginItem = activeLoginItem
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        updateItem = StatusMenuItem(title: "", handler: onShowUpdate)
+        updateItem.image = NSImage(systemSymbolName: "arrow.down.circle", accessibilityDescription: nil)
         openItem = StatusMenuItem(title: L10n.tr("menu.open"), handler: onShowPanel)
         notesItem = StatusMenuItem(title: L10n.tr("menu.notes"), handler: onShowNotes)
         stopItem = StatusMenuItem(title: L10n.tr("menu.stop_task"), handler: onStopTask)
@@ -90,6 +97,8 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         let menu = NSMenu(title: Self.brandTitle)
         menu.autoenablesItems = false
         menu.addItem(NSMenuItem.sectionHeader(title: Self.brandTitle))
+        menu.addItem(updateItem)
+        menu.addItem(updateSeparator)
         menu.addItem(openItem)
         menu.addItem(notesItem)
         menu.addItem(stopItem)
@@ -181,6 +190,19 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         applySymbol()
     }
 
+    /// The line stays after "Later" and while the window waits: it follows the state alone.
+    func setUpdate(_ state: UpdateState) {
+        update = state
+        applyUpdate()
+    }
+
+    private func applyUpdate() {
+        let title = update.menuTitle
+        updateItem.title = title ?? ""
+        updateItem.isHidden = title == nil
+        updateSeparator.isHidden = title == nil
+    }
+
     private func applyMicrophone() {
         microphoneItem.title = L10n.tr(isListening ? "orb.menu.mic_on" : "orb.menu.mic_off")
         microphoneItem.image = NSImage(systemSymbolName: isListening ? "mic.fill" : "mic.slash", accessibilityDescription: nil)
@@ -190,6 +212,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     private func applyOrbTitle() { orbItem.title = L10n.tr(isOrbShown ? "orb.menu.hide" : "orb.menu.show") }
 
     func refreshLocalizedStrings() {
+        applyUpdate()
         applyMicrophone()
         applyOrbTitle()
         notesItem.title = L10n.tr("menu.notes")

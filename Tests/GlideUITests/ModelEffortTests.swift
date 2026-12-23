@@ -1,5 +1,6 @@
 import XCTest
 import GlideCore
+import GlideTestSupport
 @testable import Glide
 
 /// The reasoning level the command bar offers and what reaches the model's configuration.
@@ -13,7 +14,7 @@ final class ModelEffortTests: XCTestCase {
     override func setUp() {
         super.setUp()
         suite = "app.glide.tests.effort.\(UUID().uuidString)"
-        defaults = UserDefaults(suiteName: suite)!
+        defaults = InMemoryDefaults(suiteName: suite)!
         settings = AppSettings(defaults: defaults)
         // Keys in memory only: never the Keychain, never a GLIDE_*_API_KEY from the environment.
         keys = APIKeyStore(storage: InMemoryAPIKeyStorage(), allowsEnvironment: false, environment: { [:] },
@@ -177,7 +178,7 @@ final class ModelEffortTests: XCTestCase {
 final class CodexMenuWithoutSettingsTests: XCTestCase {
     func testInstalledCodexIsListedBeforeItWasEverUsed() {
         let suite = "app.glide.tests.codex-menu.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
+        let defaults = InMemoryDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
         let settings = AppSettings(defaults: defaults)
         let keys = APIKeyStore(storage: InMemoryAPIKeyStorage(), allowsEnvironment: false, environment: { [:] },

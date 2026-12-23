@@ -1,5 +1,6 @@
 import AppKit
 import GlideCore
+import GlideTestSupport
 import XCTest
 @testable import Glide
 
@@ -16,7 +17,7 @@ final class ConversationShortcutTests: XCTestCase {
         await rig?.cleanUp()
         rig = nil
         app = nil
-        for suite in suites { UserDefaults().removePersistentDomain(forName: suite) }
+        for suite in suites { InMemoryDefaults().removePersistentDomain(forName: suite) }
         suites = []
         L10n.setSelection(.system)
     }
@@ -53,7 +54,7 @@ final class ConversationShortcutTests: XCTestCase {
     private func makeDefaults() -> UserDefaults {
         let suite = "app.glide.tests.conversation-shortcut-\(UUID().uuidString)"
         suites.append(suite)
-        return UserDefaults(suiteName: suite)!
+        return InMemoryDefaults(suiteName: suite)!
     }
 
     private func makeBar(_ settings: AppSettings, speech: SpeechListener? = nil)

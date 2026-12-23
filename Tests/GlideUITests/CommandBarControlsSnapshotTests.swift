@@ -1,4 +1,5 @@
 import AppKit
+import GlideTestSupport
 import XCTest
 @testable import GlideCore
 @testable import Glide
@@ -175,7 +176,7 @@ extension CommandBarComposerSnapshotTests {
             for hybrid in layouts {
                 let state = "\(code)-\(hybrid ? "hybrid" : "classic")"
                 let suiteName = "app.glide.tests.bar-snapshot-\(label)-\(UUID().uuidString)"
-                let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName), state)
+                let defaults = try XCTUnwrap(InMemoryDefaults(suiteName: suiteName), state)
                 defaults.removePersistentDomain(forName: suiteName)
                 prepare(defaults)
                 let settings = AppSettings(defaults: defaults, preferredLanguages: ["en-US"])
@@ -192,7 +193,7 @@ extension CommandBarComposerSnapshotTests {
                 defer {
                     panel.hide()
                     withExtendedLifetime(delegate) {}
-                    UserDefaults().removePersistentDomain(forName: suiteName)
+                    InMemoryDefaults().removePersistentDomain(forName: suiteName)
                 }
                 panel.show()
                 let window = try XCTUnwrap(NSApp.windows.first {
@@ -318,9 +319,9 @@ extension CommandBarComposerSnapshotTests {
         }
         for (lang, code) in [(InterfaceLanguage.polish, "pl"), (InterfaceLanguage.english, "en")] {
             let suiteName = "app.glide.tests.bar-controls-windows-\(UUID().uuidString)"
-            let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName), code)
+            let defaults = try XCTUnwrap(InMemoryDefaults(suiteName: suiteName), code)
             defaults.removePersistentDomain(forName: suiteName)
-            defer { UserDefaults().removePersistentDomain(forName: suiteName) }
+            defer { InMemoryDefaults().removePersistentDomain(forName: suiteName) }
             let settings = AppSettings(defaults: defaults, preferredLanguages: ["en-US"])
             settings.interfaceLanguage = lang
             settings.cliInstallCheck = { _ in false }

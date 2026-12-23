@@ -2,6 +2,7 @@ import CoreGraphics
 import CoreVideo
 import Foundation
 import GlideCore
+import GlideTestSupport
 import XCTest
 @testable import Glide
 
@@ -12,7 +13,7 @@ final class ScreenCaptureWarmStreamTests: XCTestCase {
 
     override func setUp() async throws {
         suite = "app.glide.tests.capture-\(UUID().uuidString)"
-        defaults = UserDefaults(suiteName: suite)!
+        defaults = InMemoryDefaults(suiteName: suite)!
     }
 
     override func tearDown() async throws {

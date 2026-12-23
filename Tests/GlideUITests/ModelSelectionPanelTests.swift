@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import GlideTestSupport
 import XCTest
 @testable import GlideCore
 @testable import Glide
@@ -79,13 +80,13 @@ final class ModelSelectionPanelTests: XCTestCase {
         accounts = nil
         settings = nil
         keys = nil
-        if !suite.isEmpty { UserDefaults().removePersistentDomain(forName: suite) }
+        if !suite.isEmpty { InMemoryDefaults().removePersistentDomain(forName: suite) }
         suite = ""
     }
 
     private func makePanel(hybridBar: Bool = false) -> (CommandPanelController, Delegate) {
         suite = "app.glide.tests.model-selection-panel-\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
+        let defaults = InMemoryDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
         settings = AppSettings(defaults: defaults, preferredLanguages: ["en-US"])
         settings.cliInstallCheck = { _ in false }

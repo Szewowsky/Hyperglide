@@ -1,4 +1,5 @@
 import AppKit
+import GlideTestSupport
 import XCTest
 @testable import GlideCore
 @testable import Glide
@@ -38,7 +39,7 @@ final class CommandPanelDecisionInputTests: XCTestCase {
 
     override func setUp() async throws {
         suite = "app.glide.tests.panel-decision-input-\(UUID().uuidString)"
-        defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults = try XCTUnwrap(InMemoryDefaults(suiteName: suite))
         defaults.removePersistentDomain(forName: suite)
         settings = AppSettings(defaults: defaults, preferredLanguages: ["en-US"])
         settings.cliInstallCheck = { _ in false }
@@ -60,7 +61,7 @@ final class CommandPanelDecisionInputTests: XCTestCase {
         settings = nil
         delegate = nil
         defaults = nil
-        UserDefaults().removePersistentDomain(forName: suite)
+        InMemoryDefaults().removePersistentDomain(forName: suite)
     }
 
     private func key(_ code: UInt16, _ characters: String, at time: TimeInterval, repeat isRepeat: Bool = false,
@@ -168,9 +169,9 @@ final class CommandPanelDecisionInputTests: XCTestCase {
 
     func testBothBarsKeepCoreSurfacesAndIgnoreLegacyWorkModeDefaults() throws {
         let legacySuite = "app.glide.tests.panel-legacy-profile-\(UUID().uuidString)"
-        let legacyDefaults = try XCTUnwrap(UserDefaults(suiteName: legacySuite))
+        let legacyDefaults = try XCTUnwrap(InMemoryDefaults(suiteName: legacySuite))
         legacyDefaults.removePersistentDomain(forName: legacySuite)
-        defer { UserDefaults().removePersistentDomain(forName: legacySuite) }
+        defer { InMemoryDefaults().removePersistentDomain(forName: legacySuite) }
 
         // Simulate a Preview 1-5 profile that may still carry a leftover workMode key in defaults.
         legacyDefaults.set(true, forKey: "hasCompletedOnboarding")
@@ -220,9 +221,9 @@ final class CommandPanelDecisionInputTests: XCTestCase {
 
     func testOnboardingLeavesUserPreferencesUntouchedWhenOpenedAndClosed() throws {
         let freshSuite = "app.glide.tests.onboarding-clean-prefs-\(UUID().uuidString)"
-        let freshDefaults = try XCTUnwrap(UserDefaults(suiteName: freshSuite))
+        let freshDefaults = try XCTUnwrap(InMemoryDefaults(suiteName: freshSuite))
         freshDefaults.removePersistentDomain(forName: freshSuite)
-        defer { UserDefaults().removePersistentDomain(forName: freshSuite) }
+        defer { InMemoryDefaults().removePersistentDomain(forName: freshSuite) }
 
         let freshSettings = AppSettings(defaults: freshDefaults, preferredLanguages: ["en-US"])
         freshSettings.cliInstallCheck = { _ in false }

@@ -32,6 +32,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
          keys: APIKeyStore? = nil,
          codexStatusProvider: (@MainActor () -> CodexAccountStatus?)? = nil,
          makeProviderState: (@MainActor () -> UIProviderSetupState)? = nil,
+         updates: UpdateModel? = nil,
          onLicenses: @escaping () -> Void = {}, autosavesFrame: Bool = true) {
         self.autosavesFrame = autosavesFrame
         permissionMonitor = UIPermissionMonitor(permissions: permissions)
@@ -82,6 +83,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             loginItem: activeLoginItem,
             navigation: navigation,
             aiCenter: center,
+            updates: updates,
             onSelectSection: { [weak self] section in self?.selectSection(section) },
             onLicenses: onLicenses,
             onDone: { [weak self] in _ = self?.requestClose() }))
@@ -135,6 +137,17 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     var hasUnsavedAIDraft: Bool {
         aiCenter.hasUnsavedChanges
+    }
+
+    /// Something here is typed, picked or being recorded and not saved yet: a provider's draft with its key, an editor or a
+    /// question over the window, a shortcut, a sign-in waiting in the browser, or text the user is typing now.
+    var hasOpenEdit: Bool {
+        if aiCenter.hasUnsavedChanges || shortcuts.isRecording || CodexAccountStatusModel.signInsUnderWay > 0 { return true }
+        guard window.isVisible || window.isMiniaturized else { return false }
+        if window.attachedSheet != nil { return true }
+        // Other fields save as one types, so the caret alone matters only while the window has the keyboard.
+        guard window.isKeyWindow, let text = window.firstResponder as? NSTextView else { return false }
+        return text.isEditable && !text.string.isEmpty
     }
 
     var pendingAIDiscardAction: AIProviderDiscardAction? {
@@ -284,6 +297,8 @@ struct SettingsView: View {
     @ObservedObject var loginItem: LoginItemController
     @ObservedObject var navigation: SettingsNavigationModel
     @ObservedObject var aiCenter: AIProviderCenterState
+    /// nil in a copy that can't check for updates (not started from an app bundle).
+    let updates: UpdateModel?
     @ObservedObject private var voiceModel = VoiceModelStore.shared
     @ObservedObject private var l10n = AppLocalization.shared
     @State private var containerWidth: CGFloat = SettingsWindowController.defaultContentSize.width
@@ -303,6 +318,7 @@ struct SettingsView: View {
         loginItem: LoginItemController,
         navigation: SettingsNavigationModel,
         aiCenter: AIProviderCenterState? = nil,
+        updates: UpdateModel? = nil,
         onSelectSection: ((SettingsSection) -> Void)? = nil,
         onLicenses: @escaping () -> Void = {},
         onDone: @escaping () -> Void = {}
@@ -319,6 +335,7 @@ struct SettingsView: View {
             keys: .shared,
             claude: claude
         )
+        self.updates = updates
         self.onSelectSection = onSelectSection
         self.onLicenses = onLicenses
         self.onDone = onDone
@@ -428,7 +445,7 @@ struct SettingsView: View {
                 }
             )
         case .behavior:
-            SettingsBehaviorSectionView(settings: settings, loginItem: loginItem, onOpenAppearance: { switchSection(.appearance) })
+            SettingsBehaviorSectionView(settings: settings, loginItem: loginItem, updates: updates, onOpenAppearance: { switchSection(.appearance) })
         case .permissions:
             SettingsPermissionsSectionView(permissions: permissions)
         }

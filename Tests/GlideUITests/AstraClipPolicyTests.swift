@@ -1,4 +1,5 @@
 import Combine
+import GlideTestSupport
 import XCTest
 @testable import GlideCore
 @testable import Glide
@@ -80,7 +81,7 @@ final class AstraClipPolicyTests: XCTestCase {
 
     private func makeSettings() -> (AppSettings, () -> Void) {
         let suite = "app.glide.tests.astra-\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
+        let defaults = InMemoryDefaults(suiteName: suite)!
         return (AppSettings(defaults: defaults, preferredLanguages: ["pl-PL"]), {
             defaults.removePersistentDomain(forName: suite)
             L10n.setSelection(.system)
@@ -203,7 +204,7 @@ final class AstraClipPolicyTests: XCTestCase {
 
     func testClipShortcutIsHeldOnlyWithConsentAndTheAstraModel() {
         let suite = "app.glide.tests.astra-\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
+        let defaults = InMemoryDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
         let settings = AppSettings(defaults: defaults)
         XCTAssertFalse(settings.holdsAstraClipShortcut)

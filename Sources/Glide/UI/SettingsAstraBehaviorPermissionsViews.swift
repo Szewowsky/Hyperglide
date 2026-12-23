@@ -165,16 +165,18 @@ struct SettingsBehaviorSectionView: View {
     @ObservedObject var settings: AppSettings
     @ObservedObject var loginItem: LoginItemController
     @ObservedObject var studio: GlideStudioMode
+    let updates: UpdateModel?
     var onOpenAppearance: (() -> Void)?
     @ObservedObject private var l10n = AppLocalization.shared
 
     private static let defaultScreenshotWidths = [1024, 1280, 1568]
 
     init(settings: AppSettings, loginItem: LoginItemController, studio: GlideStudioMode? = nil,
-         onOpenAppearance: (() -> Void)? = nil) {
+         updates: UpdateModel? = nil, onOpenAppearance: (() -> Void)? = nil) {
         self.settings = settings
         self.loginItem = loginItem
         self.studio = studio ?? .shared
+        self.updates = updates
         self.onOpenAppearance = onOpenAppearance
     }
 
@@ -209,6 +211,7 @@ struct SettingsBehaviorSectionView: View {
             } footer: {
                 SettingsFooterText(l10n.format("settings.language.footer", settings.resolvedInterfaceLanguage.nativeDisplayName))
             }
+            if let updates { SettingsUpdatesSection(settings: settings, updates: updates) }
             Section {
                 Toggle(l10n.tr("settings.behavior.confirm_every_change.toggle"), isOn: $settings.confirmEveryChange)
                     .accessibilityLabel(l10n.tr("settings.behavior.confirm_every_change.toggle"))

@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import GlideCore
+import GlideTestSupport
 import XCTest
 @testable import Glide
 
@@ -18,7 +19,7 @@ final class CommandTargetTests: XCTestCase {
         gates = []
         await rig?.cleanUp()
         rig = nil
-        for suite in suites { UserDefaults().removePersistentDomain(forName: suite) }
+        for suite in suites { InMemoryDefaults().removePersistentDomain(forName: suite) }
         suites = []
     }
 
@@ -160,7 +161,7 @@ final class CommandTargetTests: XCTestCase {
     func testBarAnnouncesTheKeyboardOnceBeforeItTakesIt() {
         let suite = "app.glide.tests.command-target.\(UUID().uuidString)"
         suites.append(suite)
-        let panel = CommandPanelController(settings: AppSettings(defaults: UserDefaults(suiteName: suite)!), offscreen: true)
+        let panel = CommandPanelController(settings: AppSettings(defaults: InMemoryDefaults(suiteName: suite)!), offscreen: true)
         var keyAtCall: [Bool] = []
         panel.onWillTakeKeyboard = { [unowned panel] in keyAtCall.append(panel.model.panelIsKey) }
         panel.show()
@@ -178,7 +179,7 @@ final class CommandTargetTests: XCTestCase {
     func testBarSaysWhenItLosesTheKeyboard() {
         let suite = "app.glide.tests.command-target.\(UUID().uuidString)"
         suites.append(suite)
-        let panel = CommandPanelController(settings: AppSettings(defaults: UserDefaults(suiteName: suite)!), offscreen: true)
+        let panel = CommandPanelController(settings: AppSettings(defaults: InMemoryDefaults(suiteName: suite)!), offscreen: true)
         var losses = 0
         panel.onLostKeyboard = { losses += 1 }
         panel.focusInput()

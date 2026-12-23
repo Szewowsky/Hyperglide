@@ -102,7 +102,7 @@ enum ScreenStudioCommand: Equatable, Sendable, CaseIterable {
 
     /// Exact normalized phrases. Ambiguous "zatrzymaj nagrywanie" (stop/pause) maps to pause: it is the
     /// reversible one, and the spoken feedback says what happened.
-    private static let phrases: [String: ScreenStudioCommand] = {
+    static let phrases: [String: ScreenStudioCommand] = {
         var table: [String: ScreenStudioCommand] = [:]
         func add(_ command: ScreenStudioCommand, _ list: [String]) {
             for phrase in list { table[phrase] = command }

@@ -1,6 +1,7 @@
 import AppKit
 import XCTest
 import GlideCore
+import GlideTestSupport
 @testable import Glide
 
 /// Records registrations instead of touching Carbon. Combinations in `taken` fail, like a shortcut
@@ -53,7 +54,7 @@ final class ShortcutTests: XCTestCase {
     private var suites: [String] = []
 
     override func tearDown() {
-        for suite in suites { UserDefaults().removePersistentDomain(forName: suite) }
+        for suite in suites { InMemoryDefaults().removePersistentDomain(forName: suite) }
         suites = []
         L10n.setSelection(.system)
         super.tearDown()
@@ -62,7 +63,7 @@ final class ShortcutTests: XCTestCase {
     private func makeDefaults() -> UserDefaults {
         let suite = "app.glide.tests.shortcuts-\(UUID().uuidString)"
         suites.append(suite)
-        return UserDefaults(suiteName: suite)!
+        return InMemoryDefaults(suiteName: suite)!
     }
 
     private func makeCenter(astraWanted: Bool = false, defaults: UserDefaults? = nil)

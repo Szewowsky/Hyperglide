@@ -1,5 +1,6 @@
 import AVFoundation
 import GlideCore
+import GlideTestSupport
 import XCTest
 @testable import Glide
 
@@ -13,13 +14,13 @@ final class PerfTraceAppTests: XCTestCase {
 
     override func setUp() async throws {
         suite = "app.glide.tests.perf.\(UUID().uuidString)"
-        settings = AppSettings(defaults: UserDefaults(suiteName: suite)!)
+        settings = AppSettings(defaults: InMemoryDefaults(suiteName: suite)!)
         settings.model = "sonnet"
         folder = FileManager.default.temporaryDirectory.appendingPathComponent("glide-perf-\(UUID().uuidString)")
     }
 
     override func tearDown() async throws {
-        UserDefaults.standard.removePersistentDomain(forName: suite)
+        InMemoryDefaults().removePersistentDomain(forName: suite)
         try? FileManager.default.removeItem(at: folder)
         settings = nil
     }

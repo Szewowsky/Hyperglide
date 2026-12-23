@@ -1,4 +1,5 @@
 import Foundation
+import GlideTestSupport
 import XCTest
 @testable import GlideCore
 @testable import Glide
@@ -8,7 +9,7 @@ final class LegacyDataMigrationTests: XCTestCase {
     private var tempDirs: [URL] = []
 
     override func tearDown() {
-        for suite in suites { UserDefaults().removePersistentDomain(forName: suite) }
+        for suite in suites { InMemoryDefaults().removePersistentDomain(forName: suite) }
         suites = []
         for dir in tempDirs { try? FileManager.default.removeItem(at: dir) }
         tempDirs = []
@@ -18,7 +19,7 @@ final class LegacyDataMigrationTests: XCTestCase {
     private func makeDomain(label: String) -> (name: String, defaults: UserDefaults) {
         let name = "app.hyperglide.tests.migration.\(label).\(UUID().uuidString)"
         suites.append(name)
-        return (name, UserDefaults(suiteName: name)!)
+        return (name, InMemoryDefaults(suiteName: name)!)
     }
 
     private func makeTempRoot() throws -> (support: URL, caches: URL) {
