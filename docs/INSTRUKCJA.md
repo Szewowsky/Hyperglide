@@ -4,9 +4,9 @@
 
 ## Instalacja
 
-**[Pobierz Hyperglide 0.6.0 Preview 8 (DMG)](https://github.com/Szewowsky/Hyperglide/releases/download/v0.6.0-preview.8/Hyperglide-0.6.0-preview.8-arm64.dmg)** · build 33 · Apple Silicon · macOS 14 lub nowszy
+**[Pobierz Hyperglide 0.6.0 Preview 8.1 (DMG)](https://github.com/Szewowsky/Hyperglide/releases/download/v0.6.0-preview.8.1/Hyperglide-0.6.0-preview.8.1-arm64.dmg)** · build 34 · Apple Silicon · macOS 14 lub nowszy
 
-To wersja testowa podpisana certyfikatem Developer ID i notaryzowana przez Apple. Publiczny kod na gałęzi `main` odpowiada tej wersji (0.6.0 Preview 8, build 33). Suma SHA-256 instalatora wynosi `1aba7dc9ae25427abf47bc6b6f0f468093f80188a768f890dd497c4e66f248bc`.
+To wersja testowa podpisana certyfikatem Developer ID i notaryzowana przez Apple. Publiczny kod na gałęzi `main` odpowiada tej wersji (0.6.0 Preview 8.1, build 34). Suma SHA-256 instalatora wynosi `45be5c57ab8d7a27e65ff7f23b21bbdf05fbbc2a35ec02c2408a4a6759340185`.
 
 1. Pobierz DMG z linku powyżej i zamknij działającą kopię Hyperglide.
 2. Otwórz obraz DMG i przeciągnij `Hyperglide.app` na skrót folderu `Applications`. Jeśli masz uruchomione starsze `Glide.app`, zamknij je wcześniej; przy pierwszym starcie Hyperglide przeniesie automatycznie Twoje ustawienia, klucze z Pęku kluczy, notatki i pobrane modele mowy (bez usuwania starych ustawień Glide).

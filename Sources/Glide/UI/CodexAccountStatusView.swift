@@ -22,6 +22,10 @@ final class CodexAccountStatusModel: ObservableObject {
     @Published private(set) var signInsCompleted = 0
     /// Sign-ins waiting in the browser, in any panel. Quitting the app would end them.
     static private(set) var signInsUnderWay = 0
+    /// Checks and sign-ins of any panel, until their Codex process ended: `CodexStartupCheck` starts none meanwhile.
+    static private(set) var runsUnderWay = 0
+    /// Posted on the main actor right before a panel's check or sign-in starts: `CodexStartupCheck` ends its own.
+    static let willRun = Notification.Name("app.hyperglide.codexAccountPanelWillRun")
     /// What is shown was started with a button, so it is worth announcing to VoiceOver.
     private(set) var startedByUser = false
 
@@ -133,6 +137,7 @@ final class CodexAccountStatusModel: ObservableObject {
         let current = begin(.checking, byUser: byUser)
         let run = runCheck
         task = Task { @MainActor [weak self] in
+            defer { Self.runsUnderWay -= 1 }
             let status = try? await run(refreshingSession)
             guard let self, !Task.isCancelled, self.generation == current else { return }
             self.task = nil
@@ -141,7 +146,10 @@ final class CodexAccountStatusModel: ObservableObject {
         }
     }
 
+    /// The caller starts the task that takes `runsUnderWay` back.
     private func begin(_ display: CodexAccountDisplay, byUser: Bool) -> UInt64 {
+        NotificationCenter.default.post(name: Self.willRun, object: nil)
+        Self.runsUnderWay += 1
         cancelledByUser = false
         knownAtStart = knownStatus()
         changedMeanwhile = false
@@ -204,7 +212,10 @@ final class CodexAccountStatusModel: ObservableObject {
         }
         task = Task { @MainActor [weak self] in
             Self.signInsUnderWay += 1
-            defer { Self.signInsUnderWay -= 1 }
+            defer {
+                Self.signInsUnderWay -= 1
+                Self.runsUnderWay -= 1
+            }
             let outcome = try? await run(replacing, inUse, browserOpened)
             guard let self, !Task.isCancelled, self.generation == current else { return }
             self.task = nil

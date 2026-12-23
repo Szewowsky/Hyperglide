@@ -82,6 +82,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let launchedAPI = APIConnectionPin()
     /// `agent.mayStartAI`, with the last status check's answer for the active connection.
     private let startGate = ModelStartGate()
+    /// Reads the account of a Codex model activated earlier, by itself after launch.
+    private var codexStartupCheck: CodexStartupCheck?
     /// The connection of the interpretation's own requests; it shares nothing with the agent's session.
     private lazy var interpretationSession = HTTPModelSession.makeURLSession()
     /// Disposable Claude CLI interpretation runner (separate from `session` and `AgentController`).
@@ -327,6 +329,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         let needsSetup = settings.needsSetup(missingRequiredPermissions: missingRequiredPermissions)
         if !needsSetup { orb.start() } // Else once setup is finished (`showOnboarding`).
+        // Whatever opens below, also nothing when the app starts with the Mac: the first command finds the account read.
+        codexStartupCheck = CodexStartupCheck(settings: settings, keys: apiKeys, gate: startGate,
+                                              onProblem: { [weak self] in self?.showCodexAccountHint($0) })
+        codexStartupCheck?.checkIfNeeded()
         switch AppLaunchContext.initialPresentation(
             needsSetup: needsSetup,
             launchedAsLoginItem: AppLaunchContext.isLaunchedAsLoginItem()
@@ -348,6 +354,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        codexStartupCheck?.stop()
         awayObserver?.stop()
         awayObserver = nil
         localCommands?.cancel()
@@ -428,7 +435,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func showPanel() {
         panel.focusInput()
-        checkRestoredCodexIfNeeded()
+        codexStartupCheck?.checkIfNeeded()
         prewarmAgentIfReady()
         if modelMayStartNow { session.warmUp() }
         refreshSetupHintIfStale()
@@ -437,19 +444,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func prewarmAgentIfReady() {
         guard modelMayStartNow else { return }
         claudeStartup.prewarmIfReady(usesClaudeCode: settings.usesClaudeCode)
-    }
-
-    /// After a restart, the Codex model activated earlier is checked once (`startGate.takesRestoredCodexCheck`): the bar
-    /// shows the check and its Cancel. Ready, it stays active; not ready, the bar offers "Check account" and nothing
-    /// opens by itself. Returns whether the check started.
-    @discardableResult
-    private func checkRestoredCodexIfNeeded() -> Bool {
-        guard startGate.takesRestoredCodexCheck(settings: settings) else { return false }
-        settings.requestModelSelection(settings.model, keys: apiKeys) { [weak self] problem in
-            guard let self, let problem, self.settings.activationBusyProblem() == nil else { return }
-            self.showCodexAccountHint(problem)
-        }
-        return true
     }
 
     /// `agent.mayStartAI` for the active model now: nothing is launched or warmed up for a model that may not start.
@@ -691,9 +685,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         cancelVoiceForBlockedAI()
         panel.clearVoiceTranscribing()
         let refusal = startGate.refusal(settings.agentSettings(keys: apiKeys), settings: settings, keys: apiKeys)
-        // A picked model is checked, or Codex's account is checked now after a restart (once): nothing goes out or is
+        // A picked model is checked, or Codex's account, unread since launch, is checked now: nothing goes out or is
         // promised, the words wait in the field and are never sent by themselves.
-        if refusal?.repair == .waitForCheck || (refusal?.repair == .codexAccount && checkRestoredCodexIfNeeded()) {
+        if refusal?.repair == .waitForCheck
+            || (refusal?.repair == .codexAccount && codexStartupCheck?.checkIfNeeded() == true) {
             if !panel.holdDraftWhileCheckingModel(instruction) { panel.preserveDraftIfEmpty(instruction) }
             return
         }
@@ -1427,9 +1422,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             panel.show()
             return
         }
-        // No Codex account confirmed now: nothing is captured or sent, nothing is checked from this press (a check
-        // would start another process under the same shortcut); the bar leads to Codex's account in Settings.
+        // No Codex account confirmed now: nothing is captured or sent. Unread since launch, it is checked now and the bar
+        // shows it, for the next press; otherwise the bar leads to Codex's account in Settings.
         if CodexMedia.currentAccountBinding() == nil {
+            if codexStartupCheck?.checkIfNeeded() == true {
+                panel.show()
+                return
+            }
             astraClipNeedsCodexAccount(AstraClipPolicy.accountRefusal(CodexAccountTracker.shared.snapshot))
             return
         }

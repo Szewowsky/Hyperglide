@@ -15,9 +15,20 @@ concurrency:
 
 jobs:
   build-and-test:
-    name: Build and test
+    name: Build and test (${{ matrix.part }})
     runs-on: macos-26
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # Drawing windows is slow on these machines, so the tests that render them run on their own.
+        include:
+          - part: core
+            select: "--filter ^GlideCoreTests"
+          - part: windows
+            select: "--filter ^GlideUITests\\..*(Update|Settings|Onboarding|AIProvider|Orb|Snapshot|Overlay|Appearance|Localization|NewThread|ProductName)"
+          - part: rest
+            select: "--filter ^GlideUITests --skip ^GlideUITests\\..*(Update|Settings|Onboarding|AIProvider|Orb|Snapshot|Overlay|Appearance|Localization|NewThread|ProductName)"
     steps:
       - name: Check out
         uses: actions/checkout@v4
@@ -49,4 +60,6 @@ jobs:
         run: swift build
 
       - name: Test
-        run: swift test
+        env:
+          SELECT: ${{ matrix.select }}
+        run: swift test $SELECT

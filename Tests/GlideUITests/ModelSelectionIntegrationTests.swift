@@ -216,9 +216,10 @@ final class ModelSelectionIntegrationTests: XCTestCase {
         XCTAssertEqual(settings.model, "sonnet", "nothing activated")
     }
 
-    /// After a restart, only the Codex model the user activated earlier, with no account read yet, gets one quick
-    /// check of that same model; never twice, nor for another service, skipped AI or an account already read.
-    func testARestoredCodexIsCheckedOnceAndOnlyBeforeAnyAccountWasRead() async throws {
+    /// After a restart, only the Codex model the user activated earlier, with no account read yet, gets a quick check
+    /// of that same model; never another service, skipped AI or an account already read. When and how often:
+    /// `CodexStartupCheckTests`.
+    func testARestoredCodexIsCheckedOnlyBeforeAnyAccountWasRead() async throws {
         let tracker = CodexAccountTracker()
         func gate() -> ModelStartGate {
             let gate = ModelStartGate()
@@ -226,11 +227,9 @@ final class ModelSelectionIntegrationTests: XCTestCase {
             return gate
         }
         XCTAssertTrue(settings.activateAI(model: "sonnet"))
-        XCTAssertFalse(gate().takesRestoredCodexCheck(settings: settings), "another service")
+        XCTAssertFalse(gate().hasUnreadCodexAccount(settings: settings), "another service")
         XCTAssertTrue(settings.activateAI(model: "codex/gpt-6.2-sol"))
-        let restored = gate()
-        XCTAssertTrue(restored.takesRestoredCodexCheck(settings: settings))
-        XCTAssertFalse(restored.takesRestoredCodexCheck(settings: settings), "once, also after a cancel")
+        XCTAssertTrue(gate().hasUnreadCodexAccount(settings: settings))
 
         // The check itself: the same model through the one rule, nothing else activated.
         var answers: [String?] = []
@@ -242,9 +241,9 @@ final class ModelSelectionIntegrationTests: XCTestCase {
 
         let account: [String: Any] = ["account": ["type": "chatgpt", "email": "a@example.com", "planType": "plus"]]
         _ = tracker.confirmed(CodexAccountIdentity(accountRead: account), refreshed: false)
-        XCTAssertFalse(gate().takesRestoredCodexCheck(settings: settings), "an account was read")
+        XCTAssertFalse(gate().hasUnreadCodexAccount(settings: settings), "an account was read")
         XCTAssertTrue(settings.skipAI())
-        XCTAssertFalse(gate().takesRestoredCodexCheck(settings: settings), "AI skipped")
+        XCTAssertFalse(gate().hasUnreadCodexAccount(settings: settings), "AI skipped")
     }
 
     // MARK: The bar's fan-out

@@ -771,4 +771,19 @@ final class CodexAccountDisplayTests: XCTestCase {
         XCTAssertFalse(CodexAccountDisplay.notChecked.isReady)
         XCTAssertFalse(CodexAccountDisplay.checking.isReady)
     }
+
+    /// A slow login shell right after the Mac started says nothing about Codex: not "not installed", which nobody retries.
+    func testAShellThatAnswersTooLateIsNoAnswerAboutCodex() async throws {
+        let empty = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).path
+        try XCTSkipIf(CodexAppServer.candidatePaths(home: empty).contains(where: ClaudeCLI.isExecutableFile),
+                      "Codex is installed for every user of this Mac")
+        try await Task.detached {
+            XCTAssertThrowsError(try CodexAppServer.locateForLaunch(home: empty, askShell: { ("", true) })) { error in
+                XCTAssertEqual(error as? CodexFailure, .launchFailed("login shell timeout"))
+                XCTAssertNil(CodexAccountStatus(CodexFailure.launchFailed("")), "nothing is recorded of the account")
+            }
+            XCTAssertNil(try CodexAppServer.locateForLaunch(home: empty, askShell: { nil }))
+            XCTAssertEqual(try CodexAppServer.locateForLaunch(home: empty, askShell: { ("hello\n/bin/ls\n", false) }), "/bin/ls")
+        }.value
+    }
 }

@@ -42,18 +42,17 @@ final class ModelStartGate {
     var codexAccount: @MainActor () -> CodexAccountTracker.Snapshot = { CodexAccountTracker.shared.snapshot }
 
     private var lastProblem: (target: Target, message: String)?
-    private var restoredCodexChecked = false
 
-    /// After a restart, the Codex model the user activated earlier has no account read yet: true once per launch, for
-    /// one quick check of that very model (`AppSettings.requestModelSelection`: free, no token renewal, cancellable).
-    /// Never for another service, skipped AI, an account already read (signed out included), during work or a check.
-    func takesRestoredCodexCheck(settings: AppSettings) -> Bool {
-        guard !restoredCodexChecked, settings.isAIActivated, settings.apiPreset?.backend == .codex,
-              settings.checkingModelID == nil, settings.activationBusyProblem() == nil else { return false }
+    /// The active model is Codex and no account is confirmed now. Never for another service or skipped AI.
+    func lacksCodexAccount(settings: AppSettings) -> Bool {
+        settings.isAIActivated && settings.apiPreset?.backend == .codex && CodexMedia.accountBinding(codexAccount()) == nil
+    }
+
+    /// `lacksCodexAccount` because nothing was learned of the account since launch, as after every restart: what
+    /// `CodexStartupCheck` reads by itself. An answer (signed out, an API key, Codex missing…) ends it.
+    func hasUnreadCodexAccount(settings: AppSettings) -> Bool {
         let account = codexAccount()
-        guard account.status == nil, account.continuity == .notRead else { return false }
-        restoredCodexChecked = true
-        return true
+        return lacksCodexAccount(settings: settings) && account.status == nil && account.continuity == .notRead
     }
 
     /// What the app's own status check found for `current`: a problem, or nil once it found it ready.

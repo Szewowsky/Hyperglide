@@ -41,6 +41,7 @@ final class SettingsCommandsTests: XCTestCase {
     }
 
     func testCheatSheetCoversTheRequestedCommandsInPolish() {
+        usePolishInterface()
         let phrases = Set(SettingsCommandCatalog.allEntries.map(\.phrase))
         for phrase in [
             "Wklej screen z opisem z półki do nowego wątku w T3 Code",
@@ -60,6 +61,7 @@ final class SettingsCommandsTests: XCTestCase {
     }
 
     func testShelfAliasesKeepTheNumberingAndCaptionChoice() throws {
+        usePolishInterface()
         for (target, phrase) in [
             ("shelfSecond", "Wklej drugi wpis z półki do T3"),
             ("shelfSecondImage", "Wklej drugi screen"),
@@ -77,6 +79,7 @@ final class SettingsCommandsTests: XCTestCase {
     }
 
     func testShelfFourthImageT3EntryMatchesSpec() throws {
+        usePolishInterface()
         let notesGroup = try XCTUnwrap(SettingsCommandCatalog.groups.first { $0.id == "notes" })
         let entry = try XCTUnwrap(notesGroup.entries.first { $0.id == "shelfFourthImageT3" })
         XCTAssertEqual(entry.phrase, "Wklej screen 4 do T3 Code")

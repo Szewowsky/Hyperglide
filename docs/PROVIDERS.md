@@ -185,7 +185,7 @@ You can hide an inactive connection without removing its key or changing its acc
 
 ### Switching models
 
-In either command bar, open the model menu. **Add provider** shows the full catalog. **Manage connections** shows saved and detected services. If Codex was active when you quit, Hyperglide checks the saved session the first time you open the bar after a restart. If you need to verify the account, choose **Check account** under Codex. The quick check never asks Codex to refresh its token. You can cancel it without changing your selection.
+In either command bar, open the model menu. **Add provider** shows the full catalog. **Manage connections** shows saved and detected services. If Codex was active when you quit, Hyperglide checks the saved session by itself when it starts. If there is no connection yet, it tries a few more times, then again when you open the bar or give a command. If you need to verify the account, choose **Check account** under Codex. The quick check never asks Codex to refresh its token. You can cancel it without changing your selection.
 
 Choosing Ollama, LM Studio or OpenCode checks that the selected model still appears in the service’s list. The check runs on request and does not send a test prompt.
 

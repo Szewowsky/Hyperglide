@@ -48,7 +48,7 @@ final class SettingsWindowTests: XCTestCase {
         suites = []
         for dir in tempDirs { try? FileManager.default.removeItem(at: dir) }
         tempDirs = []
-        L10n.setSelection(.system)
+        AppLocalization.shared.resetToSystem()
         super.tearDown()
     }
 
@@ -218,7 +218,7 @@ final class SettingsWindowTests: XCTestCase {
 
     func testEffortOptionsAndFormattingCoverClaudeCodexAndAPIProviders() {
         APIKeyStore.shared.usesKeychain = false
-        let settings = AppSettings(defaults: makeDefaults())
+        let settings = AppSettings(defaults: makeDefaults(), preferredLanguages: ["en-US"])
 
         settings.model = "sonnet"
         XCTAssertEqual(settings.effortOptions, ["low", "medium", "high"])

@@ -27,7 +27,17 @@ final class UpdateQuietTests: XCTestCase {
     private var panel: CommandPanelController!
     private var studio: GlideStudioMode!
     private var shortcuts: ShortcutCenter!
-    private var settingsWindow: SettingsWindowController!
+    private var loadedSettingsWindow: SettingsWindowController?
+    private var settingsWindow: SettingsWindowController {
+        if let loadedSettingsWindow { return loadedSettingsWindow }
+        // Created only by tests that inspect Settings (and its AudioInputDeviceCatalog).
+        let controller = SettingsWindowController(
+            settings: settings, claudeStatus: { ClaudeStatus() }, permissions: Permissions(), shortcuts: shortcuts, keys: keys,
+            codexStatusProvider: { nil }, makeProviderState: { Self.providerState() }, autosavesFrame: false)
+        hide(controller.windowForTesting)
+        loadedSettingsWindow = controller
+        return controller
+    }
     private var onboarding: OnboardingWindowController?
     private var clip: AstraClipController?
     private var agentBusy = false, commandBusy = false, voiceActive = false
@@ -46,16 +56,13 @@ final class UpdateQuietTests: XCTestCase {
         studio = GlideStudioMode(defaults: defaults)
         panel = CommandPanelController(settings: settings, offscreen: true, keys: keys, studioMode: studio)
         shortcuts = ShortcutCenter(settings: settings, registrar: Registrar())
-        settingsWindow = SettingsWindowController(
-            settings: settings, claudeStatus: { ClaudeStatus() }, permissions: Permissions(), shortcuts: shortcuts, keys: keys,
-            codexStatusProvider: { nil }, makeProviderState: { Self.providerState() }, autosavesFrame: false)
-        hide(settingsWindow.windowForTesting)
         voiceModel = VoiceModelStore(root: folder, observeMemoryPressure: false)
     }
 
     override func tearDown() async throws {
         panel.hide()
-        settingsWindow.forceCloseForTesting()
+        loadedSettingsWindow?.forceCloseForTesting()
+        loadedSettingsWindow = nil
         onboarding?.windowForTesting.close()
         extraWindows.forEach { $0.close() }
         InMemoryDefaults().removePersistentDomain(forName: suite)
@@ -75,8 +82,8 @@ final class UpdateQuietTests: XCTestCase {
     private var quiet: UpdateQuiet {
         UpdateQuiet(settings: settings, panel: panel, studio: studio, voiceModel: voiceModel,
                     agentIsBusy: { self.agentBusy }, commandIsBusy: { self.commandBusy }, voiceIsActive: { self.voiceActive },
-                    clip: { self.clip }, onboarding: { self.onboarding }, settingsWindow: { self.settingsWindow },
-                    windows: { [self.settingsWindow.windowForTesting] + self.extraWindows })
+                    clip: { self.clip }, onboarding: { self.onboarding }, settingsWindow: { self.loadedSettingsWindow },
+                    windows: { (self.loadedSettingsWindow.map { [$0.windowForTesting] } ?? []) + self.extraWindows })
     }
 
     private func check(_ expected: UpdateBlocker?, prompt: UpdateBlocker?? = .none, _ message: String = "", line: UInt = #line) {
@@ -191,11 +198,11 @@ final class UpdateQuietTests: XCTestCase {
     }
 
     func testAShortcutBeingRecordedAndASheetInSettings() async throws {
+        let window = settingsWindow.windowForTesting
         shortcuts.beginRecording(for: .glide)
         check(.settingsEdit)
         shortcuts.endRecording()
         check(nil)
-        let window = settingsWindow.windowForTesting
         window.orderFrontRegardless()
         check(nil, "an open window alone is no edit")
         let sheet = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 100, height: 60), styleMask: [.titled], backing: .buffered, defer: true)
@@ -209,6 +216,7 @@ final class UpdateQuietTests: XCTestCase {
     }
 
     func testASignInWaitingInTheBrowser() async throws {
+        _ = settingsWindow
         var finish: CheckedContinuation<CodexLoginOutcome, Never>?
         let model = CodexAccountStatusModel(check: { _ in .signedOut },
                                             signIn: { _, _, _ in await withCheckedContinuation { finish = $0 } },

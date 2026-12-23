@@ -155,11 +155,11 @@ private let codexLog = Logger(subsystem: "app.hyperglide", category: "codex")
 /// Launches `codex app-server` (see `CodexAppServer.launchArguments`) in a fresh, private, empty working
 /// directory. stderr is discarded: nothing the server prints is kept or logged.
 struct CodexProcessLauncher: CodexLauncher {
-    /// nil = `CodexAppServer.locate()` at every launch.
+    /// nil = `CodexAppServer.locateForLaunch()` at every launch.
     var executable: String?
 
     func launch() throws -> CodexChannel {
-        guard let executable = executable ?? CodexAppServer.locate() else { throw CodexFailure.notInstalled }
+        guard let executable = try executable ?? CodexAppServer.locateForLaunch() else { throw CodexFailure.notInstalled }
         return try CodexProcessChannel(executable: executable)
     }
 }

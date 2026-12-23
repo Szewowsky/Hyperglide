@@ -224,17 +224,20 @@ final class ModelSelectionPanelTests: XCTestCase {
         XCTAssertFalse(panel.isVisible)
     }
 
-    func testTheCheckTakesItsOwnEscapeBeforeListening() {
+    /// The check may have started by itself after launch: the microphone goes off with the first Escape.
+    func testEscapeEndsListeningBeforeTheCheck() {
         let (panel, delegate) = makePanel()
         let model = panel.model
         panel.show()
         panel.setListening(true)
         model.onSelectModel(astra)
         model.onEscape()
-        XCTAssertNil(model.checkingModelID)
-        XCTAssertEqual(delegate.voiceCancels, 0, "the first Escape is the check's")
+        XCTAssertEqual(delegate.voiceCancels, 1, "the first Escape ends listening")
+        XCTAssertEqual(model.checkingModelID, astra, "the check goes on")
+        panel.setListening(false)
         model.onEscape()
-        XCTAssertEqual(delegate.voiceCancels, 1, "then Escape ends listening as before")
+        XCTAssertNil(model.checkingModelID, "then Escape gives up the check")
+        XCTAssertEqual(delegate.voiceCancels, 1)
 
         model.onSelectModel(astra)
         model.onCancelModelSelection() // The Cancel button next to "Checking…".

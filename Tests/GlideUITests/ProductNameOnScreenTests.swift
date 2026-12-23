@@ -168,7 +168,7 @@ final class ProductNameOnScreenTests: XCTestCase {
     func testMenuAndWelcomeWindowSayHyperglide() async throws {
         let defaults = makeDefaults()
         let settings = AppSettings(defaults: defaults, preferredLanguages: ["en-US"])
-        addTeardownBlock { L10n.setSelection(.system) }
+        addTeardownBlock { MainActor.assumeIsolated { AppLocalization.shared.resetToSystem() } }
         let status = StatusItemController(
             settings: settings, hotKeyName: "⌥Space", onShowPanel: {}, onStopTask: {}, onNewConversation: {},
             onSettings: {}, onSetup: {}, onQuit: {}, studioMode: GlideStudioMode(defaults: defaults))
@@ -195,12 +195,19 @@ final class ProductNameOnScreenTests: XCTestCase {
     }
 
     func testCommandCatalogAndSharedNamesSayHyperglide() {
-        let entries = SettingsCommandCatalog.targets
-        assertNoOldName(SettingsCommandCatalog.groups.map(\.title)
-            + entries.flatMap { [$0.phrase, $0.copyText, $0.detail, $0.sample] }, "Command catalog")
-        XCTAssertTrue(entries.contains { $0.phrase == "Otwórz ustawienia Hyperglide" })
-        assertNoOldName([LocalCommandRouter.Messages.help, LocalCommandRouter.Messages.startConfirmation], "Feedback")
-        assertNoOldName(ShortcutRole.allCases.map(\.displayName), "Shortcuts")
+        addTeardownBlock { MainActor.assumeIsolated { AppLocalization.shared.resetToSystem() } }
+        for (language, expectedSettingsPhrase) in [
+            (InterfaceLanguage.polish, "Otwórz ustawienia Hyperglide"),
+            (.english, "Open Hyperglide settings"),
+        ] {
+            AppLocalization.shared.setSelection(language)
+            let entries = SettingsCommandCatalog.targets
+            assertNoOldName(SettingsCommandCatalog.groups.map(\.title)
+                + entries.flatMap { [$0.phrase, $0.copyText, $0.detail, $0.sample] }, "Command catalog (\(language))")
+            XCTAssertTrue(entries.contains { $0.phrase == expectedSettingsPhrase }, "\(language)")
+            assertNoOldName([LocalCommandRouter.Messages.help, LocalCommandRouter.Messages.startConfirmation], "Feedback (\(language))")
+            assertNoOldName(ShortcutRole.allCases.map(\.displayName), "Shortcuts (\(language))")
+        }
         XCTAssertEqual(Brand.name, "Hyperglide")
         XCTAssertEqual(SettingsBrand.wordmark, "Hyperglide")
     }

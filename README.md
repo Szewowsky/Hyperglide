@@ -1,10 +1,10 @@
 # Hyperglide
 
-**[Download Hyperglide 0.6.0 Preview 8 for Mac (DMG)](https://github.com/Szewowsky/Hyperglide/releases/download/v0.6.0-preview.8/Hyperglide-0.6.0-preview.8-arm64.dmg)**
+**[Download Hyperglide 0.6.0 Preview 8.1 for Mac (DMG)](https://github.com/Szewowsky/Hyperglide/releases/download/v0.6.0-preview.8.1/Hyperglide-0.6.0-preview.8.1-arm64.dmg)**
 
-Apple Silicon · macOS 14+ · Build 33 · Signed with Developer ID and notarized by Apple
+Apple Silicon · macOS 14+ · Build 34 · Signed with Developer ID and notarized by Apple
 
-This is a test build. The source on `main` matches it (0.6.0 Preview 8, build 33). See [what's new](CHANGELOG.md).
+This is a test build. The source on `main` matches it (0.6.0 Preview 8.1, build 34). See [what's new](CHANGELOG.md).
 
 [Installation and SHA-256](#install) · [Instrukcja po polsku](docs/INSTRUKCJA.md) · [Upstream Glide](https://github.com/kendrekaran/glide)
 
@@ -130,9 +130,9 @@ Hyperglide runs short commands itself, without the model. Say or type the whole 
 
 You can compare the downloaded file with this SHA-256 checksum.
 
-`1aba7dc9ae25427abf47bc6b6f0f468093f80188a768f890dd497c4e66f248bc`
+`45be5c57ab8d7a27e65ff7f23b21bbdf05fbbc2a35ec02c2408a4a6759340185`
 
-1. [Download the signed Preview 8 DMG](https://github.com/Szewowsky/Hyperglide/releases/download/v0.6.0-preview.8/Hyperglide-0.6.0-preview.8-arm64.dmg) and quit any running copy of Hyperglide. Other versions are on the repository's [Releases](https://github.com/Szewowsky/Hyperglide/releases) page.
+1. [Download the signed Preview 8.1 DMG](https://github.com/Szewowsky/Hyperglide/releases/download/v0.6.0-preview.8.1/Hyperglide-0.6.0-preview.8.1-arm64.dmg) and quit any running copy of Hyperglide. Other versions are on the repository's [Releases](https://github.com/Szewowsky/Hyperglide/releases) page.
 2. Open the DMG and drag `Hyperglide.app` onto the `Applications` shortcut. If an older `Glide.app` is running, quit it first; on first launch Hyperglide migrates your settings, Keychain keys, notes, and voice models automatically without deleting the old `Glide` preferences domain.
 3. Open **Hyperglide** from Applications. Hyperglide has no Dock icon - it lives in the menu bar, and **⌃⌥Space** (Control-Option-Space) opens the command bar.
 4. On first launch, follow the setup prompt to grant **Accessibility**, **Screen Recording**, and (for voice) **Microphone** and **Speech Recognition** in **System Settings → Privacy & Security** (see [Grant permissions](#grant-permissions)). Because Hyperglide uses its own bundle identifier (`app.hyperglide.mac`), re-grant permissions and re-enable **Launch at login** if you are upgrading from `Glide.app`.

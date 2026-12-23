@@ -36,17 +36,30 @@ public enum CodexAppServer {
     /// launcher is a Node script, and an app's PATH rarely has Node), else the first well-known install,
     /// else (off the main thread) a login shell's PATH. nil when Codex isn't installed.
     public static func locate(home: String = NSHomeDirectory()) -> String? {
+        try? locateForLaunch(home: home)
+    }
+
+    /// As `locate`, but throws when the login shell didn't answer in time, as it may not while the Mac is starting:
+    /// that says nothing about whether Codex is installed, so it can be tried again.
+    static func locateForLaunch(home: String = NSHomeDirectory(),
+                                askShell: () -> (path: String, timedOut: Bool)? = askLoginShell) throws -> String? {
         if let found = candidatePaths(home: home).first(where: ClaudeCLI.isExecutableFile) {
             return nativeBinary(forLauncher: found) ?? found
         }
-        guard !Thread.isMainThread else { return nil }
+        guard !Thread.isMainThread, let answer = askShell() else { return nil }
+        guard !answer.timedOut else { throw CodexFailure.launchFailed("login shell timeout") }
+        guard let path = answer.path.split(whereSeparator: \.isNewline)
+            .map({ $0.trimmingCharacters(in: .whitespaces) })
+            .last(where: { $0.hasPrefix("/") && ClaudeCLI.isExecutableFile($0) }) else { return nil }
+        return nativeBinary(forLauncher: path) ?? path
+    }
+
+    /// nil when the shell knows no `codex`.
+    private static func askLoginShell() -> (path: String, timedOut: Bool)? {
         let env = ClaudeLaunchConfig.sanitizedEnvironment(ProcessInfo.processInfo.environment)
         guard let output = ClaudeProcessRunner.run("/bin/zsh", ["-lc", "command -v codex"], environment: env, timeout: 3),
-              !output.timedOut, output.status == 0,
-              let path = output.stdout.split(whereSeparator: \.isNewline)
-                .map({ $0.trimmingCharacters(in: .whitespaces) })
-                .last(where: { $0.hasPrefix("/") && ClaudeCLI.isExecutableFile($0) }) else { return nil }
-        return nativeBinary(forLauncher: path) ?? path
+              output.timedOut || output.status == 0 else { return nil }
+        return (output.stdout, output.timedOut)
     }
 
     /// For the npm package's `bin/codex.js` launcher (a Node script), the platform binary it would run;

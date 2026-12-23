@@ -24,7 +24,7 @@ final class SettingsAppearanceTests: XCTestCase {
         for suite in suites { InMemoryDefaults().removePersistentDomain(forName: suite) }
         AppearanceStore.shared.follow(AppSettings(defaults: nil))
         AppearanceStore.shared.set(AppearanceStyle())
-        L10n.setSelection(.system)
+        AppLocalization.shared.resetToSystem()
     }
 
     private func makeDefaults() -> UserDefaults {
@@ -225,12 +225,23 @@ final class SettingsAppearanceTests: XCTestCase {
     }
 
     func testAStillOrbKeepsThePoseOfAStateThatWouldMove() async throws {
+        guard !NSScreen.screens.isEmpty else {
+            throw XCTSkip("No screen is attached to drive TimelineView animation frames")
+        }
         func frames(isStill: Bool) async throws -> Int {
-            let host = NSHostingView(rootView: OrbView(style: AppearanceStyle(orb: .drop), state: .thinking, isStill: isStill, showsSign: false).padding(24))
+            let root = OrbView(style: AppearanceStyle(orb: .drop), state: .thinking, isStill: isStill, showsSign: false)
+                .padding(24)
+                .environment(\._accessibilityReduceMotion, false)
+            let host = NSHostingView(rootView: root)
             host.frame = NSRect(x: 0, y: 0, width: 92, height: 92)
-            let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+            // Nearly transparent and on-screen like OrbDrawingTests: WindowServer skips animation ticks for alphaValue == 0.
+            let window = NSWindow(contentRect: NSRect(x: 4, y: 4, width: 92, height: 92), styleMask: [.borderless], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
-            window.alphaValue = 0
+            window.isOpaque = false
+            window.backgroundColor = .clear
+            window.alphaValue = 0.02
+            window.ignoresMouseEvents = true
+            window.level = .statusBar
             window.contentView = host
             let initial = OrbView.drawnFrames
             window.orderFrontRegardless()

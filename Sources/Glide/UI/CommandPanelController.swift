@@ -1230,13 +1230,15 @@ final class CommandPanelController: PanelPresenting {
             cancelAppleSpeechConsent()
             return
         }
-        // A confirmation is answered first; otherwise Escape gives up the model check and nothing else (the field stays).
-        if confirmContinuation == nil, isCheckingModel {
-            cancelModelCheck()
-            return
-        }
+        // A confirmation is answered first. Then the microphone goes off: a model check may have started by itself
+        // (`CodexStartupCheck`), so it must never take the Escape meant for listening.
         if confirmContinuation == nil, model.isListening || model.clipStatus != nil {
             delegate?.panelCancelledVoice()
+            return
+        }
+        // Escape gives up the model check and nothing else (the field stays).
+        if confirmContinuation == nil, isCheckingModel {
+            cancelModelCheck()
             return
         }
         if model.usesHybridCard && model.historyExpanded {

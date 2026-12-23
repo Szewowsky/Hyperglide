@@ -6,6 +6,13 @@ All notable changes to Hyperglide, and to Glide before the fork took its own nam
 
 This version is being delivered as a series of Preview builds for testing.
 
+### Preview 8.1 - 2026-12-23 (build 34)
+
+#### Fixed
+
+- **Codex account after a restart:** If you use a Codex model, Hyperglide now checks your account by itself every time it starts, and tries again if the internet isn't there yet. You no longer have to confirm the account before the first command.
+- **Esc turns the microphone off first:** If Hyperglide listens while a model or account is being checked, the first Esc now ends listening. Before, it only cancelled the check.
+
 ### Preview 8 - 2026-12-23 (build 33)
 
 #### Added
