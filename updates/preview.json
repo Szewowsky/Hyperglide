@@ -1,22 +1,20 @@
 {
   "shortVersion": "0.6.0",
-  "build": 33,
-  "displayVersion": "0.6.0 Preview 8",
-  "url": "https://github.com/Szewowsky/Hyperglide/releases/download/v0.6.0-preview.8/Hyperglide-0.6.0-preview.8-arm64.dmg",
-  "sha256": "1aba7dc9ae25427abf47bc6b6f0f468093f80188a768f890dd497c4e66f248bc",
-  "size": 11111483,
+  "build": 34,
+  "displayVersion": "0.6.0 Preview 8.1",
+  "url": "https://github.com/Szewowsky/Hyperglide/releases/download/v0.6.0-preview.8.1/Hyperglide-0.6.0-preview.8.1-arm64.dmg",
+  "sha256": "45be5c57ab8d7a27e65ff7f23b21bbdf05fbbc2a35ec02c2408a4a6759340185",
+  "size": 11118380,
   "minimumSystemVersion": "14.0",
   "notes": {
     "pl": [
-      "Aktualizacje w aplikacji",
-      "Komendy głosowe po polsku i angielsku",
-      "Pewniejsze rozpoznawanie krótkich komend"
+      "Konto Codex sprawdza się samo po uruchomieniu",
+      "Pierwszy Esc zawsze wyłącza mikrofon"
     ],
     "en": [
-      "In-app updates",
-      "Voice commands in Polish and English",
-      "Short commands are recognized more reliably"
+      "The Codex account is checked by itself after launch",
+      "The first Esc always turns the microphone off"
     ]
   },
-  "releaseURL": "https://github.com/Szewowsky/Hyperglide/releases/tag/v0.6.0-preview.8"
+  "releaseURL": "https://github.com/Szewowsky/Hyperglide/releases/tag/v0.6.0-preview.8.1"
 }
