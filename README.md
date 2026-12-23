@@ -8,6 +8,8 @@ This is a test build. The source on `main` matches it (0.6.0 Preview 7, build 29
 
 [Installation and SHA-256](#install) · [Instrukcja po polsku](docs/INSTRUKCJA.md) · [Upstream Glide](https://github.com/kendrekaran/glide)
 
+<p align="center"><img src="docs/images/settings-en.png" alt="Appearance settings with a live preview, six presets and colors" width="720"></p>
+
 Hyperglide is a fork of [Glide](https://github.com/kendrekaran/glide). It adds a dark command bar, push-to-talk, a local notebook, Polish voice shortcuts for Screen Studio and T3 Code, and opt-in screen and audio analysis through Codex.
 
 Hyperglide is an open-source macOS menu-bar app that lets an AI model operate your Mac in real time. You tell it what you want, by typing or by talking, and it clicks, types and scrolls for you while you watch. You can change your mind halfway through, grab the mouse to pause it, or ask it to point something out on screen instead of doing it.
@@ -17,6 +19,15 @@ You choose the model. Hyperglide works with your ChatGPT account through the Cod
 There is no Hyperglide server and no Hyperglide account. Your instructions and what Hyperglide reads from the screen go straight from your Mac to the provider you picked, or nowhere at all if you run a local model.
 
 Glide, the project it builds on, was inspired by OpenAI's Skydive, and Hyperglide covers the same ground: voice or text in, actions out, drawings on screen, and the ability to interrupt and steer at any moment. It is not affiliated with OpenAI, Anthropic or any model provider.
+
+<p align="center"><img src="docs/images/orb-en.png" alt="The orb under the notch: listening, clicking, and an answer in a bubble" width="820"></p>
+
+<p align="center">
+  <img src="docs/images/bar-en.png" alt="The command bar with an answer in two steps" width="430">
+  <img src="docs/images/setup-en.png" alt="Setup: the bar layout and the orb" width="300">
+</p>
+
+<p align="center"><sub>Rendered from the app's own interface with sample data.</sub></p>
 
 - [Using it](#using-it)
 - [Quick start](#quick-start)

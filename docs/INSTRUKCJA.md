@@ -19,6 +19,8 @@ To wersja testowa podpisana certyfikatem Developer ID i notaryzowana przez Apple
 
 ## Pierwsze 30 sekund
 
+<p align="center"><img src="images/setup-pl.png" alt="Konfiguracja, strona druga: układ paska i kulka" width="420"></p>
+
 Przy pierwszym uruchomieniu zobaczysz trzy krótkie strony. Na pierwszej wybierasz klimat, czyli kolor i styl wskazówek. Na drugiej układ paska i kulkę. Na trzeciej podłączasz AI i nadajesz uprawnienia. **Pomiń** przenosi od razu na trzecią stronę. Wygląd zmienisz później w Ustawieniach. Gdy otworzysz konfigurację ponownie, zacznie się od trzeciej strony.
 
 1. Przytrzymaj **⌃⌥Space** (Control + Option + spacja). Gdy zobaczysz falę, powiedz „Zapisz na półce. Przygotować pomysły do odcinka”. Puść skrót. W czasie trzymania pauzy nie wysyłają części zdania.
@@ -43,6 +45,8 @@ W rozmowie **Esc** wyłącza mikrofon i odrzuca bieżącą wypowiedź. Wcześnie
 
 Wybierz **ikona fali w menu macOS → Wygląd paska** albo **Ustawienia → Zachowanie → Pasek i kulka**. W Ustawieniach zobaczysz podgląd na żywo. Zmiana działa od razu. Zachowuje szkic, rozmowę i model. Hyperglide zapamiętuje wybór po ponownym uruchomieniu.
 
+<p align="center"><img src="images/bar-pl.png" alt="Pasek hybrydowy z odpowiedzią w dwóch krokach" width="560"></p>
+
 1. **Hybrydowy** zostawia ostatnią odpowiedź nad polem rozmowy. Kliknij **Historia**, żeby przejrzeć starsze pytania. Kliknięcie starszego pytania zwija lub rozwija jego odpowiedź. **Zwiń** wraca do ostatniej odpowiedzi. Przytrzymanie skrótu pokazuje samą falę. Podczas rozmowy przez **⌘D** pod odpowiedzią pojawiają się Twoje słowa i licznik mikrofonu. W czasie pracy bez aktywnego mikrofonu albo szkicu mały wskaźnik z przyciskiem Stop zajmuje prawy górny róg. Odpowiedź i prośby o zgodę wracają na miejsce paska. Jeśli schowasz pasek, a kulka jest włączona, odpowiedź przyjdzie w dymku przy kulce. To domyślny widok w nowych instalacjach.
 2. **Klasyczny** przywraca układ z wersji 0.3.0. Odpowiedź pojawia się pod dyktowanym tekstem. Po otwarciu pola do pisania widać historię z podpisami **Ty** i **Hyperglide**.
 
@@ -61,6 +65,8 @@ Domyślnie pasek Hyperglide oraz okno **Półki Hyperglide** proszą system macO
 - **Ograniczenia:** przy wyłączonym przełączniku, a w przypadku kulki zawsze, wykluczenie okna z capture działa na zasadzie prośby do systemu macOS (*best effort*). macOS i programy do nagrywania nie gwarantują pełnego ukrycia okna w każdej konfiguracji. Zawsze sprawdź podgląd w nagrywarce przed startem nagrania lub transmisji, a przed włączeniem zgody pamiętaj, że wpisane polecenia, transkrypcja, odpowiedzi lub zapisany tekst i zrzuty na Półce będą widoczne dla odbiorców.
 
 ## Kulka
+
+<p align="center"><img src="images/orb-pl.png" alt="Kulka: słucha, klika i pokazuje odpowiedź w dymku" width="820"></p>
 
 Kulka to mały znak Hyperglide pod notchem. Na ekranie bez notcha stoi u góry na środku. Pokazuje, co się dzieje, i przynosi odpowiedzi. Rozmowa jest ta sama co w pasku.
 
@@ -84,6 +90,8 @@ Kulka to mały znak Hyperglide pod notchem. Na ekranie bez notcha stoi u góry n
 Na nagraniach kulka ma być niewidoczna, ale macOS tego nie gwarantuje. Szczegóły są w części [Nagrywanie i transmisje](#nagrywanie-i-transmisje).
 
 ## Wygląd
+
+<p align="center"><img src="images/settings-pl.png" alt="Ustawienia, dział Wygląd: podgląd na żywo, sześć zestawów i kolory" width="720"></p>
 
 Otwórz **Ustawienia → Wygląd**. Na górze jest podgląd na żywo. Zmiany zapisują się od razu.
 

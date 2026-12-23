@@ -70,9 +70,14 @@ final class FocusedPageTests: XCTestCase {
         // 0 field, 1 footer, 2 conversation (3 header with 4 heading, 5 messages with 6 date), 7 page (8 heading of the chat list)
         let children: [Int: [Int]] = [1: [0], 2: [5, 3, 1], 3: [4], 5: [6], 7: [8, 2]]
         func heading(_ headings: [Int: FocusedPage.Heading], maxVisits: Int = 150) -> String? {
-            FocusedPage.conversationHeading(inner: [0, 1, 2, 7], maxVisits: maxVisits, children: { children[$0] ?? [] }, read: { node in
-                headings[node] ?? .init(role: node == 5 ? "AXList" : "AXGroup")
-            }, isSame: ==)
+            // Typed step by step: as one expression it takes slower machines too long to compile.
+            let below: (Int) -> [Int] = { node in children[node] ?? [] }
+            let read: (Int) -> FocusedPage.Heading = { node in
+                let role: String = node == 5 ? "AXList" : "AXGroup"
+                return headings[node] ?? FocusedPage.Heading(role: role)
+            }
+            let isSame: (Int, Int) -> Bool = { $0 == $1 }
+            return FocusedPage.conversationHeading(inner: [0, 1, 2, 7], maxVisits: maxVisits, children: below, read: read, isSame: isSame)
         }
         let list = FocusedPage.Heading(role: "AXHeading", text: "Chats")
         let date = FocusedPage.Heading(role: "AXHeading", text: "Monday", isAboveField: true)
