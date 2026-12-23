@@ -135,6 +135,12 @@ final class InputController {
         postMouse(.leftMouseUp, at: releasePoint, button: .left, clickState: 1)
     }
 
+    /// Escape while the button is still down: macOS then drops nothing. Also after a Stop, when `press` sends no more keys.
+    func cancelDrag() {
+        layout.refreshIfNeeded()
+        pressOnce(KeyCombo(key: "escape"))
+    }
+
     /// Scrolls by lines. `dy > 0` scrolls down (content moves up), `dx > 0` scrolls right.
     /// Moves the pointer to `point` first when given; large amounts go in chunks of ≤ 3 lines.
     func scroll(at point: CGPoint?, dx: Int, dy: Int) async {

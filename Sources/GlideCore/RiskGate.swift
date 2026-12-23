@@ -431,6 +431,14 @@ public enum RiskGate {
         return combo.modifiers.contains(.control) && ["j", "m", "o"].contains(combo.key)
     }
 
+    /// A menu item or button that puts the clipboard or the selection where the insertion point is.
+    public static func pastes(_ element: UIElementInfo) -> Bool {
+        guard ["AXMenuItem", "AXButton", "AXMenuButton"].contains(element.role) else { return false }
+        return !pasteWords.isDisjoint(with: words(element.label))
+    }
+
+    private static let pasteWords = Set(words("paste wklej einfügen einsetzen coller pegar incolla colar plakken вставить вставити"))
+
     /// C0, DEL and C1 characters other than a tab and the plain line breaks. In a terminal they act as keys (ESC, ⌃C, ⌃O).
     public static func hasControlCharacters(_ text: String) -> Bool {
         let allowed: Set<Unicode.Scalar> = ["\t", "\n", "\r"]

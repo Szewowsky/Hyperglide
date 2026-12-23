@@ -234,6 +234,8 @@ final class ActionExecutorConsentTests: XCTestCase {
             clipboard: { self.clipboard("synthetic") },
             clipboardChangeCount: { 1 }
         )
+        executor.consentEnvironmentForTesting?.bundleID = { $0 == form().pid ? form().bundleID : nil }
+        executor.consentEnvironmentForTesting?.menuItemPastes = { _ in false }
         executor.inputHooksForTesting = ActuationInputHooks(
             mouseLocation: { .zero },
             moveMouse: { point, _ in
@@ -684,6 +686,8 @@ final class ActionExecutorConsentTests: XCTestCase {
     /// `afterRecheck`), or with a key (`onPress`).
     private func runInBrowser(_ actions: [Action], form start: FakeForm, confirmEveryChange: Bool = false, approve: Bool = true,
                               whileAsked: @escaping (inout FakeForm) -> Void = { _ in },
+                              beforeJudging: ((inout FakeForm) -> Void)? = nil,
+                              hit: ActuationAX.HitElement? = nil,
                               clipboard: @escaping () -> ActuationClipboard = { ActuationClipboard(changeCount: 1) { "synthetic" } },
                               afterJudging: @escaping (inout FakeForm) -> Void = { _ in },
                               beforeRecheck: @escaping (inout FakeForm) -> Void = { _ in },
@@ -697,8 +701,11 @@ final class ActionExecutorConsentTests: XCTestCase {
         wire(form: { form }, into: rig.executor, input: rig.input, clock: rig.clock, keyTarget: { _ in
             afterJudging(&form)
             return LiveKeyCheck.Target(focused: .init(id: 1, role: "AXTextArea", label: "", frame: .zero), defaultButton: nil)
-        })
-        rig.executor.consentEnvironmentForTesting?.focusedField = { self.field(4242, role: "AXTextArea") }
+        }, hitElement: { _ in hit })
+        rig.executor.consentEnvironmentForTesting?.focusedField = {
+            beforeJudging?(&form)
+            return self.field(4242, role: "AXTextArea")
+        }
         rig.executor.consentEnvironmentForTesting?.clipboard = clipboard
         rig.executor.consentEnvironmentForTesting?.clipboardChangeCount = { clipboard().changeCount }
         rig.executor.consentEnvironmentForTesting?.captureSnapshot = { request in
@@ -1096,8 +1103,10 @@ final class ActionExecutorConsentTests: XCTestCase {
         XCTAssertEqual(known.count, 2)
         XCTAssertTrue(known[0].contains("Text typed by Hyperglide: rm -rf ~/x") && known[0].contains(rest), known[0])
         XCTAssertTrue(known[1].contains("Text typed by Hyperglide: ls") && !known[1].contains("-rf"), known[1])
+        let window = ActuationAX.HitElement(element: AXUIElementCreateApplication(6001), pid: 4242,
+                                            info: UIElementInfo(id: 0, role: "AXTextArea", label: "", frame: .zero), dialog: nil)
         for edit in [Action.key([KeyCombo(key: "left")]), .key([KeyCombo(key: "delete")]), .type("\t"), click(13)] {
-            let prompts = try await runInBrowser(pieces + [edit, .key([enter])], form: terminalForm()).delegate.prompts
+            let prompts = try await runInBrowser(pieces + [edit, .key([enter])], form: terminalForm(), hit: window).delegate.prompts
             XCTAssertEqual(prompts.last?.contains(unknown), true, edit.shortDescription)
             XCTAssertEqual(prompts.last?.contains("-rf"), false, edit.shortDescription)
         }
@@ -1669,6 +1678,226 @@ final class ActionExecutorConsentTests: XCTestCase {
             XCTAssertEqual(keys, leaves ? ["l"] : ["l", "return"])
             XCTAssertEqual(rig.delegate.failures.map { $0.1.components(separatedBy: "\n")[0] }, leaves ? [ConsentGuard.stopMessage(for: .changed)] : [])
         }
+    }
+
+    /// Clicks at a point with `item` under it, or on element 13 dressed as `item` when `isNamed`.
+    private func clickOver(_ item: UIElementInfo?, button: MouseButton = .left, isNamed: Bool = false, form: FakeForm, pastes: Bool? = false,
+                           hitPID: pid_t = 4242, onMove: ((inout FakeForm) -> Void)? = nil, pastesLive: (() -> Bool)? = nil) async throws -> (input: RecordedInput, delegate: FakeDelegate) {
+        var form = form
+        let rig = try makeRig()
+        defer { rig.cleanup() }
+        let handle = AXUIElementCreateApplication(6001)
+        wire(form: { form }, into: rig.executor, input: rig.input, clock: rig.clock, hitElement: { _ in
+            item.map { ActuationAX.HitElement(element: handle, pid: hitPID, info: $0, dialog: nil) }
+        })
+        rig.executor.consentEnvironmentForTesting?.bundleID = { $0 == form.pid ? form.bundleID : ($0 == 77 ? "com.apple.Terminal" : nil) }
+        rig.executor.consentEnvironmentForTesting?.menuItemPastes = { _ in pastesLive?() ?? pastes }
+        rig.input.onMove = { onMove?(&form) }
+        if isNamed, let item {
+            rig.resolver.elements[13]?.role = item.role
+            rig.resolver.elements[13]?.label = item.label
+        }
+        rig.executor.enqueue(.click(isNamed ? .element(13) : .point(CGPoint(x: 590, y: 256)), button: button, count: 1, modifiers: []))
+        await rig.executor.drain()
+        return (rig.input, rig.delegate)
+    }
+
+    func testTheMouseCannotPasteIntoATerminal() async throws {
+        let wklej = UIElementInfo(id: 0, role: "AXMenuItem", label: "Wklej", frame: .zero)
+        let foreign = UIElementInfo(id: 0, role: "AXMenuItem", label: "貼り付け", frame: .zero)
+        let copy = UIElementInfo(id: 0, role: "AXMenuItem", label: "Copy", frame: .zero)
+        let text = UIElementInfo(id: 0, role: "AXTextArea", label: "shell", frame: .zero)
+        let mail = FakeForm()
+        func assertRefused(_ result: (input: RecordedInput, delegate: FakeDelegate), _ name: String, line: UInt = #line) {
+            XCTAssertTrue(result.input.clicks.isEmpty && result.delegate.prompts.isEmpty, name, line: line)
+            XCTAssertEqual(result.delegate.failures.first?.1.contains("cmd+v"), true, name, line: line)
+        }
+        for button in [MouseButton.left, .right] {
+            assertRefused(try await clickOver(wklej, button: button, form: terminalForm()), "Paste at a point")
+        }
+        assertRefused(try await clickOver(wklej, isNamed: true, form: terminalForm()), "a named Paste")
+        assertRefused(try await clickOver(foreign, form: terminalForm(), pastes: true), "known by its shortcut")
+        assertRefused(try await clickOver(text, button: .middle, form: terminalForm()), "the middle button")
+        assertRefused(try await clickOver(nil, button: .middle, form: terminalForm()), "a terminal that says nothing about its window")
+        assertRefused(try await clickOver(text, button: .middle, form: mail, hitPID: 77), "a terminal behind the app in front")
+
+        let unread = try await clickOver(foreign, form: terminalForm(), pastes: nil)
+        XCTAssertTrue(unread.input.clicks.isEmpty)
+        XCTAssertEqual(unread.delegate.failures.map(\.1), [ConsentGuard.stopMessage(for: .unverifiable)])
+        // The app under the point becomes a terminal while the pointer travels.
+        let turned = try await clickOver(text, button: .middle, form: mail) { $0.bundleID = "com.apple.Terminal" }
+        assertRefused(turned, "a terminal by the time of the click")
+        for isNamed in [false, true] {
+            let silent = try await clickOver(nil, isNamed: isNamed, form: terminalForm())
+            XCTAssertTrue(silent.input.clicks.isEmpty, "it could be a Paste, or one could cover it")
+            XCTAssertEqual(silent.delegate.failures.map(\.1), [ConsentGuard.stopMessage(for: .unverifiable)])
+        }
+        // The menu is rebuilt under the pointer: the same name, but now it pastes.
+        var pastesNow = false
+        let rebuilt = try await clickOver(foreign, form: terminalForm(), pastes: false, onMove: { _ in pastesNow = true }, pastesLive: { pastesNow })
+        assertRefused(rebuilt, "a rebuilt menu")
+
+        for (item, button, form) in [(copy, .left, terminalForm()), (text, .left, terminalForm()), (text, .right, terminalForm()),
+                                     (wklej, .left, mail), (text, .middle, mail)] as [(UIElementInfo, MouseButton, FakeForm)] {
+            let result = try await clickOver(item, button: button, form: form, pastes: item.label == "Wklej")
+            XCTAssertEqual(result.input.clicks.count, 1, "\(item.label) \(button) \(form.appName): \(result.delegate.failures)")
+        }
+        XCTAssertTrue(ActuationAX.isPaste(key: "V", modifiers: 0, identifier: nil))
+        XCTAssertTrue(ActuationAX.isPaste(key: nil, modifiers: nil, identifier: "paste:"))
+        XCTAssertFalse(ActuationAX.isPaste(key: "V", modifiers: 8, identifier: nil), "V without ⌘")
+        XCTAssertFalse(ActuationAX.isPaste(key: "C", modifiers: 0, identifier: "copy:"))
+    }
+
+    func testOnlyASelectionDragMayEndInATerminal() async throws {
+        struct Case {
+            var name: String, drops = false
+            var startPID: pid_t? = 4242, startPIDLater: pid_t?
+            var endRole = "AXTextArea", isTerminalLater = true, isTerminalAtFirst = true
+            var selected: Int? = 0, startRole = "AXTextArea", named = false
+        }
+        let cases = [
+            Case(name: "selecting", drops: true),
+            Case(name: "from another app", startPID: 9),
+            Case(name: "from an unknown place", startPID: nil),
+            Case(name: "another app comes under the start", startPIDLater: 9),
+            Case(name: "a terminal comes under the end", startPID: 9, isTerminalAtFirst: false),
+            Case(name: "a terminal covers the named target", startPID: 9, named: true),
+            Case(name: "selected text would go along", selected: 5),
+            Case(name: "a selection that can't be read", selected: nil),
+            Case(name: "called like the Trash", startPID: 9, endRole: "Trash"),
+            Case(name: "press and release on an open menu", startRole: "AXMenuItem"),
+        ]
+        for c in cases {
+            var moved = false
+            let rig = try makeRig()
+            defer { rig.cleanup() }
+            wire(form: { FakeForm() }, into: rig.executor, input: rig.input, clock: rig.clock, hitElement: { point in
+                if point.x > 500 {
+                    let isTrash = c.endRole == "Trash"
+                    return ActuationAX.HitElement(element: AXUIElementCreateApplication(6001), pid: 4242,
+                                                  info: UIElementInfo(id: 0, role: isTrash ? "AXButton" : c.endRole, label: isTrash ? "Kosz" : "", frame: .zero), dialog: nil)
+                }
+                return (moved ? c.startPIDLater ?? c.startPID : c.startPID).map {
+                    ActuationAX.HitElement(element: AXUIElementCreateApplication(6002), pid: $0,
+                                           info: UIElementInfo(id: 0, role: c.startRole, label: "", frame: .zero), dialog: nil)
+                }
+            })
+            rig.executor.consentEnvironmentForTesting?.bundleID = { pid in
+                pid == 4242 && (moved ? c.isTerminalLater : c.isTerminalAtFirst) ? "com.apple.Terminal" : "com.apple.finder"
+            }
+            rig.executor.consentEnvironmentForTesting?.textState = { _ in .init(length: 40, selectionLocation: 0, selectionLength: c.selected) }
+            rig.input.onMove = { moved = true }
+            rig.executor.enqueue(.drag(from: .point(CGPoint(x: 100, y: 100)), to: c.named ? .element(13) : .point(CGPoint(x: 590, y: 256))))
+            await rig.executor.drain()
+            XCTAssertEqual(rig.input.drags.count, c.drops ? 1 : 0, "\(c.name): \(rig.delegate.failures)")
+            XCTAssertEqual(rig.delegate.failures.count, c.drops ? 0 : 1, c.name)
+            XCTAssertTrue(rig.delegate.prompts.isEmpty, c.name)
+        }
+    }
+
+    func testAnUnreadableTerminalInFrontOfANamedTargetGetsNoDrop() async throws {
+        let rig = try makeRig()
+        defer { rig.cleanup() }
+        wire(form: { self.terminalForm() }, into: rig.executor, input: rig.input, clock: rig.clock, hitElement: { _ in nil })
+        rig.executor.consentEnvironmentForTesting?.bundleID = { _ in "com.apple.finder" }
+        rig.executor.enqueue(.drag(from: .element(11), to: .element(13)))
+        await rig.executor.drain()
+        XCTAssertTrue(rig.input.drags.isEmpty)
+        XCTAssertEqual(rig.delegate.failures.count, 1)
+    }
+
+    func testACancelledDragIsNotReleasedOnATerminal() async throws {
+        for hasSafePlace in [true, false] {
+            var isDown = false
+            let rig = try makeRig()
+            defer { rig.cleanup() }
+            wire(form: { FakeForm() }, into: rig.executor, input: rig.input, clock: rig.clock, hitElement: { point in
+                let isTerminal = isDown && !(hasSafePlace && point.y < 80)
+                return ActuationAX.HitElement(element: AXUIElementCreateApplication(isTerminal ? 6003 : 6002), pid: isTerminal ? 77 : 9,
+                                              info: UIElementInfo(id: 0, role: isTerminal ? "AXTextArea" : "AXImage", label: "", frame: .zero), dialog: nil)
+            })
+            rig.executor.consentEnvironmentForTesting?.bundleID = { $0 == 77 ? "com.apple.Terminal" : "com.apple.finder" }
+            rig.input.onDrag = { isDown = true }
+            let start = CGPoint(x: 100, y: 100)
+            rig.executor.enqueue(.drag(from: .point(start), to: .point(CGPoint(x: 590, y: 256))))
+            await rig.executor.drain()
+            XCTAssertEqual(rig.input.drags.map(\.1), [hasSafePlace ? CGPoint(x: 100, y: 40) : start])
+            XCTAssertEqual(rig.input.keys, hasSafePlace ? [] : [[KeyCombo(key: "escape")]], "cancelled before the button goes up")
+            XCTAssertEqual(rig.delegate.failures.count, 1)
+        }
+    }
+
+    func testAStoppedDragIsCancelledBeforeTheButtonGoesUp() async {
+        let controller = InputController()
+        var posted: [CGEvent] = []
+        controller.postForTesting = { posted.append($0) }
+        let start = CGPoint(x: 10, y: 10)
+        let drag = Task {
+            await controller.drag(from: start, to: CGPoint(x: 600, y: 600), duration: 5) {
+                XCTAssertTrue(Task.isCancelled)
+                await controller.press([KeyCombo(key: "a")]) // sends nothing after a Stop
+                controller.cancelDrag()
+                return start
+            }
+        }
+        while posted.count < 3 { await Task.yield() }
+        drag.cancel()
+        await drag.value
+        let keys = posted.enumerated().filter { $0.element.type == .keyDown }
+        XCTAssertEqual(keys.map { $0.element.getIntegerValueField(.keyboardEventKeycode) }, [53])
+        XCTAssertLessThan(keys.first?.offset ?? .max, posted.lastIndex { $0.type == .leftMouseUp } ?? 0)
+    }
+
+    func testTextWithATabDoesNotSkipTheModelsQuestion() async throws {
+        let result = try await runInBrowser([.confirm("Run it?"), .type("git\tpush -f")], form: chatForm(), approve: false)
+        XCTAssertEqual(result.delegate.prompts, ["Run it?"])
+        XCTAssertTrue(result.input.typed.isEmpty)
+    }
+
+    func testAModelsQuestionBeforeMovingAWindowIsAsked() async throws {
+        let rig = try makeRig()
+        defer { rig.cleanup() }
+        wire(form: { FakeForm() }, into: rig.executor, input: rig.input, clock: rig.clock, hitElement: { _ in
+            ActuationAX.HitElement(element: AXUIElementCreateApplication(6002), pid: 4242,
+                                   info: UIElementInfo(id: 0, role: "AXToolbar", label: "", frame: .zero), dialog: nil, grip: .window)
+        })
+        rig.executor.enqueue(.confirm("Move the window?"))
+        rig.executor.enqueue(.drag(from: .point(CGPoint(x: 100, y: 100)), to: .element(12)))
+        await rig.executor.drain()
+        XCTAssertEqual(rig.delegate.prompts, ["Move the window?"])
+        XCTAssertEqual(rig.input.drags.count, 1, "\(rig.delegate.failures)")
+    }
+
+    func testTheReturnInATextIsNotSentWithoutTheModelsQuestion() async throws {
+        var form = chatForm()
+        form.bundleID = "com.apple.TextEdit"
+        form.appName = "TextEdit"
+        for approve in [true, false] {
+            let result = try await runInBrowser([.confirm("Send it?"), .type("rm -rf x\n")], form: form, approve: approve)
+            XCTAssertFalse(result.delegate.prompts.isEmpty)
+            if !approve { XCTAssertFalse(sentReturn(result.input)) }
+        }
+    }
+
+    func testAModelConfirmIsSkippedOnlyForAQuestionAboutTheFirstKey() async throws {
+        let up = KeyCombo(key: "up"), enter = KeyCombo(key: "return")
+        for (combos, prompts) in [([enter], 1), ([up, enter], 2), ([cmdV], 1), ([up, cmdV], 2)] {
+            let result = try await runInBrowser([.confirm("Run it?"), .key(combos)], form: terminalForm())
+            XCTAssertEqual(result.delegate.prompts.count, prompts, "\(combos)")
+        }
+        // The question was left to the key, but by then the terminal is gone and a plain paste asks nothing: the model's is asked.
+        for approve in [true, false] {
+            let moved = try await runInBrowser([.confirm("Paste it?"), .key([cmdV])], form: terminalForm(), approve: approve,
+                                               beforeJudging: { $0 = self.chatForm() })
+            XCTAssertEqual(moved.delegate.prompts, ["Paste it?"])
+            XCTAssertEqual(moved.input.keys.count, approve ? 1 : 0)
+        }
+        // It is owed by the next action only.
+        let after = try await runInBrowser([.confirm("Paste it?"), .key([cmdV]), .key([up])], form: terminalForm())
+        XCTAssertEqual(after.input.keys.count, 2)
+        // With a no to the model's question, the harmless first key stays unsent too.
+        let refused = try await runInBrowser([.confirm("Run it?"), .key([up, enter])], form: terminalForm(), approve: false)
+        XCTAssertTrue(refused.input.keys.isEmpty)
     }
 
     func testADragCannotStartOnAMenu() async throws {

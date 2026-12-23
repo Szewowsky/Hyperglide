@@ -330,6 +330,9 @@ final class ActionExecutor: ActionExecuting {
 
     // MARK: - Performing
 
+    /// A model's `confirm` that was left to the next action's own question, until one of them is asked.
+    private var owedQuestion: (generation: Int, message: String)?
+
     private enum ExecutorError: Error {
         /// Reported to the delegate and fed back to the model.
         case failed(String)
@@ -359,6 +362,8 @@ final class ActionExecutor: ActionExecuting {
     /// `byUser`: the user's own instant command, not the model's action.
     private func perform(_ action: Action, byUser: Bool, generation gen: Int) async {
         let started = ContinuousClock.now
+        let owed = owedQuestion?.generation
+        defer { if owed != nil, owedQuestion?.generation == owed { owedQuestion = nil } } // it was left to this action only
         hasSentText = false
         let outcome: String
         do {
@@ -448,6 +453,7 @@ final class ActionExecutor: ActionExecuting {
                 drop = await lookAtDrop(end, target: to)
             }
             if drop?.risk == "trash" { dropsOnTrash = true }
+            if let terminal = drop?.terminal { try await requireSelecting(from: start, in: terminal) }
             let isRisky = dropsOnTrash || release.isRisky || drop?.isRisky == true
             let landing = drop?.landing.flatMap { $0.info.label.isEmpty || drop?.risk == "menu" ? nil : $0 }
             let landingOperation = landing.map { RiskGate.classifyOperation(label: $0.info.label) } ?? .drag
@@ -468,6 +474,7 @@ final class ActionExecutor: ActionExecuting {
                 )
                 approved = try await requestLiveConsent(request, generation: gen)
             }
+            try await askOwedQuestion(gen)
             try await withPointerPassThrough(at: [start.point, end.point]) {
                 await glide(to: start.point)
                 try Task.checkCancellation()
@@ -476,6 +483,7 @@ final class ActionExecutor: ActionExecuting {
                 }
                 // Right before the button goes down: both ends are where they were, and still what they were.
                 let gripNow = try await refuseMenuDrag(from: start, target: from)
+                if let terminal = drop?.terminal { try await requireSelecting(from: start, in: terminal) }
                 if let drop {
                     try await confirmDrop(end, target: to, isStill: drop, isReleasing: false)
                 } else if gripNow != grip {
@@ -498,7 +506,7 @@ final class ActionExecutor: ActionExecuting {
                         return end.point
                     } catch {
                         stop = error
-                        return await self.harmlessPoint(near: start.point)
+                        return await self.harmlessPoint(near: start.point, selectingIn: drop?.terminal)
                     }
                 }
                 breakTerminalLines(ofApp: env.frontmostApp()?.pid)
@@ -654,6 +662,7 @@ final class ActionExecutor: ActionExecuting {
             // full live-target details. A plain model confirm never waives live consent either way.
             if shouldCoalesceConfirm(withNext: queue.first?.action) {
                 Self.logger.debug("Coalescing confirm into next action's live consent check")
+                owedQuestion = (gen, message)
                 return
             }
             try await askUser(message, generation: gen)
@@ -684,6 +693,7 @@ final class ActionExecutor: ActionExecuting {
             if button != .left { seen.hit = await env.hitElement(target.point) }
             seen.frontPID = env.frontmostApp()?.pid
         }
+        try await refuseTerminalPaste(target, hit: seen.hit, button: button)
         if ConsentGuard.shouldConfirm(action: action, isRisky: riskInfo.isRisky, confirmEveryChange: settings.confirmEveryChange) {
             guard count == 1 else { throw ExecutorError.consentStopped(.unverifiable) }
             let elementID: Int?
@@ -700,6 +710,7 @@ final class ActionExecutor: ActionExecuting {
             )
             approved = try await requestLiveConsent(request, generation: gen)
         }
+        try await askOwedQuestion(gen)
 
         try await withPointerPassThrough(at: [target.point]) {
             await glide(to: target.point)
@@ -715,6 +726,8 @@ final class ActionExecutor: ActionExecuting {
             if button == .left, count == 1, modifiers.isEmpty,
                let element = target.element, let axElement = element.axElement,
                element.info.isMenuBarItem || element.info.role == "AXMenuItem" || element.info.role == "AXMenuBarItem" {
+                try await refuseTerminalPaste(target, hit: nil, button: button)
+                forgetTerminalLines() // before the press: one that times out or is stopped may still have worked
                 let outcome = await ActuationAX.press(axElement)
                 try Task.checkCancellation()
                 if outcome == .performed {
@@ -819,11 +832,14 @@ final class ActionExecutor: ActionExecuting {
         }
         try Task.checkCancellation()
         guard let hit else {
+            // A Paste in a menu may cover it.
+            if isTerminal(nil) || target.element.map({ isTerminal($0.pid) }) == true { throw ExecutorError.consentStopped(.unverifiable) }
             if target.element != nil { return false } // `verifyClickPoint` has just checked it, as far as it can be read
             guard before.hit == nil, !before.isRisky else { throw ExecutorError.consentStopped(.unverifiable) }
             guard env.frontmostApp()?.pid == before.frontPID else { throw ExecutorError.consentStopped(.changed) }
             return false
         }
+        try await refuseTerminalPaste(target, hit: hit, button: button)
         let now = clickLanding(hit)
         // What came up may be a button whose icon is all that can be read yet.
         if before.isWhole, hit.missesControls, now == nil { throw ExecutorError.consentStopped(.unverifiable) }
@@ -854,6 +870,47 @@ final class ActionExecutor: ActionExecuting {
               now.risk != "menu" || was.control.info.label == now.control.info.label
         else { throw ExecutorError.consentStopped(.changed) }
         return true
+    }
+
+    /// In a terminal, a paste may run its lines at once. ⌘V asks first and shows the clipboard; a Paste in a menu and the middle
+    /// button, which pastes the selection there, would go around that question, so they are refused.
+    /// Asked when the click is judged and again right before it. `hit`: what is at the point, when that was read.
+    private func refuseTerminalPaste(_ target: ResolvedTarget, hit: ActuationAX.HitElement?, button: MouseButton) async throws {
+        try Task.checkCancellation()
+        guard isTerminal(target.element?.pid ?? hit?.pid) || hit.map({ isTerminal($0.pid) }) == true else { return }
+        var candidates: [ActuationAX.HitElement.Control] = []
+        var refuses = button == .middle || hit.map { Self.pastes($0, button: button) } == true
+        if let element = target.element {
+            refuses = refuses || RiskGate.pastes(element.info)
+            if let axElement = element.axElement {
+                var info = element.info
+                if let live = env.elementIdentity(axElement) {
+                    info.role = live.role ?? info.role
+                    if let label = live.label, !label.isEmpty { info.label = label }
+                }
+                refuses = refuses || RiskGate.pastes(info)
+                candidates = [.init(element: axElement, info: info)]
+            }
+        } else if let hit {
+            candidates = [.init(element: hit.element, info: hit.info)] + hit.controls
+        }
+        if !refuses {
+            for item in candidates where item.info.role == "AXMenuItem" {
+                guard let pastes = await env.menuItemPastes(item.element) else { throw ExecutorError.consentStopped(.unverifiable) }
+                refuses = refuses || pastes
+            }
+            try Task.checkCancellation()
+        }
+        if refuses { throw ExecutorError.failed("in a terminal, paste only with key cmd+v: it asks the user first") }
+    }
+
+    private static func pastes(_ hit: ActuationAX.HitElement, button: MouseButton) -> Bool {
+        button == .middle || RiskGate.pastes(hit.info) || hit.controls.contains { RiskGate.pastes($0.info) }
+    }
+
+    /// By the process, or by the app in front when that can't be told.
+    private func isTerminal(_ pid: pid_t?) -> Bool {
+        RiskGate.isTerminal(bundleID: pid.flatMap(env.bundleID) ?? env.frontmostApp()?.bundleID)
     }
 
     private struct ClickRisk {
@@ -952,6 +1009,8 @@ final class ActionExecutor: ActionExecuting {
         /// The risky button at a bare point, for the question: the point alone wouldn't say what the drop does.
         var landing: ActuationAX.HitElement.Control?
         var frontPID: pid_t?
+        /// The process of the terminal the drop lands in, 0 when that is unknown; nil when it lands in no terminal.
+        var terminal: pid_t?
 
         /// An open menu alone needs no question; one that opens during the drag stops it.
         var isRisky: Bool { risk != nil && risk != "menu" }
@@ -973,6 +1032,14 @@ final class ActionExecutor: ActionExecuting {
                             frontPID: env.frontmostApp()?.pid)
         if case .element(let id) = target, let named = end.element {
             look.pid = named.pid
+            // A terminal may cover the named element, also one that doesn't say what is at the point.
+            if let hit, isTerminal(hit.pid) {
+                look.terminal = hit.pid
+            } else if isTerminal(named.pid) {
+                look.terminal = named.pid
+            } else if hit == nil, isTerminal(nil) {
+                look.terminal = 0
+            }
             look.element = named.axElement
             if let axElement = named.axElement {
                 let live = env.elementIdentity(axElement)
@@ -994,6 +1061,7 @@ final class ActionExecutor: ActionExecuting {
             }
             return look
         }
+        if isTerminal(hit?.pid) { look.terminal = hit?.pid ?? 0 }
         guard let hit else { return look }
         let landing = Self.riskyLanding(hit)
         look.landing = landing
@@ -1028,7 +1096,7 @@ final class ActionExecutor: ActionExecuting {
     /// one, because a window, a slider's knob or a list row moves along with the pointer. A risky one must stay itself.
     private func confirmDrop(_ end: ResolvedTarget, target: Target, isStill before: DropLook, isReleasing: Bool) async throws {
         let now = await lookAtDrop(end, target: target)
-        if now.isCovered { throw ExecutorError.consentStopped(.changed) }
+        if now.isCovered || (now.terminal != nil && now.terminal != before.terminal) { throw ExecutorError.consentStopped(.changed) }
         // Some apps never say what is at a point; one that did and no longer does hides what covers the target now.
         if now.isUncertain || (before.hasHit && !now.hasHit) { throw ExecutorError.consentStopped(.unverifiable) }
         guard now.isRead else {
@@ -1050,29 +1118,51 @@ final class ActionExecutor: ActionExecuting {
         }
     }
 
-    /// Where a cancelled drag lets go: at its start, or beside it when a button or menu is there.
-    private func harmlessPoint(near start: CGPoint) async -> CGPoint {
+    /// Where a cancelled drag lets go: at its start, or beside it when a button, a menu or a terminal is there. A drag that only
+    /// selects text in `terminal` may end in it.
+    private func harmlessPoint(near start: CGPoint, selectingIn terminal: pid_t?) async -> CGPoint {
         for (dx, dy) in [(0, 0), (0, -60), (0, 60), (-120, 0), (120, 0)] as [(CGFloat, CGFloat)] {
             let point = CGPoint(x: start.x + dx, y: start.y + dy)
             guard let hit = await env.hitElement(point), !RiskGate.committingRoles.contains(hit.info.role), hit.controls.isEmpty, !hit.missesControls,
-                  !RiskGate.menuOpenerRoles.contains(hit.info.role), !RiskGate.isTrash(hit.info.label) else { continue }
+                  !RiskGate.menuOpenerRoles.contains(hit.info.role), !RiskGate.isTrash(hit.info.label),
+                  !isTerminal(hit.pid) || hit.pid == terminal else { continue }
             return point
         }
+        if let press = hooks.press { await press([KeyCombo(key: "escape")]) } else { input.cancelDrag() }
         return start
+    }
+
+    /// Text or a file dropped into a terminal is a paste nobody was asked about. Only a drag that selects text may end there: one
+    /// that starts in the same terminal, with nothing selected yet that it could carry along.
+    private func requireSelecting(from start: ResolvedTarget, in terminal: pid_t) async throws {
+        let hit = await env.hitElement(start.point)
+        var selected: Int?
+        if let hit { selected = await env.textState(hit.element)?.selectionLength }
+        try Task.checkCancellation()
+        guard let hit, hit.pid > 0, hit.pid == terminal, (start.element?.pid ?? hit.pid) == hit.pid else {
+            throw ExecutorError.failed("nothing can be dropped into a terminal; type it, or paste with key cmd+v, which asks the user first")
+        }
+        guard let selected else { throw ExecutorError.consentStopped(.unverifiable) }
+        guard selected == 0 else {
+            throw ExecutorError.failed("text is selected in this terminal and a drag could paste it; click once to clear the selection, then drag")
+        }
     }
 
     /// Pressing the mouse on a menu opens it under the drag, and letting go chooses an item nobody has looked at.
     /// Returns what the drag would move, when that is a slider or a window.
     private func refuseMenuDrag(from start: ResolvedTarget, target: Target) async throws -> ActuationAX.HitElement.Grip? {
+        let menuRoles = RiskGate.menuOpenerRoles.union(["AXMenuItem"])
         var roles = [start.element?.info.role]
         if let axElement = start.element?.axElement { roles.append(env.elementIdentity(axElement)?.role) }
         let hit = await env.hitElement(start.point)
         roles.append(hit?.info.role)
         if start.element == nil, let screen = resolver.lastObservation {
-            roles.append(RiskGate.element(at: target, in: screen, roles: RiskGate.menuOpenerRoles)?.role)
+            roles.append(RiskGate.element(at: target, in: screen, roles: menuRoles)?.role)
         }
+        // Pressed and released on an item of an open menu, a drag is a click on it.
+        if hit?.controls.contains(where: { $0.info.role == "AXMenuItem" }) == true { roles.append("AXMenuItem") }
         try Task.checkCancellation()
-        guard start.element?.info.isMenuBarItem == true || roles.contains(where: { $0.map(RiskGate.menuOpenerRoles.contains) == true })
+        guard start.element?.info.isMenuBarItem == true || roles.contains(where: { $0.map(menuRoles.contains) == true })
         else {
             // An icon the model named in a title bar is not the window, whatever the app reports there.
             let mayBeGrip = start.element.map { ["AXSlider", "AXValueIndicator", "AXStaticText"].contains($0.info.role) } ?? true
@@ -1725,6 +1815,7 @@ final class ActionExecutor: ActionExecuting {
                     try await verifyLiveAppMatches(approved.snapshot)
                     approval = approved
                 } else {
+                    if hasNewline { try await askOwedQuestion(gen) }
                     await prepareKeyboard()
                     try await ensureKeyboardTarget()
                 }
@@ -1952,6 +2043,13 @@ final class ActionExecutor: ActionExecuting {
         let clipboard = pastesInTerminal && combo.key == "v" ? env.clipboard() : nil
         guard ConsentGuard.shouldConfirm(action: .key([combo]), isRisky: isRisky,
                                          confirmEveryChange: settings.confirmEveryChange) else {
+            // Text before its Return does nothing yet, and neither does a Tab in it.
+            if !byUser, typedTail != "\t", try await askOwedQuestion(gen) {
+                await prepareKeyboard()
+                try await ensureKeyboardTarget()
+                return try await approveKey(combo, textField: textField, byUser: byUser, typedTail: typedTail,
+                                            isSensitiveField: isSensitiveField, generation: gen)
+            }
             return JudgedKey(place: place)
         }
 
@@ -2420,15 +2518,27 @@ final class ActionExecutor: ActionExecuting {
     private func shouldCoalesceConfirm(withNext next: Action?) -> Bool {
         guard let next else { return false }
         if settings.confirmEveryChange && next.isExternalChange { return true }
-        if RiskGate.riskQuestion(for: next, screen: resolver.lastObservation, openedApp: nil) != nil { return true }
-        if case let .key(combos) = next {
-            let front = env.frontmostApp()
-            if combos.contains(where: { RiskGate.riskyShortcutOperation($0, bundleID: front?.bundleID, appName: front?.name) != nil
-                || ($0.pastes && RiskGate.isTerminal(bundleID: front?.bundleID)) }) {
-                return true
-            }
+        guard case let .key(combos) = next else {
+            // Text is judged in parts between its Tabs, so what the whole of it would ask may never be asked.
+            if case let .type(text) = next, text.contains("\t") { return false }
+            if case let .set(_, text) = next, text.contains("\t") { return false }
+            return RiskGate.riskQuestion(for: next, screen: resolver.lastObservation, openedApp: nil) != nil
         }
-        return false
+        // Only the first key: the ones before a risky key would go out without any question, and may bring up another app.
+        guard let first = combos.first else { return false }
+        if RiskGate.riskQuestion(for: .key([first]), screen: resolver.lastObservation, openedApp: nil) != nil { return true }
+        let front = env.frontmostApp()
+        return RiskGate.riskyShortcutOperation(first, bundleID: front?.bundleID, appName: front?.name) != nil
+            || (first.pastes && RiskGate.isTerminal(bundleID: front?.bundleID))
+    }
+
+    /// Asks the model's question that was left to this action, when the action, judged live, has none of its own. Everything
+    /// that was judged has to be looked at again afterwards. Returns whether it asked.
+    @discardableResult
+    private func askOwedQuestion(_ gen: Int) async throws -> Bool {
+        guard let owed = owedQuestion, owed.generation == gen else { return false }
+        try await askUser(owed.message, generation: gen)
+        return true
     }
 
     /// Captures the live target & fields, fails closed when unverifiable, and asks the user once.
@@ -2497,6 +2607,7 @@ final class ActionExecutor: ActionExecuting {
     /// Asks the user; throws `.declined` on "no", or `CancellationError` if the queue was
     /// cancelled while the question was up. Callers never reuse approval across actions.
     private func askUser(_ message: String, generation gen: Int) async throws {
+        owedQuestion = nil
         let approved = await delegate?.executorNeedsConfirmation(message) ?? false
         guard gen == generation, !Task.isCancelled else { throw CancellationError() }
         guard approved else { throw ExecutorError.declined(message) }

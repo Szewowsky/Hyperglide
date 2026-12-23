@@ -6,6 +6,15 @@ All notable changes to Hyperglide, and to Glide before the fork took its own nam
 
 This version is being delivered as a series of Preview builds for testing.
 
+### Preview 7.1 - 2026-12-23 (build 30)
+
+#### Fixed
+
+- **Pasting with the mouse in a terminal:** Hyperglide no longer clicks **Paste** in a terminal's menu, pastes there with the middle mouse button, or drops text and files into it. A drag there may only select text. Only ⌘V pastes there, and it asks first and shows a short preview of the clipboard. Preview 7 asked for ⌘V but not for the mouse.
+- **One question too few before a key sequence:** When the model asks for your OK and then sends several keys, its question is skipped only if the first of those keys brings up Hyperglide's own question. Before, a risky key later in the sequence was enough, so the keys before it went out unasked. If Hyperglide then has no question of its own, because something changed, it asks the model's question after all.
+- **Drags on an open menu:** A drag can no longer start on a menu item, because letting go there chooses it.
+- **The terminal line in the question:** After Hyperglide chooses a menu item in a terminal, the next question no longer shows the line as it was before.
+
 ### Preview 7 - 2026-12-23 (build 29)
 
 #### Added

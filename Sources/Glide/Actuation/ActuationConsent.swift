@@ -124,6 +124,10 @@ struct ActuationConsentEnvironment {
     /// browsers.
     var keyFocus: @MainActor (_ readsPage: Bool) async -> ActuationAX.KeyFocus = { await ActuationAX.keyFocus(readsPage: $0) }
     var clipboard: @MainActor () -> ActuationClipboard = { .current() }
+    /// Whether a menu item is the app's Paste, whatever it is called. Nil when it couldn't be read.
+    var menuItemPastes: @MainActor (_ element: AXUIElement) async -> Bool? = { await ActuationAX.menuItemPastes($0) }
+    /// Nil for an unknown process.
+    var bundleID: @MainActor (_ pid: pid_t) -> String? = { $0 > 0 ? NSRunningApplication(processIdentifier: $0)?.bundleIdentifier : nil }
     /// Cheap enough for the very last moment before a key.
     var clipboardChangeCount: @MainActor () -> Int = { NSPasteboard.general.changeCount }
 

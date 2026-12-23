@@ -924,6 +924,25 @@ extension ActuationAX {
         }
     }
 
+    /// Whether a menu item is Paste by its shortcut (⌘V) or its action, for a menu in any language. Nil when it can't be read.
+    @MainActor
+    static func menuItemPastes(_ element: AXUIElement) async -> Bool? {
+        nonisolated(unsafe) let element = element
+        return await Task.detached(priority: .userInitiated) { () -> Bool? in
+            AXUIElementSetMessagingTimeout(element, queryTimeout)
+            let attributes = [kAXMenuItemCmdCharAttribute, kAXMenuItemCmdModifiersAttribute, axIdentifierAttribute] as CFArray
+            var values: CFArray?
+            guard AXUIElementCopyMultipleAttributeValues(element, attributes, AXCopyMultipleAttributeOptions(), &values) == .success,
+                  let list = values as? [AnyObject], list.count == 3, !list.contains(where: isFatalAXError) else { return nil }
+            return isPaste(key: list[0] as? String, modifiers: list[1] as? Int, identifier: list[2] as? String)
+        }.value
+    }
+
+    /// `modifiers` as in `kAXMenuItemCmdModifiersAttribute`: 0 is ⌘ alone.
+    nonisolated static func isPaste(key: String?, modifiers: Int?, identifier: String?) -> Bool {
+        (key?.lowercased() == "v" && (modifiers ?? 0) == 0) || identifier?.lowercased().hasPrefix("paste") == true
+    }
+
     /// Hit-tests `point` (Quartz global) off the main thread and describes the hit element.
     /// Returns `nil` when nothing outside Glide is hit or the element cannot be read.
     @MainActor
