@@ -1,0 +1,22 @@
+{
+  "shortVersion": "0.6.0",
+  "build": 33,
+  "displayVersion": "0.6.0 Preview 8",
+  "url": "https://github.com/Szewowsky/Hyperglide/releases/download/v0.6.0-preview.8/Hyperglide-0.6.0-preview.8-arm64.dmg",
+  "sha256": "1aba7dc9ae25427abf47bc6b6f0f468093f80188a768f890dd497c4e66f248bc",
+  "size": 11111483,
+  "minimumSystemVersion": "14.0",
+  "notes": {
+    "pl": [
+      "Aktualizacje w aplikacji",
+      "Komendy głosowe po polsku i angielsku",
+      "Pewniejsze rozpoznawanie krótkich komend"
+    ],
+    "en": [
+      "In-app updates",
+      "Voice commands in Polish and English",
+      "Short commands are recognized more reliably"
+    ]
+  },
+  "releaseURL": "https://github.com/Szewowsky/Hyperglide/releases/tag/v0.6.0-preview.8"
+}
