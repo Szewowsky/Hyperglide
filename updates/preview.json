@@ -1,20 +1,22 @@
 {
   "shortVersion": "0.6.0",
-  "build": 34,
-  "displayVersion": "0.6.0 Preview 8.1",
-  "url": "https://github.com/Szewowsky/Hyperglide/releases/download/v0.6.0-preview.8.1/Hyperglide-0.6.0-preview.8.1-arm64.dmg",
-  "sha256": "45be5c57ab8d7a27e65ff7f23b21bbdf05fbbc2a35ec02c2408a4a6759340185",
-  "size": 11118380,
+  "build": 37,
+  "displayVersion": "0.6.0 Preview 9",
+  "url": "https://github.com/Szewowsky/Hyperglide/releases/download/v0.6.0-preview.9/Hyperglide-0.6.0-preview.9-arm64.dmg",
+  "sha256": "c05a5c96e26d9e17b9ae31c44e9008aa43d451394eea90ec012e2fda2e1e4feb",
+  "size": 12340440,
   "minimumSystemVersion": "14.0",
   "notes": {
     "pl": [
-      "Konto Codex sprawdza się samo po uruchomieniu",
-      "Pierwszy Esc zawsze wyłącza mikrofon"
+      "Pierwszy start w siedmiu krótkich krokach",
+      "Przyciski zgody mówią, co się stanie, a ryzykowne kroki wymagają kliknięcia",
+      "Usuwanie plików w Finderze po Twojej zgodzie"
     ],
     "en": [
-      "The Codex account is checked by itself after launch",
-      "The first Esc always turns the microphone off"
+      "A first launch in seven short steps",
+      "Approval buttons say what will happen, and risky steps need a click",
+      "Deleting files in Finder, once you approve"
     ]
   },
-  "releaseURL": "https://github.com/Szewowsky/Hyperglide/releases/tag/v0.6.0-preview.8.1"
+  "releaseURL": "https://github.com/Szewowsky/Hyperglide/releases/tag/v0.6.0-preview.9"
 }
