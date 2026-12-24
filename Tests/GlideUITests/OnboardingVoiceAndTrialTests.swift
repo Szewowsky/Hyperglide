@@ -1569,7 +1569,9 @@ final class OnboardingVoiceAndTrialTests: XCTestCase {
             session.press(engine: .localModel)
             let first = try XCTUnwrap(openedFirst)
             NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: first.notificationSource)
-            try await Task.sleep(for: .milliseconds(250))
+            // Wait for the message itself: the four attempts can take much longer on a busy machine.
+            let deadline = Date().addingTimeInterval(10)
+            while errors.isEmpty, Date() < deadline { try await Task.sleep(for: .milliseconds(10)) }
 
             XCTAssertEqual(retryFailures, 4, "N4: must try reopening 4 times before failing")
             XCTAssertEqual(session.phase, .idle)
@@ -1587,11 +1589,15 @@ final class OnboardingVoiceAndTrialTests: XCTestCase {
         let window = controller.windowForTesting
         defer { window.close() }
 
+        // The test moves the clock itself, so a busy machine can't stretch 150 ms past the 0.4 s cooldown.
+        var clock: TimeInterval = 100
+        controller.pagerForTesting.now = { clock }
         controller.show(startingAt: .microphone)
         controller.pagerForTesting.next()
         var finishCount = 0
         controller.onFinish = { finishCount += 1 }
         try await settle(window, milliseconds: 550)
+        clock += 1
 
         controller.trialStateForTesting.inputText = "Pokaż komendy"
         try await settle(window, milliseconds: 150)
@@ -1621,13 +1627,14 @@ final class OnboardingVoiceAndTrialTests: XCTestCase {
         XCTAssertEqual(finishCount, 0)
 
         // 2nd click 150 ms later (double-click on the same spot) MUST NOT finish the wizard!
+        clock += 0.15
         clickButton(clickCount: 2)
         try await settle(window, milliseconds: 100)
         XCTAssertEqual(finishCount, 0, "N5: double-click 150 ms after Send -> Let's go must NOT finish wizard")
         XCTAssertTrue(window.isVisible, "N5: window must remain visible so user sees the commands list")
 
         // After 0.4 s has elapsed, a deliberate fresh click finishes cleanly.
-        try await settle(window, milliseconds: 350)
+        clock += 0.35
         clickButton(clickCount: 1)
         try await settle(window, milliseconds: 100)
         XCTAssertEqual(finishCount, 1, "N5: deliberate click after 0.4 s cooldown must finish wizard")

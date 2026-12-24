@@ -67,11 +67,12 @@ extension CommandBarComposerSnapshotTests {
     }
 
     // Selectable text can expose a disabled AX twin before the enabled text at the same position.
+    // A header is plain text to macOS 27 and a heading to macOS 26.
     private func visibleQuestion(_ text: String, in window: NSWindow, scrollable: Bool = false) -> BarSnapshotCheck {
         BarSnapshotCheck(what: "full question on one enabled, visible text element") { elements in
             elements.contains { element in
-                guard element.role == NSAccessibility.Role.staticText.rawValue, element.enabled == true,
-                      element.value == text || element.label == text else { return false }
+                guard element.role == NSAccessibility.Role.staticText.rawValue || element.role == "AXHeading",
+                      element.enabled == true, element.value == text || element.label == text else { return false }
                 if scrollable { return window.contentView?.bounds.intersects(element.frame) == true }
                 return self.isInsideWindow(element, window)
             }
@@ -82,13 +83,16 @@ extension CommandBarComposerSnapshotTests {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 100),
                               styleMask: .borderless, backing: .buffered, defer: true)
         let check = visibleQuestion("Send 100 PLN?", in: window)
-        func node(_ enabled: Bool, text: String = "Send 100 PLN?", x: CGFloat = 10) -> BarElement {
-            BarElement(role: NSAccessibility.Role.staticText.rawValue, label: nil, value: text, enabled: enabled,
+        func node(_ enabled: Bool, text: String = "Send 100 PLN?", x: CGFloat = 10,
+                  role: String = NSAccessibility.Role.staticText.rawValue) -> BarElement {
+            BarElement(role: role, label: nil, value: text, enabled: enabled,
                        frame: NSRect(x: x, y: 10, width: 140, height: 20))
         }
         XCTAssertTrue(check.holds([node(false), node(true)]))
         XCTAssertTrue(check.holds([node(true), node(false)]))
         XCTAssertFalse(check.holds([node(false), node(true, text: "Send"), node(true, x: 90)]))
+        XCTAssertTrue(check.holds([node(true, role: "AXHeading")]))
+        XCTAssertFalse(check.holds([node(false, role: "AXHeading"), node(true, role: "AXUnknown"), node(true, role: "AXButton")]))
     }
 
     // MARK: 1. Long multi-line confirmation card in both bars (PL/EN)
@@ -411,11 +415,11 @@ extension CommandBarComposerSnapshotTests {
         XCTAssertLessThanOrEqual(boxHeight, 22, "\(label): orange bounding box too tall (\(boxHeight))", file: file, line: line)
     }
 
-    /// Returns the enabled AXStaticText matching `text` (skipping the disabled twin SwiftUI emits for selectable text).
+    /// Returns the enabled text or heading matching `text` (skipping the disabled twin SwiftUI emits for selectable text).
     private func visibleTextElement(_ text: String, in elements: [BarElement]) -> BarElement? {
         elements.first { element in
-            element.role == NSAccessibility.Role.staticText.rawValue && element.enabled == true
-                && (element.value == text || element.label == text)
+            (element.role == NSAccessibility.Role.staticText.rawValue || element.role == "AXHeading")
+                && element.enabled == true && (element.value == text || element.label == text)
         } ?? readableElement(text, in: elements)
     }
 

@@ -57,7 +57,7 @@ extension CommandBarComposerSnapshotTests {
         let result = await settledBar(in: window, watch: watch) { elements in checks.allSatisfy { $0.holds(elements) } }
         guard !result.ok else { return true }
         let read = result.elements.map {
-            "\($0.role ?? "?"):\($0.label ?? "-")=\($0.value ?? "-")\(isInsideWindow($0, window) ? "" : " (outside)")"
+            "\($0.role ?? "?"):\($0.label ?? "-")=\($0.value ?? "-")\(isInsideWindow($0, window) ? "" : " (outside)")\($0.enabled == false ? " (disabled)" : "")"
         }.joined(separator: " | ")
         let failed = checks.filter { !$0.holds(result.elements) }
         if let folder = try? barPreviewFolder() {
