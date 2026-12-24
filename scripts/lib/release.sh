@@ -90,6 +90,10 @@ verify_release_app_signature() {
         echo "error: release build is missing expected audio-input entitlement." >&2
         return 1
     fi
+    if [[ "$entitlements" != *"com.apple.security.automation.apple-events"* ]]; then
+        echo "error: release build is missing expected apple-events entitlement." >&2
+        return 1
+    fi
 }
 
 check_gatekeeper_output() {

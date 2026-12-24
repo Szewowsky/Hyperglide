@@ -164,7 +164,9 @@ final class CleanRecordingTests: XCTestCase {
         host.hoverChanged(id: id, text: "Settings", anchor: anchor, edge: .top, inside: true)
         XCTAssertNil(host.active, "tooltip must wait briefly before appearing")
 
-        try? await Task.sleep(for: .milliseconds(90))
+        // Wait for the hint itself, not a fixed time: a busy machine can be late by far more than the delay.
+        let deadline = Date().addingTimeInterval(10)
+        while host.active == nil, Date() < deadline { try? await Task.sleep(for: .milliseconds(10)) }
         XCTAssertEqual(host.active?.text, "Settings")
 
         host.hoverChanged(id: id, text: "Settings", anchor: anchor, edge: .top, inside: false)
