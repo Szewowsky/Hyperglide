@@ -23,6 +23,12 @@ final class UpdateCoordinator {
     var hasConversation: () -> Bool = { false }
     /// Asks Screen Studio whether it records. A recording started or finished in its own window tells nobody.
     var refreshRecording: (() async -> Void)?
+    /// True while controlled settings have pending changes awaiting disk confirmation.
+    var hasPendingSettingsSave: @MainActor () -> Bool = { false }
+    /// Cancels an active settings-save wait (e.g. when the user clicks "Later").
+    var cancelSettingsSaveWait: @MainActor () -> Void = {}
+    /// Waits up to 15 s from the last change for pending controlled settings to be confirmed on disk.
+    var waitForSettingsSave: (@MainActor (@escaping @MainActor () -> Bool) async -> SettingsSaveWaitResult)?
     var announce: (String) -> Void = { text in
         NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested,
                              userInfo: [.announcement: text, .priority: NSAccessibilityPriorityLevel.medium.rawValue])
@@ -50,6 +56,8 @@ final class UpdateCoordinator {
     /// The question to Screen Studio is still out.
     private var isAskingAboutRecording = false
     private var isRestarting = false
+    private var isWaitingForSettingsSave = false
+    private var restartGeneration: UInt64 = 0
 
     /// - Parameters:
     ///   - blocker: `UpdateQuiet.blocker(for:)`.
@@ -122,6 +130,9 @@ final class UpdateCoordinator {
         isOwed = false
         tolerated = nil
         isAwaited = false
+        isWaitingForSettingsSave = false
+        restartGeneration &+= 1
+        cancelSettingsSaveWait()
         model.waitingFor = nil
         window.close()
         schedulePoll()
@@ -182,7 +193,20 @@ final class UpdateCoordinator {
 
     /// What a restart would wait for right now: shown before anyone clicks.
     private func updateReason() {
-        let waitingFor: UpdateBlocker? = if case .ready = updater.state { blocker(.restart) } else { nil }
+        let waitingFor: UpdateBlocker?
+        if case .ready = updater.state {
+            if let blocked = blocker(.restart) {
+                waitingFor = blocked
+            } else if isWaitingForSettingsSave {
+                waitingFor = .savingSettings
+            } else if model.waitingFor == .savingSettings, hasPendingSettingsSave() {
+                waitingFor = .savingSettings
+            } else {
+                waitingFor = nil
+            }
+        } else {
+            waitingFor = nil
+        }
         guard waitingFor != model.waitingFor else { return }
         model.waitingFor = waitingFor
         guard isAwaited else { return }
@@ -247,13 +271,82 @@ final class UpdateCoordinator {
     func restart() async {
         guard !isRestarting else { return }
         isRestarting = true
-        defer { isRestarting = false }
+        let generation = restartGeneration
+        defer {
+            isWaitingForSettingsSave = false
+            isRestarting = false
+        }
         await refreshRecording?()
+        guard restartGeneration == generation, case .ready = updater.state else { return }
+        if let existing = blocker(.restart) {
+            model.waitingFor = existing
+            isAwaited = true
+            tolerated = blocker(.prompt)
+            announce(existing.message)
+            schedulePoll()
+            return
+        }
+        if let waitForSettingsSave {
+            if hasPendingSettingsSave() {
+                isWaitingForSettingsSave = true
+                model.waitingFor = .savingSettings
+                isAwaited = true
+                tolerated = blocker(.prompt)
+                announce(UpdateBlocker.savingSettings.message)
+                schedulePoll()
+            }
+            let outcome = await waitForSettingsSave { [weak self] in
+                guard let self else { return true }
+                return self.restartGeneration != generation || !self.window.isOpen
+            }
+            isWaitingForSettingsSave = false
+            // "Later", window close, or withdrawn update during the wait stops everything: nothing is staged or replaced.
+            guard restartGeneration == generation, window.isOpen, case .ready = updater.state else { return }
+            switch outcome {
+            case .saved:
+                model.waitingFor = nil
+                isAwaited = false
+            case .cancelled:
+                return
+            case .failed:
+                let found = blocker(.restart) ?? .settingsSaveFailed
+                model.waitingFor = found
+                isAwaited = true
+                tolerated = blocker(.prompt)
+                announce(found.message)
+                schedulePoll()
+                return
+            case .stillSaving:
+                let found = blocker(.restart) ?? .savingSettings
+                model.waitingFor = found
+                isAwaited = true
+                tolerated = blocker(.prompt)
+                announce(found.message)
+                schedulePoll()
+                return
+            }
+        }
         var found: UpdateBlocker?
-        let result = await updater.install {
+        let result = await updater.install(ifIdle: {
             found = self.blocker(.restart)
             return found == nil
-        }
+        }, prepareForReplace: { [weak self] in
+            guard let self, let waitForSettingsSave = self.waitForSettingsSave else { return true }
+            let outcome = await waitForSettingsSave { [weak self] in
+                guard let self else { return true }
+                return self.restartGeneration != generation
+            }
+            switch outcome {
+            case .saved:
+                return true
+            case .failed:
+                found = self.blocker(.restart) ?? .settingsSaveFailed
+                return false
+            case .stillSaving, .cancelled:
+                found = self.blocker(.restart) ?? .savingSettings
+                return false
+            }
+        })
         guard result == .busy, let found else { return }
         model.waitingFor = found
         isAwaited = true
@@ -304,7 +397,7 @@ extension UpdateBlocker {
     var needsScreen: Bool {
         switch self {
         case .question, .task, .command, .voice, .recording, .presentation, .clip: true
-        case .setup, .settingsEdit, .draft, .openEditor, .voiceModelDownload: false
+        case .setup, .settingsEdit, .draft, .openEditor, .voiceModelDownload, .savingSettings, .settingsSaveFailed: false
         }
     }
 }

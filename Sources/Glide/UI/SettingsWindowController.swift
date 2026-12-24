@@ -33,6 +33,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
          codexStatusProvider: (@MainActor () -> CodexAccountStatus?)? = nil,
          makeProviderState: (@MainActor () -> UIProviderSetupState)? = nil,
          updates: UpdateModel? = nil,
+         saveStatus: SettingsSaveStatus? = nil,
+         screenRelaunchState: ScreenPermissionRelaunchState? = nil,
+         onOpenPermissionCard: ((PermissionKind) -> Void)? = nil,
+         onRelaunchForScreenPermission: (() -> String?)? = nil,
          onLicenses: @escaping () -> Void = {}, autosavesFrame: Bool = true) {
         self.autosavesFrame = autosavesFrame
         permissionMonitor = UIPermissionMonitor(permissions: permissions)
@@ -84,7 +88,11 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             navigation: navigation,
             aiCenter: center,
             updates: updates,
+            saveStatus: saveStatus ?? .clean,
+            screenRelaunchState: screenRelaunchState ?? ScreenPermissionRelaunchState(),
             onSelectSection: { [weak self] section in self?.selectSection(section) },
+            onOpenPermissionCard: onOpenPermissionCard,
+            onRelaunchForScreenPermission: onRelaunchForScreenPermission,
             onLicenses: onLicenses,
             onDone: { [weak self] in _ = self?.requestClose() }))
         // Only enforce the minimum size; the user may resize the window freely.
@@ -299,10 +307,16 @@ struct SettingsView: View {
     @ObservedObject var aiCenter: AIProviderCenterState
     /// nil in a copy that can't check for updates (not started from an app bundle).
     let updates: UpdateModel?
+    @ObservedObject var saveStatus: SettingsSaveStatus
+    @ObservedObject var screenRelaunchState: ScreenPermissionRelaunchState
     @ObservedObject private var voiceModel = VoiceModelStore.shared
     @ObservedObject private var l10n = AppLocalization.shared
     @State private var containerWidth: CGFloat = SettingsWindowController.defaultContentSize.width
     var onSelectSection: ((SettingsSection) -> Void)? = nil
+    /// Opens System Settings + floating Permission Card for Screen Recording or Accessibility.
+    var onOpenPermissionCard: ((PermissionKind) -> Void)? = nil
+    /// Relaunches Hyperglide for Screen Recording, returning an error message if relaunch failed.
+    var onRelaunchForScreenPermission: (() -> String?)? = nil
     /// Opens the Licenses window.
     var onLicenses: () -> Void = {}
     /// Closes the window (Done button, Esc).
@@ -319,7 +333,11 @@ struct SettingsView: View {
         navigation: SettingsNavigationModel,
         aiCenter: AIProviderCenterState? = nil,
         updates: UpdateModel? = nil,
+        saveStatus: SettingsSaveStatus? = nil,
+        screenRelaunchState: ScreenPermissionRelaunchState? = nil,
         onSelectSection: ((SettingsSection) -> Void)? = nil,
+        onOpenPermissionCard: ((PermissionKind) -> Void)? = nil,
+        onRelaunchForScreenPermission: (() -> String?)? = nil,
         onLicenses: @escaping () -> Void = {},
         onDone: @escaping () -> Void = {}
     ) {
@@ -336,7 +354,11 @@ struct SettingsView: View {
             claude: claude
         )
         self.updates = updates
+        self.saveStatus = saveStatus ?? .clean
+        self.screenRelaunchState = screenRelaunchState ?? ScreenPermissionRelaunchState()
         self.onSelectSection = onSelectSection
+        self.onOpenPermissionCard = onOpenPermissionCard
+        self.onRelaunchForScreenPermission = onRelaunchForScreenPermission
         self.onLicenses = onLicenses
         self.onDone = onDone
     }
@@ -358,6 +380,7 @@ struct SettingsView: View {
                 settings: settings,
                 permissions: permissions,
                 shortcuts: shortcuts,
+                saveStatus: saveStatus,
                 compact: isCompactWidth,
                 saveMode: sidebarSaveMode,
                 onSelectSection: switchSection,
@@ -447,7 +470,12 @@ struct SettingsView: View {
         case .behavior:
             SettingsBehaviorSectionView(settings: settings, loginItem: loginItem, updates: updates, onOpenAppearance: { switchSection(.appearance) })
         case .permissions:
-            SettingsPermissionsSectionView(permissions: permissions)
+            SettingsPermissionsSectionView(
+                permissions: permissions,
+                screenRelaunchState: screenRelaunchState,
+                onOpenPermissionCard: onOpenPermissionCard,
+                onRelaunchForScreenPermission: onRelaunchForScreenPermission
+            )
         }
     }
 

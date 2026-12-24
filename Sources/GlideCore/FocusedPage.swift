@@ -97,11 +97,21 @@ public struct FocusedPage: Equatable, Sendable {
         guard isComplete, !isInDialog, let page = urls.first, KnownApps.isBrowserChat(page),
               page.host?.lowercased() != "mail.google.com", // its chats are frames of chat.google.com
               role == "AXTextArea", subrole != "AXSearchField", isEditable else { return false }
+        return Self.nameMessageField(labels)
+    }
+
+    /// The same in a messaging app of its own, as far as its focused field tells. In doubt no.
+    public static func isMessageField(role: String?, label: String?) -> Bool {
+        guard role == "AXTextArea" || role == "AXTextField", let label else { return false }
+        return nameMessageField([label]) || RiskGate.words(label) == ["imessage"]
+    }
+
+    private static func nameMessageField(_ labels: [String]) -> Bool {
         let labels = labels.map(RiskGate.words)
-        guard labels.contains(where: { $0 == ["aa"] || $0.contains(where: Self.messageFieldWords.contains) }) else { return false }
+        guard labels.contains(where: { $0 == ["aa"] || $0.contains(where: messageFieldWords.contains) }) else { return false }
         return !labels.contains { words in
-            guard let first = words.first, !Self.messageWords.contains(first) else { return false }
-            return words.prefix(3).contains(where: Self.otherFieldWords.contains)
+            guard let first = words.first, !messageWords.contains(first) else { return false }
+            return words.prefix(3).contains(where: otherFieldWords.contains)
         }
     }
 

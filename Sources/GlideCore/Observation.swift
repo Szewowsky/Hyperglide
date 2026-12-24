@@ -79,6 +79,9 @@ public struct ScreenObservation: Sendable {
     public var accessibilityAvailable: Bool
     /// False when Screen Recording permission is missing (no screenshots).
     public var screenRecordingAvailable: Bool
+    /// Non-nil when overall Accessibility is granted, but macOS returned `kAXErrorAPIDisabled`
+    /// for this specific target application (e.g. macOS 27.3 chosen-apps scope).
+    public var accessibilityDeniedForApp: String?
     /// How long perception took, for latency instrumentation.
     public var captureMilliseconds: Int
     public var timestamp: Date
@@ -87,6 +90,7 @@ public struct ScreenObservation: Sendable {
                 canvas: Canvas, elements: [UIElementInfo] = [], cursor: CGPoint = .zero,
                 screenshotJPEG: Data? = nil, runningApps: [String] = [], truncated: Bool = false,
                 accessibilityAvailable: Bool = true, screenRecordingAvailable: Bool = true,
+                accessibilityDeniedForApp: String? = nil,
                 captureMilliseconds: Int = 0, timestamp: Date = Date()) {
         self.appName = appName
         self.bundleID = bundleID
@@ -100,6 +104,7 @@ public struct ScreenObservation: Sendable {
         self.truncated = truncated
         self.accessibilityAvailable = accessibilityAvailable
         self.screenRecordingAvailable = screenRecordingAvailable
+        self.accessibilityDeniedForApp = accessibilityDeniedForApp
         self.captureMilliseconds = captureMilliseconds
         self.timestamp = timestamp
     }

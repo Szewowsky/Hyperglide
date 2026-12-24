@@ -48,8 +48,9 @@ struct SettingsAstraClipsSectionView: View {
             }
 
             Section(l10n.tr("settings.astra.needs_header")) {
+                let highlighted = activeBlockerKind(for: summary)
                 ForEach(checks.filter { $0.kind != .consent }) { check in
-                    checkRow(check)
+                    checkRow(check, highlighted: highlighted == check.kind)
                 }
             }
 
@@ -88,16 +89,59 @@ struct SettingsAstraClipsSectionView: View {
         }
     }
 
-    private func checkRow(_ check: SettingsAstraClipCheck) -> some View {
-        LabeledContent {
+    /// In variant B, when Astra clips are off there is no urgent fix; once turned on, only the single
+    /// current blocker from `SettingsAstraClipSummary` uses `Color.uiNotice`.
+    private func activeBlockerKind(for summary: SettingsAstraClipSummary) -> SettingsAstraClipCheck.Kind? {
+        guard settings.astraClipConsent else { return nil }
+        switch summary.tone {
+        case .needsSwitchToAstra:
+            return .model
+        case .blocked:
+            switch summary.quickAction {
+            case .switchToAstra: return .model
+            case .enableScreenshots: return .screenshots
+            case .enableCodexImages: return .images
+            case .openShortcuts: return .shortcut
+            case nil: return nil
+            }
+        case .ready, .off:
+            return nil
+        }
+    }
+
+    private func checkRow(_ check: SettingsAstraClipCheck, highlighted: Bool) -> some View {
+        let unmetColor: Color = highlighted ? Color.uiNotice : SettingsTheme.inkSecondary
+        let shortcutConfigured = settings.astraClipHotKey != nil
+        let shortcutInactive = check.kind == .shortcut && shortcutConfigured && !check.isMet
+        let accessibleValue: String = {
+            if check.isMet {
+                return l10n.format("settings.astra.a11y_ok", check.value)
+            }
+            let detail = shortcutInactive ? "\(l10n.tr("settings.astra.value.inactive")), \(check.value)" : check.value
+            return settings.astraClipConsent
+                ? l10n.format("settings.astra.a11y_blocked", detail)
+                : detail
+        }()
+        return LabeledContent {
             HStack(spacing: 8) {
                 if check.kind == .shortcut {
-                    SettingsKeycap(text: check.value)
+                    if shortcutInactive {
+                        Text(l10n.tr("settings.astra.value.inactive"))
+                            .foregroundStyle(unmetColor)
+                            .lineLimit(1)
+                    }
+                    if shortcutConfigured {
+                        SettingsKeycap(text: check.value)
+                    } else {
+                        Text(check.value)
+                            .foregroundStyle(unmetColor)
+                            .lineLimit(1)
+                    }
                     Button(l10n.tr("settings.astra.change_shortcut"), action: onOpenShortcuts)
                         .controlSize(.small)
                 } else {
                     Text(check.value)
-                        .foregroundStyle(check.isMet ? SettingsTheme.inkSecondary : Color.orange)
+                        .foregroundStyle(check.isMet ? SettingsTheme.inkSecondary : unmetColor)
                         .lineLimit(1)
                 }
             }
@@ -105,11 +149,11 @@ struct SettingsAstraClipsSectionView: View {
             HStack(spacing: 8) {
                 Image(systemName: check.isMet ? "checkmark.circle.fill" : "exclamationmark.circle")
                     .font(.system(size: 12))
-                    .foregroundStyle(check.isMet ? Color.green.opacity(0.85) : Color.orange)
+                    .foregroundStyle(check.isMet ? Color.green.opacity(0.85) : unmetColor)
                 Text(check.title)
             }
         }
-        .accessibilityValue(l10n.format(check.isMet ? "settings.astra.a11y_ok" : "settings.astra.a11y_blocked", check.value))
+        .accessibilityValue(accessibleValue)
     }
 
     private func bannerSymbol(for tone: SettingsAstraClipSummary.Tone) -> String {
@@ -192,6 +236,24 @@ struct SettingsBehaviorSectionView: View {
             : "settings.behavior.recording_notes_footer_off"
     }
 
+    static func recordingOrbFooterKey(allowCapture: Bool) -> String {
+        allowCapture
+            ? "settings.behavior.recording_orb_footer_on"
+            : "settings.behavior.recording_orb_footer_off"
+    }
+
+    static func recordingBubbleFooterKey(allowCapture: Bool) -> String {
+        allowCapture
+            ? "settings.behavior.recording_bubble_footer_on"
+            : "settings.behavior.recording_bubble_footer_off"
+    }
+
+    static func recordingConfirmationFooterKey(allowCapture: Bool) -> String {
+        allowCapture
+            ? "settings.behavior.recording_confirmation_footer_on"
+            : "settings.behavior.recording_confirmation_footer_off"
+    }
+
     static func confirmEveryChangeFooterKey(enabled: Bool) -> String {
         enabled
             ? "settings.behavior.confirm_every_change.footer_on"
@@ -237,10 +299,22 @@ struct SettingsBehaviorSectionView: View {
                 Toggle(l10n.tr("settings.behavior.recording_notes_toggle"), isOn: $studio.showNoteShelfInCapture)
                     .accessibilityLabel(l10n.tr("settings.behavior.recording_notes_toggle"))
                     .accessibilityHint(l10n.tr(Self.recordingNotesFooterKey(allowCapture: studio.showNoteShelfInCapture)))
+                SettingsFooterText(l10n.tr(Self.recordingNotesFooterKey(allowCapture: studio.showNoteShelfInCapture)))
+                Toggle(l10n.tr("settings.behavior.recording_orb_toggle"), isOn: $studio.showOrbInCapture)
+                    .accessibilityLabel(l10n.tr("settings.behavior.recording_orb_toggle"))
+                    .accessibilityHint(l10n.tr(Self.recordingOrbFooterKey(allowCapture: studio.showOrbInCapture)))
+                SettingsFooterText(l10n.tr(Self.recordingOrbFooterKey(allowCapture: studio.showOrbInCapture)))
+                Toggle(l10n.tr("settings.behavior.recording_bubble_toggle"), isOn: $studio.showBubbleInCapture)
+                    .accessibilityLabel(l10n.tr("settings.behavior.recording_bubble_toggle"))
+                    .accessibilityHint(l10n.tr(Self.recordingBubbleFooterKey(allowCapture: studio.showBubbleInCapture)))
+                SettingsFooterText(l10n.tr(Self.recordingBubbleFooterKey(allowCapture: studio.showBubbleInCapture)))
+                Toggle(l10n.tr("settings.behavior.recording_confirmation_toggle"), isOn: $studio.showConfirmationInCapture)
+                    .accessibilityLabel(l10n.tr("settings.behavior.recording_confirmation_toggle"))
+                    .accessibilityHint(l10n.tr(Self.recordingConfirmationFooterKey(allowCapture: studio.showConfirmationInCapture)))
             } header: {
                 Text(l10n.tr("settings.behavior.recording_header"))
             } footer: {
-                SettingsFooterText(l10n.tr(Self.recordingNotesFooterKey(allowCapture: studio.showNoteShelfInCapture)))
+                SettingsFooterText(l10n.tr(Self.recordingConfirmationFooterKey(allowCapture: studio.showConfirmationInCapture)))
             }
             Section {
                 Toggle(l10n.tr("settings.behavior.launch_at_login"), isOn: Binding(
@@ -251,7 +325,7 @@ struct SettingsBehaviorSectionView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         Text(l10n.tr("settings.behavior.login_approval"))
                             .font(.system(size: 11.5))
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(Color.uiNotice)
                             .fixedSize(horizontal: false, vertical: true)
                         Button(l10n.tr("settings.behavior.open_system_settings")) {
                             loginItem.openSystemSettings()
@@ -272,7 +346,16 @@ struct SettingsBehaviorSectionView: View {
                 if studio.isRecording {
                     LabeledContent(l10n.tr("settings.behavior.presentation_recording_label"), value: l10n.tr("settings.behavior.presentation_recording_value"))
                 } else {
-                    Toggle(l10n.tr("settings.behavior.presentation_toggle"), isOn: $studio.isManual)
+                    Toggle(isOn: $studio.isManual) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(l10n.tr("settings.behavior.presentation_toggle"))
+                            Text(l10n.tr("settings.behavior.presentation_until_quit"))
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(SettingsTheme.inkSecondary)
+                        }
+                    }
+                    .accessibilityLabel(l10n.tr("settings.behavior.presentation_toggle"))
+                    .accessibilityHint(l10n.tr("settings.behavior.presentation_until_quit"))
                 }
                 Toggle(l10n.tr("settings.behavior.dismiss_on_mouse_move"), isOn: $settings.dismissOnMouseMove)
                 Toggle(l10n.tr("settings.behavior.fade_drawings"), isOn: Binding(
@@ -323,7 +406,24 @@ struct SettingsBehaviorSectionView: View {
 /// System privacy permissions split into required automation permissions and optional voice permissions.
 struct SettingsPermissionsSectionView: View {
     @ObservedObject var permissions: UIPermissionMonitor
+    @ObservedObject var screenRelaunchState: ScreenPermissionRelaunchState
+    var onOpenPermissionCard: ((PermissionKind) -> Void)? = nil
+    var onRelaunchForScreenPermission: (() -> String?)? = nil
+    @State private var screenRelaunchError: String?
     @ObservedObject private var l10n = AppLocalization.shared
+
+    @MainActor
+    init(
+        permissions: UIPermissionMonitor,
+        screenRelaunchState: ScreenPermissionRelaunchState? = nil,
+        onOpenPermissionCard: ((PermissionKind) -> Void)? = nil,
+        onRelaunchForScreenPermission: (() -> String?)? = nil
+    ) {
+        self.permissions = permissions
+        self.screenRelaunchState = screenRelaunchState ?? ScreenPermissionRelaunchState()
+        self.onOpenPermissionCard = onOpenPermissionCard
+        self.onRelaunchForScreenPermission = onRelaunchForScreenPermission
+    }
 
     var body: some View {
         Form {
@@ -350,14 +450,83 @@ struct SettingsPermissionsSectionView: View {
         .settingsForm()
     }
 
+    @ViewBuilder
     private func permissionRow(for kind: PermissionKind) -> some View {
-        UIPermissionRow(
-            title: kind.displayName,
-            detail: kind.purpose,
-            state: permissions.state(kind),
-            isRequesting: permissions.requesting.contains(kind),
-            onGrant: { permissions.request(kind) },
-            onOpenSettings: { permissions.openSystemSettings(kind) }
-        )
+        let opensCard = kind == .screenRecording || kind == .accessibility
+        let awaitsScreenReopen = kind == .screenRecording
+            && !permissions.accessStatus(.screenRecording).isGranted
+            && screenRelaunchState.openedSettingsWithoutGrant
+        let openAction: () -> Void = {
+            if kind == .screenRecording {
+                screenRelaunchState.markSettingsOpened(currentlyGranted: permissions.accessStatus(.screenRecording).isGranted)
+            }
+            if opensCard, let onOpenPermissionCard {
+                onOpenPermissionCard(kind)
+            } else {
+                permissions.openSystemSettings(kind)
+            }
+        }
+        VStack(alignment: .leading, spacing: 6) {
+            UIPermissionRow(
+                title: kind.displayName,
+                detail: kind.purpose,
+                state: permissions.state(kind),
+                isRequesting: permissions.requesting.contains(kind),
+                neutralStatusText: awaitsScreenReopen ? l10n.tr("permission.status.reopen_needed") : nil,
+                onGrant: {
+                    if opensCard {
+                        openAction()
+                    } else {
+                        permissions.request(kind)
+                    }
+                },
+                onOpenSettings: openAction
+            )
+            if awaitsScreenReopen {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .center, spacing: 10) {
+                        Text(l10n.tr("permission.screen.relaunch_hint"))
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(SettingsTheme.inkSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 8)
+                        Button(l10n.tr("onboarding.screen.relaunch")) {
+                            screenRelaunchError = nil
+                            if let onRelaunchForScreenPermission {
+                                screenRelaunchError = onRelaunchForScreenPermission()
+                            } else {
+                                do {
+                                    try permissions.relaunchApp()
+                                } catch {
+                                    screenRelaunchError = (error as? LocalizedError)?.errorDescription ?? L10n.tr("permission.relaunch.failed")
+                                }
+                            }
+                        }
+                        .controlSize(.small)
+                    }
+                    if let screenRelaunchError {
+                        Text(screenRelaunchError)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(Color.uiNotice)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(.leading, 28)
+            }
+            if kind == .accessibility, permissions.accessStatus(.accessibility) == .grantedUnknownScope {
+                HStack(alignment: .center, spacing: 10) {
+                    Text(l10n.tr("onboarding.clicking.unknown_scope.detail"))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(SettingsTheme.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                    Button(l10n.tr("onboarding.permission.open_settings")) {
+                        permissions.openSystemSettings(.accessibility)
+                    }
+                    .controlSize(.small)
+                }
+                .padding(.leading, 28)
+            }
+        }
     }
 }

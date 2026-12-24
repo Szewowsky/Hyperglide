@@ -4,24 +4,33 @@
 
 ## Instalacja
 
-**[Pobierz Hyperglide 0.6.0 Preview 8.1 (DMG)](https://github.com/Szewowsky/Hyperglide/releases/download/v0.6.0-preview.8.1/Hyperglide-0.6.0-preview.8.1-arm64.dmg)** · build 34 · Apple Silicon · macOS 14 lub nowszy
+**[Pobierz Hyperglide 0.6.0 Preview 9 (DMG)](https://github.com/Szewowsky/Hyperglide/releases/download/v0.6.0-preview.9/Hyperglide-0.6.0-preview.9-arm64.dmg)** · build 37 · Apple Silicon · macOS 14 lub nowszy
 
-To wersja testowa podpisana certyfikatem Developer ID i notaryzowana przez Apple. Publiczny kod na gałęzi `main` odpowiada tej wersji (0.6.0 Preview 8.1, build 34). Suma SHA-256 instalatora wynosi `45be5c57ab8d7a27e65ff7f23b21bbdf05fbbc2a35ec02c2408a4a6759340185`.
+To wersja testowa podpisana certyfikatem Developer ID i notaryzowana przez Apple. Publiczny kod na gałęzi `main` odpowiada tej wersji (0.6.0 Preview 9, build 37). Suma SHA-256 instalatora wynosi `c05a5c96e26d9e17b9ae31c44e9008aa43d451394eea90ec012e2fda2e1e4feb`.
 
 1. Pobierz DMG z linku powyżej i zamknij działającą kopię Hyperglide.
 2. Otwórz obraz DMG i przeciągnij `Hyperglide.app` na skrót folderu `Applications`. Jeśli masz uruchomione starsze `Glide.app`, zamknij je wcześniej; przy pierwszym starcie Hyperglide przeniesie automatycznie Twoje ustawienia, klucze z Pęku kluczy, notatki i pobrane modele mowy (bez usuwania starych ustawień Glide).
 3. Pierwsze uruchomienie: otwórz **Hyperglide** z folderu Aplikacje. Aplikacja nie ma ikony w Docku - na pasku menu pojawi się ikona fali, a pasek poleceń otworzysz domyślnym skrótem **⌃⌥Space** (Control + Option + spacja).
 4. Uprawnienia macOS: przy pierwszym starcie Hyperglide i system macOS poproszą o nadanie uprawnień w **Ustawienia systemowe → Prywatność i ochrona**:
-   - **Dostępność (Accessibility)** - odczyt kontrolek aktywnej aplikacji, klikanie, pisanie oraz działanie globalnych skrótów i podwójnego Escape;
+   - **Dostępność (Accessibility)** - odczyt kontrolek aktywnej aplikacji, klikanie, pisanie oraz zauważanie klawiszy w innych aplikacjach (podwójne Escape i pauza przy pisaniu); globalne skróty działają bez tej zgody;
    - **Nagrywanie ekranu (Screen Recording)** - wykonywanie zrzutów ekranu i klipów Astry;
-   - **Mikrofon** i **Rozpoznawanie mowy** - przy pierwszym użyciu poleceń głosowych lub trybu rozmowy.
+   - **Mikrofon** i **Rozpoznawanie mowy** - przy pierwszym użyciu poleceń głosowych lub trybu rozmowy. Apple Speech może przesyłać dźwięk do serwerów Apple i pyta o osobną zgodę; lokalne modele działają na Macu.
+   - **Automatyzacja: Finder** - macOS pyta raz, gdy agent ma usunąć ponad 20 plików albo gdy ikony nie mieszczą się w oknie lub są w grupach. Hyperglide pyta wtedy Findera o pełną listę zaznaczonych plików, żeby pokazać ją przed usunięciem.
    Po przejściu z `Glide.app` trzeba nadać powyższe uprawnienia ponownie oraz ponownie włączyć **Uruchamiaj przy starcie systemu**, jeśli z niego korzystasz.
+
+   **Co działa bez zgód:**
+   - Bez **Nagrywania ekranu** działają rozmowa z AI, lokalne komendy, wpisy tekstowe na Półce i klikanie po liście elementów. Zatrzymują się zrzuty na Półkę, klipy Astry oraz zadania w chwili, gdy potrzebny jest obraz (model o niego prosi albo zrzuty są ustawione na **Zawsze**).
+   - Bez **Dostępności** działają rozmowa z AI (bez listy elementów okna), otwieranie aplikacji i T3 Code, komendy samego Hyperglide oraz Półka bez zapisu zaznaczenia. Zatrzymują się klikanie i pisanie, wklejanie do innej aplikacji, szkice w T3 Code oraz zapis zaznaczenia na Półkę.
+
+   Gdy podczas pracy brakuje zgody, polecenie zostaje w polu, a pasek pokazuje przyciski **Włącz zgodę** i **Nie teraz** (po **Nie teraz** ta sama zgoda nie przypomina się do końca dnia). Po kliknięciu **Włącz zgodę** otwiera się pływająca **karta uprawnienia** obok Ustawień systemowych, bez zabierania im klawiatury: do macOS 27.2 pozwala przeciągnąć ikonę albo użyć „+”, a od macOS 27.3 pokazuje tylko „+”. Jeśli aplikacja działa z obrazu dysku lub folderu tymczasowego, karta poprosi najpierw o przeniesienie jej do Aplikacji. Przy zgodzie na ekran, gdy macOS jeszcze jej nie potwierdza, użyj **Otwórz Hyperglide ponownie**. Na macOS 27.3 aplikacja może pokazać stan nieznanego zakresu (**„macOS mógł zezwolić tylko na wybrane aplikacje. Jeśli gdzieś nie zadziała, tu to zmienisz.”**), a przy odmowie sterowania jedną aplikacją zatrzymuje się z komunikatem **„macOS nie pozwala sterować aplikacją \<nazwa\>.”**. Preview 9 nie było sprawdzone na macOS 27.3 z zezwoleniem tylko dla wybranych aplikacji.
 
 ## Pierwsze 30 sekund
 
-<p align="center"><img src="images/setup-pl.png" alt="Konfiguracja, strona druga: układ paska i kulka" width="420"></p>
+<p align="center"><a href="images/setup-steps-pl.png"><img src="images/setup-steps-pl.png" alt="Sześć z siedmiu kroków kreatora: klimat, pasek i kulka, AI, klikanie, mikrofon i pierwsza udana komenda" width="880"></a></p>
 
-Przy pierwszym uruchomieniu zobaczysz trzy krótkie strony. Na pierwszej wybierasz klimat, czyli kolor i styl wskazówek. Na drugiej układ paska i kulkę. Na trzeciej podłączasz AI i nadajesz uprawnienia. **Pomiń** przenosi od razu na trzecią stronę. Wygląd zmienisz później w Ustawieniach. Gdy otworzysz konfigurację ponownie, zacznie się od trzeciej strony.
+Przy pierwszym uruchomieniu zobaczysz kreator z siedmioma krokami: klimat, obecność (układ paska i kulka), AI, ekran, klikanie, mikrofon i próba. Są trzy wyjścia: **Pomiń** pomija jeden krok, **Pomiń konfigurację** kończy całość, a zamknięcie okna (lub Esc) przerywa na teraz i pozwala wrócić do tego samego kroku przez **Dokończ konfigurację (krok X z 7)** w menu ikony fali. Raz ukończona lub pominięta konfiguracja nigdy nie wraca sama przy starcie ani po aktualizacji. Ponowne otwarcie **Konfiguracja i uprawnienia…** z menu zaczyna się od kroku AI i nie zmienia działającego AI, dopóki sam go nie zmienisz.
+
+W kroku **Mikrofon** wybierasz sposób mówienia po przytrzymaniu skrótu: **Model na Macu** (pobiera Parakeet ok. 640 MB i trzyma głos na Macu; prosi tylko o mikrofon), **Apple Speech** (najpierw osobna zgoda Hyperglide, potem pytania macOS o mikrofon i rozpoznawanie mowy) albo **Będę pisać**. Pod wyborem jest przypomnienie, że rozmowa ciągła i mikrofon w pasku używają Apple Speech i pytają o to osobno. W kroku **Próba** możesz powiedzieć lub wpisać **„Pokaż komendy”**, żeby zobaczyć prawdziwą listę komend w środku okna, bez wywoływania AI; inne rozpoznane komendy odpowiadają **„To zadziała po zamknięciu tego okna.”**.
 
 1. Przytrzymaj **⌃⌥Space** (Control + Option + spacja). Gdy zobaczysz falę, powiedz „Zapisz na półce. Przygotować pomysły do odcinka”. Puść skrót. W czasie trzymania pauzy nie wysyłają części zdania.
 2. Przytrzymaj skrót jeszcze raz i powiedz „Pokaż półkę”. Możesz też kliknąć zakładkę przy mikrofonie albo wybrać **Półka Hyperglide** w menu.
@@ -54,15 +63,19 @@ Przy włączonej kulce schowany pasek nie wraca sam z odpowiedzią. Wraca tylko 
 
 ### Nagrywanie i transmisje
 
-Domyślnie pasek Hyperglide oraz okno **Półki Hyperglide** proszą system macOS o pominięcie ich podczas przechwytywania ekranu (niezależnie od wyglądu paska i **Trybu prezentacji**). Jeśli chcesz pokazać je na nagraniu lub transmisji, możesz włączyć osobne przełączniki w **Ustawienia → Zachowanie → Nagrywanie i transmisje**:
+Domyślnie pasek Hyperglide, okno **Półki Hyperglide**, kulka, dymek odpowiedzi oraz pytania o zgodę proszą system macOS o pominięcie ich podczas przechwytywania ekranu (niezależnie od wyglądu paska i **Trybu prezentacji**). Jeśli chcesz pokazać wybrane z nich na nagraniu lub transmisji, możesz włączyć osobne przełączniki w **Ustawienia → Zachowanie → Nagrywanie i transmisje**:
 
-- **Pokaż pasek Hyperglide w nagraniach i transmisjach** (ang. **Show Hyperglide bar in recordings & streams**) — udostępnia wpisywanie promptów, mówienie, transkrypcję na żywo oraz odpowiedzi.
-- **Pokaż Półkę Hyperglide w nagraniach i transmisjach** (ang. **Show Hyperglide Shelf in recordings & streams**) — udostępnia okno Półki wraz z zapisanym tekstem i zrzutami ekranu (zmiana działa od razu dla otwartego okna i nie otwiera go automatycznie).
-- Każda z tych zgód jest **niezależna** i **tymczasowa dla bieżącego uruchomienia aplikacji** — wygasa po zamknięciu Hyperglide (zamknięcie samego okna Ustawień ani okna notatek jej nie resetuje).
+- **Pokaż pasek Hyperglide w nagraniach i transmisjach** (ang. **Show Hyperglide bar in recordings & streams**) - udostępnia wpisywanie promptów, mówienie, transkrypcję na żywo oraz odpowiedzi.
+- **Pokaż Półkę Hyperglide w nagraniach i transmisjach** (ang. **Show Hyperglide Shelf in recordings & streams**) - udostępnia okno Półki wraz z zapisanym tekstem i zrzutami ekranu (zmiana działa od razu dla otwartego okna i nie otwiera go automatycznie).
+- **Pokaż kulkę w nagraniach i transmisjach** (ang. **Show orb in recordings & streams**) - udostępnia kulkę, krótki podpis stanu i przycisk Stop.
+- **Pokaż dymek odpowiedzi w nagraniach i transmisjach** (ang. **Show reply bubble in recordings & streams**) - udostępnia treść ostatniej odpowiedzi w dymku.
+- **Pokaż pytania o zgodę w nagraniach i transmisjach** (ang. **Show approval questions in recordings & streams**) - udostępnia całe pytanie o zgodę (także treść wiadomości, odbiorców i nazwy plików) oraz kartę zgody na Apple Speech. Działa niezależnie od przełącznika paska. Karta pojawia się u widzów po ok. sekundzie. Gdy pasek jest ukryty, a w polu pytania o czynność jest tekst albo trwa dyktowanie, to pytanie zostaje ukryte.
+- Każda z tych zgód jest **niezależna** i **tymczasowa dla bieżącego uruchomienia aplikacji** - wygasa po zamknięciu Hyperglide (zamknięcie samego okna Ustawień ani okna notatek jej nie resetuje).
 - Gdy zgoda na pasek jest włączona, polecenie głosowe `„Rozpocznij nagrywanie”` nie chowa automatycznie otwartego paska. Ręczne ukrywanie („Ukryj pasek”, przycisk zamknięcia, skrót) działa bez zmian.
-- **Kulka** nie ma takiego przełącznika. Hyperglide zawsze prosi macOS o pominięcie kulki, jej menu, dymka z odpowiedzią i karty modelu. Jeśli widzowie mają widzieć odpowiedzi, włącz pokazywanie paska i ukryj kulkę albo zostaw pasek otwarty.
+- **Karta modelu i menu kulki** zawsze zostają ukryte (Hyperglide prosi macOS o ich pominięcie). To samo dotyczy systemowych menu, arkuszy i alertów otwieranych z ukrytych okien, a ukryte powierzchnie nie pokazują systemowych podpowiedzi.
+- **Tryb prezentacji** ma w Ustawieniach i w menu ikony fali dopisek **Do zamknięcia aplikacji**.
 - Podczas nagrywania i transmisji zalecamy przechwytywanie **ekranu lub obszaru**, a nie pojedynczego okna aplikacji.
-- **Ograniczenia:** przy wyłączonym przełączniku, a w przypadku kulki zawsze, wykluczenie okna z capture działa na zasadzie prośby do systemu macOS (*best effort*). macOS i programy do nagrywania nie gwarantują pełnego ukrycia okna w każdej konfiguracji. Zawsze sprawdź podgląd w nagrywarce przed startem nagrania lub transmisji, a przed włączeniem zgody pamiętaj, że wpisane polecenia, transkrypcja, odpowiedzi lub zapisany tekst i zrzuty na Półce będą widoczne dla odbiorców.
+- **Ograniczenia:** przy wyłączonym przełączniku, a dla karty modelu i menu kulki zawsze, wykluczenie okna z przechwytywania jest prośbą do systemu macOS (*best effort*). macOS i programy do nagrywania nie gwarantują pełnego ukrycia okna w każdej konfiguracji. Zawsze sprawdź podgląd w nagrywarce przed startem nagrania lub transmisji, a przed włączeniem zgody pamiętaj, że wpisane polecenia, transkrypcja, odpowiedzi, pytania o zgodę (z treścią wiadomości, odbiorcami i nazwami plików) lub zapisany tekst i zrzuty na Półce będą widoczne dla odbiorców.
 
 ## Kulka
 
@@ -87,7 +100,7 @@ Kulka to mały znak Hyperglide pod notchem. Na ekranie bez notcha stoi u góry n
 
 **Ukrywanie.** Kulkę ukryjesz i pokażesz w **Ustawienia → Zachowanie → Pasek i kulka**, w **Ustawienia → Wygląd** i w menu ikony fali. Ukryjesz ją także w jej własnym menu. Bez kulki nadal wiesz, czy mikrofon słucha: ikona w pasku menu zmienia się wtedy w mikrofon, a menu podaje jego stan. Jest tam też **Zatrzymaj zadanie**.
 
-Na nagraniach kulka ma być niewidoczna, ale macOS tego nie gwarantuje. Szczegóły są w części [Nagrywanie i transmisje](#nagrywanie-i-transmisje).
+Hyperglide prosi macOS o ukrycie kulki, dymka, karty modelu i menu, ale nie gwarantuje tego. Kulkę i dymek możesz osobno pokazać na jedną sesję. Szczegóły są w części [Nagrywanie i transmisje](#nagrywanie-i-transmisje).
 
 ## Wygląd
 
@@ -125,11 +138,17 @@ Własne frazy i instrukcje są zapisane lokalnie w ustawieniach aplikacji. Nie u
 
 ## Potwierdzanie czynności
 
-Od Preview 5.1 nie trzeba wybierać między „Pokaż mi” i „Zrób za mnie”. Jeśli wcześniej wybrano „Pokaż mi”, przy pierwszej aktualizacji Hyperglide włączy pytanie przed każdą zmianą zewnętrzną. Po aktualizacji możesz samodzielnie zmienić to ustawienie.
+<p align="center"><a href="images/consent-pl.png"><img src="images/consent-pl.png" alt="Trzy pytania: wysłanie wiadomości, usunięcie pliku bez skrótu Return i start nagrywania" width="820"></a></p>
+
+W nowszych wydaniach nie ma osobnych trybów pracy - bezpieczeństwo opiera się na pytaniach o zgodę przed konkretną czynnością. W **Ustawienia → Zachowanie → Potwierdzanie działań** możesz włączyć **Pytaj przed każdą zmianą zewnętrzną**. Po 60 sekundach bez odpowiedzi pytanie wygasa jako odmowa.
+
+Karta pytania o zgodę nazywa na przycisku to, co naprawdę się stanie: **Wyślij**, **Opublikuj**, **Usuń**, **Zapłać**, **Otwórz**, **Wklej**, **Nagrywaj** albo **Kontynuuj** (zawsze **Kontynuuj** dla pytań od AI, podpisanych **Pytanie od AI**). Ostrzeżenia i cel czynności zostają przypięte nad przewijaną treścią, a strona, aplikacja, element i okno stoją w osobnych wierszach. Ukryte znaki sterujące są usuwane z podglądu z ostrzeżeniem. Gdy karta jest ukryta przed nagraniem, a działa Tryb prezentacji albo zgoda na pokazanie paska lub pytań, nosi podpis **Poproszono o ukrycie**.
+
+**Return i Enter nie zatwierdzają** usunięcia, płatności, wylogowania (`⇧⌘Q`), `⌘⌫`, ostrzeżenia systemowego, uruchomienia wiersza lub wklejenia w terminalu ani wpisania rozpoznanego niebezpiecznego polecenia gdziekolwiek. Znika wtedy znak Return, a zatwierdza kliknięcie albo spacja na przycisku (Tab z pustego pola idzie na **Anuluj**, potem na przycisk czynności). W pozostałych pytaniach Return działa tylko wtedy, gdy sam przeszedłeś do paska i pole jest puste (kliknięcie lub Return w pierwszych 0,4 s jest ignorowane).
 
 Przed zatwierdzeniem wysyłki, publikacji, płatności lub usunięcia sprawdź, co ma się stać i w której aplikacji. Przy wiadomości sprawdź odbiorcę i treść, przy płatności także kwotę. Jeśli brakuje istotnych informacji, anuluj. Po zmianie formularza lub celu sprawdź go ponownie przed wydaniem kolejnego polecenia.
 
-W **Ustawienia → Zachowanie → Potwierdzanie działań** możesz włączyć **Pytaj przed każdą zmianą zewnętrzną**. Po 60 sekundach bez odpowiedzi pytanie wygasa. Na przykład przy przenoszeniu wpisu z Półki do T3 sprawdź jego numer oraz to, czy wybrano otwarte pole, czy nowy szkic. Własne skróty podlegają tym samym regułom. Esc odrzuca pytanie. Stop przerywa kolejne działania, ale nie cofa już wykonanych.
+Na przykład przy przenoszeniu wpisu z Półki do T3 sprawdź jego numer oraz to, czy wybrano otwarte pole, czy nowy szkic. Własne skróty podlegają tym samym regułom. Esc odrzuca pytanie. Stop przerywa kolejne działania, ale nie cofa już wykonanych.
 
 Tuż przed kliknięciem Hyperglide jeszcze raz sprawdza, co jest pod kursorem. Przy dwukliku robi to także przed drugim kliknięciem. Jeśli pojawił się tam ryzykowny przycisk, nie klika. Przy przeciąganiu liczy się przycisk, na którym upuszczasz. Pytanie podaje jego nazwę.
 
@@ -151,7 +170,7 @@ Domyślnie ruch myszy o ponad 6 punktów usuwa wszystkie wskazówki. Pozostawion
 
 ## Półka Hyperglide
 
-Powiedz „Pokaż mi półkę”, „Otwórz moją półkę” albo „Pokaż półkę w Hyperglide”. Możesz też wybrać **Półka Hyperglide** pod ikoną fali na pasku macOS. Wklejanie do T3 działa także przy zamkniętym oknie Półki.
+Powiedz „Pokaż półkę”, „Otwórz moją półkę” albo „Pokaż półkę w Hyperglide”. Możesz też wybrać **Półka Hyperglide** pod ikoną fali na pasku macOS. Wklejanie do T3 działa także przy zamkniętym oknie Półki.
 
 Wpisy trafiają na ten Mac. Po zapisie zobaczysz „Zapisano na Półce Hyperglide”. Jeśli powiesz samo „Zapisz notatkę…”, Hyperglide poprosi o wskazanie miejsca. Aby użyć aplikacji Apple, powiedz wyraźnie „Otwórz Notatki Apple” lub „Zapisz w Notatkach Apple…”. Takie polecenie obsługuje asystent i może je przesłać wybranemu dostawcy AI.
 
@@ -208,7 +227,7 @@ W Screen Studio włącz lokalny serwer MCP. Wybierz wcześniej właściwy mikrof
 | „Status nagrywania” | Sprawdzenie stanu, czasu i liczby markerów oraz synchronizacja trybu prezentacji |
 | „Wyczyść adnotacje” | Usunięcie rysunków Hyperglide |
 
-Do nagrywania strzałek i podpisów wybierz **ekran albo obszar**. Przy pojedynczym oknie osobna nakładka Hyperglide może nie trafić do filmu. W **Zachowanie → Rysunki na ekranie → Tryb prezentacji** (ang. **Behavior → Screen drawings → Presentation Mode**) włącz tryb prezentacji przed ręcznym startem. Jeśli chcesz pokazać kroki bez znikania po ruchu myszą, wyłącz oba przełączniki usuwania. Powiedz np. „Pokaż mi po kolei, gdzie wybrać model, poziom rozumowania i przycisk wysyłania”. Po ujęciu powiedz „Wyczyść adnotacje” i wyłącz ręczny tryb prezentacji.
+Do nagrywania strzałek i podpisów wybierz **ekran albo obszar**. Przy pojedynczym oknie osobna nakładka Hyperglide może nie trafić do filmu. W **Zachowanie → Rysunki na ekranie → Tryb prezentacji** (ang. **Behavior → Screen drawings → Presentation Mode**) włącz tryb prezentacji przed ręcznym startem. Jeśli chcesz pokazać kroki bez znikania po ruchu myszą, wyłącz oba przełączniki usuwania. Powiedz np. „Wskaż po kolei, gdzie wybrać model, poziom rozumowania i przycisk wysyłania”. Po ujęciu powiedz „Wyczyść adnotacje” i wyłącz ręczny tryb prezentacji.
 
 **Tryb prezentacji** (**Presentation Mode**) udostępnia adnotacje nagrywarce i wyłącza sygnały PTT, czytanie odpowiedzi, poświatę i przyciski usuwania. Hyperglide włącza go przy rozpoczęciu nagrania z własnego paska (jeśli zgoda **Pokaż pasek Hyperglide w nagraniach i transmisjach** jest wyłączona, pasek chowa się przy starcie nagrania). Jeśli nagrywasz ręcznie, użyj przełącznika w menu lub sprawdź status. Mikrofon Screen Studio może zarejestrować Twoje komendy. Po błędzie lub przekroczeniu czasu sprawdź status przed kolejną próbą.
 
@@ -279,6 +298,14 @@ Pisz zwięźle i konkretnie - podawaj efekt działania albo dokładną przyczyn�
 Przed wysłaniem wiadomości lub e-maila, zakupem, wysłaniem formularza albo usunięciem plików zatrzymaj się i poproś o potwierdzenie.
 Gdy pytam „jak” albo „gdzie” coś zrobić w aplikacji, wskaż elementy na ekranie strzałkami lub podświetleniem zamiast klikać za mnie.
 ```
+
+## Zapis ustawień
+
+Zmiany zapisują się same, a stopka Ustawień pokazuje **Autozapis**. Hyperglide sprawdza na dysku, czy macOS naprawdę je zapisał. Jeśli nie, w Ustawieniach, w menu ikony fali i w kreatorze zobaczysz **Nie udało się zapisać ustawień** z radą **Uruchom Maca ponownie.** Zamykanie aplikacji z menu albo przez **⌘Q** pyta wtedy **„Tych zmian macOS nie zapisał. Zamknąć mimo to?”**, a aktualizacja czeka.
+
+Sześć ostrzejszych wyborów prywatności jest zapisanych także osobno, więc zostają nawet po nieudanym zapisie: cofnięta zgoda na Klipy Astry i na Apple Speech, zrzuty ustawione na **Nigdy** (ogólnie lub dla jednego dostawcy), wyłączone rozpoznawanie komend przez model, włączone pytanie przed każdą zmianą oraz mówienie bez Apple. Gdy nie uda się zapisać nawet tego, zobaczysz **Nie udało się tego zapisać na stałe**.
+
+Gdy przy starcie nie da się odczytać ustawień, Hyperglide niczego nie zmienia, robi kopię (trzyma najwyżej trzy) i otwiera okno **„Nie mogę odczytać Twoich ustawień. Nic nie zostało zmienione.”** z przyciskami **Pokaż kopię**, **Spróbuj ponownie** i **Zamknij**. **Zacznij od nowych ustawień** pojawia się od razu przy uszkodzonym pliku, a przy nieudanym odczycie dopiero, gdy nie pomogło ponowne uruchomienie Maca. Klucze API i Półka zostają, a o zgody aplikacja zapyta od nowa.
 
 ## Prywatność
 

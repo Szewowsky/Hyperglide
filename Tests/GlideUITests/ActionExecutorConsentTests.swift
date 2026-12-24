@@ -39,6 +39,9 @@ final class ActionExecutorConsentTests: XCTestCase {
         var draftIsUnreadable = false
         /// False: the app answers that nothing is focused.
         var hasFocus = true
+        /// The focused element of a key, as the question reads it.
+        var keyRole = "AXButton"
+        var isInSystemDialog = false
 
         var page: FocusedPage {
             FocusedPage(urls: pages.compactMap { URL(string: $0) }, isComplete: pagesAreRead, isInDialog: isInDialog)
@@ -52,7 +55,7 @@ final class ActionExecutorConsentTests: XCTestCase {
         }
 
         func snapshot(for request: ConsentCaptureRequest) -> ConsentReadResult {
-            if !hasFocus, request.isKeyAction, !request.leavesWindowUnread { return .unverifiable(.unverifiable) }
+            if !hasFocus, request.isKeyAction, request.isRisky, !request.leavesWindowUnread { return .unverifiable(.unverifiable) }
             if unreadable { return .unverifiable(.unverifiable) }
             var chatPage: ConsentChatPage?
             if request.isBrowserChatSend {
@@ -86,7 +89,7 @@ final class ActionExecutorConsentTests: XCTestCase {
             let target = ConsentTargetIdentity(
                 appName: appName, bundleID: bundleID, pid: pid,
                 windowTitle: windowTitle, windowIdentity: windowIdentity,
-                elementRole: request.isKeyAction ? "AXButton" : elementRole,
+                elementRole: request.isKeyAction ? keyRole : elementRole,
                 elementID: request.elementID ?? elementID,
                 elementLabel: elementLabel,
                 elementIdentifier: elementIdentifier,
@@ -105,7 +108,8 @@ final class ActionExecutorConsentTests: XCTestCase {
                 isRisky: request.isRisky,
                 chatPage: chatPage,
                 leavesWindowUnread: request.leavesWindowUnread,
-                notes: notes
+                notes: notes,
+                isInDialog: isInSystemDialog
             ))
         }
     }
@@ -146,6 +150,21 @@ final class ActionExecutorConsentTests: XCTestCase {
         var failures: [(Action, String)] = []
         var descriptions: [String] = []
         var onPrompt: ((String) -> Bool)?
+        /// How each of `prompts` could be approved.
+        var answers: [ConsentAnswer] = []
+        /// Explicit question source for each prompt (`.model` only for model `confirm` actions).
+        var sources: [ConsentSource] = []
+        func executorNeedsConfirmation(_ message: String, answer: ConsentAnswer) async -> Bool {
+            await executorNeedsConfirmation(message, answer: answer, prompt: nil, source: .app)
+        }
+        func executorNeedsConfirmation(_ message: String, answer: ConsentAnswer, prompt: ConsentPrompt?) async -> Bool {
+            await executorNeedsConfirmation(message, answer: answer, prompt: prompt, source: .app)
+        }
+        func executorNeedsConfirmation(_ message: String, answer: ConsentAnswer, prompt: ConsentPrompt?, source: ConsentSource) async -> Bool {
+            answers.append(answer)
+            sources.append(source)
+            return await executorNeedsConfirmation(message)
+        }
         func executorWillPerform(_ action: Action, description: String) { descriptions.append(description) }
         func executorDidFail(_ action: Action, error: String) { failures.append((action, error)) }
         func executorNeedsConfirmation(_ message: String) async -> Bool {
@@ -280,6 +299,348 @@ final class ActionExecutorConsentTests: XCTestCase {
     }
 
     private func click(_ id: Int) -> Action { .click(.element(id), button: .left, count: 1, modifiers: []) }
+
+    // MARK: The button of the question (Preview 9, part D)
+
+    /// The answers offered for `actions`, all declined.
+    private func answers(_ actions: [Action], _ label: String? = nil, asksAlways: Bool = false,
+                         keyTarget: LiveKeyCheck.Target? = nil, change: (inout FakeForm) -> Void = { _ in }) async throws -> [ConsentAnswer] {
+        var form = FakeForm()
+        change(&form)
+        let shown = form
+        let rig = try makeRig(confirmEveryChange: asksAlways)
+        defer { rig.cleanup() }
+        if let label { rig.resolver.elements[9]?.label = label }
+        let target = keyTarget ?? .init(focused: .init(id: 0, role: "AXTextArea", label: "", frame: .zero, focused: true), defaultButton: nil)
+        wire(form: { shown }, into: rig.executor, input: rig.input, clock: rig.clock, keyTarget: { _ in target })
+        rig.executor.consentEnvironmentForTesting?.focusedField = { self.field(4242, role: "AXTextArea") }
+        rig.delegate.onPrompt = { _ in false }
+        actions.forEach(rig.executor.enqueue)
+        await rig.executor.drain()
+        XCTAssertTrue(rig.input.clicks.isEmpty && rig.input.keys.isEmpty && rig.input.typed.isEmpty && rig.input.opened.isEmpty)
+        return rig.delegate.answers
+    }
+
+    private func pressed(_ label: String) -> LiveKeyCheck.Target {
+        .init(focused: .init(id: 0, role: "AXButton", label: label, frame: .zero, focused: true), defaultButton: nil)
+    }
+
+    private func chat(_ form: inout FakeForm) {
+        form = chatForm()
+        form.keyRole = "AXTextArea"
+    }
+
+    private func terminal(_ form: inout FakeForm) { form = terminalForm() }
+
+    func testTheQuestionsButtonSaysWhatTheActionDoes() async throws {
+        let strict = ConsentAnswer(allowsReturn: false)
+        for (label, answer) in [("Wyślij", ConsentAnswer(button: .send)), ("Send", .init(button: .send)), ("Opublikuj", .init(button: .publish)),
+                                ("Usuń", .trash), ("Zapłać", .init(button: .pay, allowsReturn: false)), ("Submit", .plain),
+                                ("Odpowiedz", .plain), ("Wyloguj", strict), ("Anuluj subskrypcję", strict)] {
+            let got = try await answers([click(9)], label) { $0.elementLabel = label }
+            XCTAssertEqual(got, [answer], label)
+        }
+        // The question describes another button than the one that was judged.
+        let doubt = try await answers([click(9)], "Wyślij") { $0.elementLabel = "Usuń" }
+        XCTAssertEqual(doubt, [ConsentAnswer(allowsReturn: false)])
+        let enter = Action.key([KeyCombo(key: "return")]), cmdV = Action.key([KeyCombo(modifiers: [.command], key: "v")])
+        var got = try await answers([enter], change: chat)
+        XCTAssertEqual(got, [.init(button: .send)], "a Return in a chat's message field")
+        got = try await answers([.key([KeyCombo(modifiers: [.command, .shift], key: "d")])])
+        XCTAssertEqual(got, [.init(button: .send)], "⇧⌘D in Mail")
+        got = try await answers([.key([KeyCombo(modifiers: [.command], key: "return")])])
+        XCTAssertEqual(got, [.plain], "⌘Return")
+        got = try await answers([cmdV], asksAlways: true)
+        XCTAssertEqual(got, [.plain], "⌘V")
+        got = try await answers([.open("Safari")], asksAlways: true)
+        XCTAssertEqual(got, [.open])
+        got = try await answers([.open("https://example.com")], asksAlways: true)
+        XCTAssertEqual(got, [.open])
+        got = try await answers([.type("Dzień dobry")], asksAlways: true)
+        XCTAssertEqual(got, [.plain], "a form")
+        got = try await answers([.drag(from: .element(11), to: .element(12))])
+        XCTAssertEqual(got, [.trash], "to the Trash")
+    }
+
+    func testReturnApprovesNoneOfTheStrictCases() async throws {
+        let strict = ConsentAnswer(allowsReturn: false)
+        let enter = Action.key([KeyCombo(key: "return")]), long = String(repeating: "echo hello ", count: 50)
+        let inTerminal: [Action] = [enter, .key([KeyCombo(key: "keypadenter")]), .key([KeyCombo(modifiers: [.command], key: "v")]),
+                                    .type("\n"), .type(long + "\n")]
+        for action in inTerminal {
+            let got = try await answers([action], change: terminal)
+            XCTAssertEqual(got, [strict], action.shortDescription.truncatedForDisplay(40))
+        }
+        for action in [Action.type("sudo reboot"), .type("a\trm -rf x\n"), .type("rm\t-rf x"), .type("sudo x " + long)] {
+            let got = try await answers([action], asksAlways: true)
+            XCTAssertEqual(got.first, strict, action.shortDescription.truncatedForDisplay(40))
+        }
+        // The system's warning: its button, whatever it is called, and the keys that press it.
+        for label in ["Nadpisz", "Dalej", "Wyślij"] {
+            let clicked = try await answers([click(9)], label, asksAlways: true) { $0.isInSystemDialog = true }
+            XCTAssertEqual(clicked.map(\.allowsReturn), [false], label)
+            let keyed = try await answers([enter], asksAlways: true, keyTarget: pressed(label)) {
+                self.chat(&$0)
+                $0.isInSystemDialog = true
+            }
+            XCTAssertEqual(keyed, [strict], label)
+        }
+    }
+
+    /// The default button turns from Send into Delete right before or right after the question's own reading, or during the question.
+    func testAKeyWhoseButtonChangedAroundTheQuestionIsNeitherOfferedNorPressed() async throws {
+        let send = UIElementInfo(id: 0, role: "AXButton", label: "Wyślij", frame: .zero)
+        let delete = UIElementInfo(id: 0, role: "AXButton", label: "Usuń", frame: .zero)
+        let cases: [(name: String, duringQuestion: Bool, after: UIElementInfo?, prompts: Int, reason: ConsentStopReason)] = [
+            ("changed", false, delete, 0, .changed), ("unreadable", false, nil, 0, .unverifiable),
+            ("changed during the question", true, delete, 1, .changed), ("unreadable then", true, nil, 1, .unverifiable),
+        ]
+        for test in cases {
+            for action in [Action.key([KeyCombo(key: "return")]), .type("\n")] {
+                let form = FakeForm()
+                let rig = try makeRig()
+                defer { rig.cleanup() }
+                var now: UIElementInfo? = send
+                wire(form: { form }, into: rig.executor, input: rig.input, clock: rig.clock, keyTarget: { _ in
+                    now.map { .init(focused: .init(id: 1, role: "AXTextField", label: "To", frame: .zero), defaultButton: $0) }
+                })
+                rig.executor.consentEnvironmentForTesting?.captureSnapshot = {
+                    if !test.duringQuestion { now = test.after }
+                    return form.snapshot(for: $0)
+                }
+                rig.delegate.onPrompt = { _ in
+                    now = test.after
+                    return true
+                }
+                rig.executor.enqueue(action)
+                await rig.executor.drain()
+                XCTAssertEqual(rig.delegate.prompts.count, test.prompts, test.name)
+                XCTAssertFalse(sentReturn(rig.input), test.name)
+                XCTAssertEqual(rig.delegate.failures.map(\.1), [ConsentGuard.stopMessage(for: test.reason)], test.name)
+            }
+        }
+    }
+
+    func testAClickOrDragWhoseTargetChangedBeforeTheQuestionIsNotOffered() async throws {
+        let point = Target.point(CGPoint(x: 590, y: 256))
+        for (after, reason) in [("Usuń", ConsentStopReason.changed), (nil, .unverifiable)] as [(String?, ConsentStopReason)] {
+            for action in [Action.click(point, button: .left, count: 1, modifiers: []), .drag(from: .element(11), to: point)] {
+                let form = FakeForm()
+                let rig = try makeRig()
+                defer { rig.cleanup() }
+                var label: String? = "Wyślij"
+                wire(form: { form }, into: rig.executor, input: rig.input, clock: rig.clock, hitElement: { point in
+                    let info = point.x > 500 ? label.map { UIElementInfo(id: 0, role: "AXButton", label: $0, frame: .zero) }
+                        : UIElementInfo(id: 0, role: "AXImage", label: "", frame: .zero)
+                    return info.map { ActuationAX.HitElement(element: AXUIElementCreateApplication(5001), pid: 4242, info: $0, dialog: nil) }
+                })
+                rig.executor.consentEnvironmentForTesting?.captureSnapshot = {
+                    label = after
+                    return form.snapshot(for: $0)
+                }
+                rig.executor.enqueue(action)
+                await rig.executor.drain()
+                let name = "\(action.shortDescription) \(after ?? "nil")"
+                XCTAssertTrue(rig.delegate.prompts.isEmpty, name)
+                XCTAssertTrue(rig.input.clicks.isEmpty && rig.input.drags.isEmpty, name)
+                XCTAssertEqual(rig.delegate.failures.map(\.1), [ConsentGuard.stopMessage(for: reason)], name)
+            }
+        }
+        // The same for a button the model named, in an app that doesn't say what is at a point.
+        for action in [click(9), .drag(from: .element(11), to: .element(9))] {
+            let form = FakeForm()
+            let rig = try makeRig()
+            defer { rig.cleanup() }
+            var label = "Wyślij"
+            rig.resolver.axElements[9] = AXUIElementCreateApplication(5001)
+            wire(form: { form }, into: rig.executor, input: rig.input, clock: rig.clock)
+            rig.executor.consentEnvironmentForTesting?.currentFrame = { _ in .frame(CGRect(x: 300, y: 240, width: 100, height: 32)) }
+            rig.executor.consentEnvironmentForTesting?.elementIdentity = { _ in .init(role: "AXButton", title: label) }
+            rig.executor.consentEnvironmentForTesting?.captureSnapshot = {
+                label = "Usuń"
+                return form.snapshot(for: $0)
+            }
+            rig.executor.enqueue(action)
+            await rig.executor.drain()
+            XCTAssertTrue(rig.delegate.prompts.isEmpty && rig.input.clicks.isEmpty && rig.input.drags.isEmpty, action.shortDescription)
+            XCTAssertEqual(rig.delegate.failures.map(\.1), [ConsentGuard.stopMessage(for: .changed)], action.shortDescription)
+        }
+    }
+
+    /// The yes to a `set` also covers the paste that puts the text in.
+    func testReturnNeverApprovesASetThatPastesOrRunsInATerminal() async throws {
+        let long = String(repeating: "echo hello ", count: 50), target = Target.point(CGPoint(x: 50, y: 50))
+        func readableTerminal(_ form: inout FakeForm) {
+            form = terminalForm()
+            form.isComplete = true
+        }
+        for text in [long, "ls\n", long + "\n"] {
+            let inTerminal = try await answers([.set(target, text)], asksAlways: true, change: readableTerminal)
+            XCTAssertEqual(inTerminal, [ConsentAnswer(allowsReturn: false)])
+            let elsewhere = try await answers([.set(target, text)], asksAlways: true)
+            XCTAssertEqual(elsewhere, [.plain])
+        }
+        // The second question, for a field whose kind showed only when it had the focus.
+        let rig = try makeRig()
+        defer { rig.cleanup() }
+        wireSetTarget(rig.executor, rig.resolver, rig.input, rig.clock) { self.field(4242, labels: ["Login"]) }
+        var form = FakeForm()
+        readableTerminal(&form)
+        let shown = form
+        wire(form: { shown }, into: rig.executor, input: rig.input, clock: rig.clock)
+        rig.executor.consentEnvironmentForTesting?.elementIdentity = { _ in .init(role: "AXTextField", title: "Login", description: nil, enabled: true) }
+        rig.executor.consentEnvironmentForTesting?.currentFrame = { _ in .unavailable }
+        rig.executor.consentEnvironmentForTesting?.describeField = { _ in self.field(4242, labels: ["Login"]) }
+        rig.executor.consentEnvironmentForTesting?.focusElement = { _ in true }
+        rig.executor.consentEnvironmentForTesting?.focusedField = { self.field(4242, .unknown) }
+        rig.delegate.onPrompt = { _ in false }
+        rig.executor.enqueue(.set(.element(9), long))
+        await rig.executor.drain()
+        XCTAssertEqual(rig.delegate.answers, [ConsentAnswer(allowsReturn: false)])
+    }
+
+    /// Long plain text is pasted into a terminal without a question of its own, so the model's question before it is the only one.
+    func testReturnNeverApprovesAModelsQuestionBeforeAPasteOrALineInATerminal() async throws {
+        let long = String(repeating: "echo hello ", count: 50), enter = KeyCombo(key: "return")
+        let other = Target.point(CGPoint(x: 50, y: 50)), cmdV = KeyCombo(modifiers: [.command], key: "v")
+        // `behind`: a terminal's window is at every point, another app is in front.
+        let cases: [(name: String, form: (inout FakeForm) -> Void, behind: Bool, next: [Action], allowsReturn: Bool)] = [
+            ("paste", terminal, false, [.type(long)], false), ("line", terminal, false, [.type("ls\n")], false),
+            ("set", terminal, false, [.set(other, long)], false), ("Return", terminal, false, [.key([enter])], false),
+            ("⌘V", terminal, false, [.key([cmdV])], false), ("the model still writes", terminal, false, [], false),
+            ("later", terminal, false, [.move(.element(13)), .type(long)], false),
+            ("unknown app", { $0.bundleID = nil }, false, [.type(long)], false),
+            ("set in a terminal behind", { _ in }, true, [.set(other, long)], false),
+            ("click in a terminal behind", { _ in }, true, [.click(other, button: .left, count: 1, modifiers: []), .type(long)], false),
+            ("after open", { _ in }, false, [.open("Terminal"), .type(long)], false),
+            ("after ⌘Tab", { _ in }, false, [.key([KeyCombo(modifiers: [.command], key: "tab"), enter])], false),
+            // Hiding the app in front or changing the Space brings up whatever is behind it. ⌘Q has a question of its own.
+            ("after ⌘H", { _ in }, false, [.key([KeyCombo(modifiers: [.command], key: "h")]), .type(long)], false),
+            ("after ⌃→", { _ in }, false, [.key([KeyCombo(modifiers: [.control], key: "right")]), .type(long)], false),
+            ("after a plain key", { _ in }, false, [.key([KeyCombo(key: "tab")]), .type(long)], true),
+            ("another app", { _ in }, false, [.type(long)], true), ("set elsewhere", { _ in }, false, [.set(other, long)], true),
+            ("only opens", { _ in }, false, [.open("Terminal")], true),
+            ("asked again before it", { _ in }, false, [.open("Terminal"), .confirm("Go on?"), .type(long)], true),
+        ]
+        for test in cases {
+            var form = FakeForm()
+            test.form(&form)
+            let shown = form
+            let rig = try makeRig()
+            defer { rig.cleanup() }
+            wire(form: { shown }, into: rig.executor, input: rig.input, clock: rig.clock, keyTarget: { _ in
+                .init(focused: .init(id: 0, role: "AXTextArea", label: "", frame: .zero), defaultButton: nil)
+            })
+            if test.behind {
+                rig.executor.consentEnvironmentForTesting?.windowOwners = { _ in [88] }
+                rig.executor.consentEnvironmentForTesting?.bundleID = { $0 == 88 ? "com.apple.Terminal" : shown.bundleID }
+            }
+            rig.delegate.onPrompt = { _ in false }
+            ([.confirm("Wkleić tekst?")] + test.next).forEach(rig.executor.enqueue)
+            await rig.executor.drain()
+            XCTAssertEqual(rig.delegate.answers, [ConsentAnswer(allowsReturn: test.allowsReturn)], test.name)
+        }
+    }
+
+    /// The file turns into a script while the question is up.
+    func testAFileThatStartsToRunCodeAfterTheYesIsNotOpened() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("hg-swap-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("raport")
+        for asksAlways in [true, false] {
+            for turns in [true, false] {
+                try Data("x".utf8).write(to: file)
+                try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
+                let rig = try makeRig(confirmEveryChange: asksAlways)
+                defer { rig.cleanup() }
+                wire(form: { FakeForm() }, into: rig.executor, input: rig.input, clock: rig.clock)
+                rig.executor.inputHooksForTesting?.openTarget = { target, approve in
+                    try await approve("Open “\(target)”?")
+                    rig.input.opened.append(target)
+                    return AppLauncher.OpenResult(message: "opened", notFrontmost: nil, pid: 4242)
+                }
+                rig.delegate.onPrompt = { _ in
+                    if turns { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path) }
+                    return true
+                }
+                rig.executor.enqueue(.open(file.path))
+                await rig.executor.drain()
+                XCTAssertEqual(rig.delegate.answers, [.open])
+                XCTAssertEqual(rig.input.opened, turns ? [] : [file.path], "\(asksAlways)")
+                XCTAssertEqual(rig.delegate.failures.map(\.1), turns ? [ConsentGuard.stopMessage(for: .changed)] : [], "\(asksAlways)")
+            }
+        }
+        // It changes only once the launcher is at it, after the yes given before.
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
+        let rig = try makeRig(confirmEveryChange: true)
+        defer { rig.cleanup() }
+        wire(form: { FakeForm() }, into: rig.executor, input: rig.input, clock: rig.clock)
+        rig.executor.inputHooksForTesting?.openTarget = { target, approve in
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
+            try await approve("Open “\(target)”?")
+            rig.input.opened.append(target)
+            return AppLauncher.OpenResult(message: "opened", notFrontmost: nil, pid: 4242)
+        }
+        rig.executor.enqueue(.open(file.path))
+        await rig.executor.drain()
+        XCTAssertEqual(rig.input.opened, [])
+    }
+
+    /// A script opens in Terminal and runs, so it is no plain Open. A document, an app and an address are.
+    func testAFileThatRunsCodeIsNoPlainOpen() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("hg-open-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder.appendingPathComponent("Flow.workflow"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        for name in ["a.command", "b.TOOL", "c.terminal", "program", "raport.txt"] {
+            try Data("x".utf8).write(to: folder.appendingPathComponent(name))
+        }
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.appendingPathComponent("program").path)
+        try FileManager.default.createSymbolicLink(at: folder.appendingPathComponent("link.txt"),
+                                                   withDestinationURL: folder.appendingPathComponent("a.command"))
+        func path(_ name: String) -> String { folder.appendingPathComponent(name).path }
+        let cases: [(String, ConsentAnswer)] =
+            ["a.command", "b.TOOL", "c.terminal", "Flow.workflow", "program", "link.txt"].map { (path($0), ConsentAnswer(allowsReturn: false)) }
+            + [("\"file://\(path("a.command"))\"", ConsentAnswer(allowsReturn: false)), (path("raport.txt"), .open), (path("missing.command"), .open),
+               ("/System/Applications/Calculator.app", .open), ("Safari", .open), ("https://example.com/a.command", .open)]
+        for (target, answer) in cases {
+            for asksAlways in [true, false] {
+                let rig = try makeRig(confirmEveryChange: asksAlways)
+                defer { rig.cleanup() }
+                wire(form: { FakeForm() }, into: rig.executor, input: rig.input, clock: rig.clock)
+                // As the launcher asks by itself, without `confirmEveryChange`.
+                rig.executor.inputHooksForTesting?.openTarget = { target, approve in
+                    try await approve("Open “\(target)”?")
+                    return AppLauncher.OpenResult(message: "opened", notFrontmost: nil, pid: 4242)
+                }
+                rig.delegate.onPrompt = { _ in false }
+                rig.executor.enqueue(.open(target))
+                await rig.executor.drain()
+                XCTAssertEqual(rig.delegate.answers, [answer], "\(target) \(asksAlways)")
+            }
+        }
+    }
+
+    func testReturnOnDeleteInAChatIsDelete() async throws {
+        for key in ["return", "keypadenter"] {
+            let got = try await answers([.key([KeyCombo(key: key)])], keyTarget: pressed("Usuń")) {
+                self.chat(&$0)
+                $0.keyRole = "AXButton"
+            }
+            XCTAssertEqual(got, [.trash], key)
+        }
+    }
+
+    func testAModelsQuestionIsContinueWhateverItSays() async throws {
+        let move = Action.move(.element(13))
+        var got = try await answers([.confirm("Wysłać wiadomość do Anny?"), move])
+        XCTAssertEqual(got, [.plain])
+        got = try await answers([.confirm("Usunąć zdjęcia?"), move])
+        XCTAssertEqual(got, [ConsentAnswer(allowsReturn: false)])
+        // Left to the next action, which turns out to have no question of its own.
+        got = try await answers([.confirm("Go on?"), .type("rm\t-rf x")])
+        XCTAssertEqual(got, [ConsentAnswer(allowsReturn: false)])
+    }
 
     func testUnchangedSyntheticFormExecutesAfterSingleApproval() async throws {
         L10n.setSelection(.polish)
@@ -537,6 +898,86 @@ final class ActionExecutorConsentTests: XCTestCase {
         XCTAssertEqual(rig.delegate.prompts.count, 1, "must ask once with live details, not twice")
         XCTAssertTrue(rig.delegate.prompts[0].contains("mallory@example.com"))
         XCTAssertTrue(rig.delegate.prompts[0].contains("999,00 zł"))
+    }
+
+    /// The flag decides whether the window is read, and whether a recipient, an amount and a text are required.
+    func testWhatSendsPaysOrDeletesIsAlwaysCapturedAsRisky() async throws {
+        let mail = FakeForm(keyRole: "AXTable"), finder = FakeForm(appName: "Finder", bundleID: "com.apple.finder", keyRole: "AXList")
+        let chat = FakeForm(appName: "Safari", bundleID: "com.apple.Safari", pages: ["https://web.whatsapp.com/"])
+        let cases: [(String, Action, FakeForm, Bool)] = [
+            ("send button", click(9), mail, true),
+            ("pay button", click(10), mail, true),
+            ("drop on the Trash", .drag(from: .element(11), to: .element(12)), finder, true),
+            ("⌘⌫ in Finder", .key([.init(modifiers: [.command], key: "delete")]), finder, true),
+            ("Return in a chat", .key([.init(key: "return")]), chat, true),
+            ("⌘Return", .key([.init(modifiers: [.command], key: "return")]), mail, true),
+            ("a file", click(11), finder, false),
+            ("an arrow", .key([.init(key: "down")]), finder, false),
+        ]
+        for (name, action, form, isRisky) in cases {
+            let rig = try makeRig(confirmEveryChange: true)
+            defer { rig.cleanup() }
+            rig.resolver.appName = form.appName
+            rig.resolver.bundleID = form.bundleID ?? ""
+            var requests: [ConsentCaptureRequest] = []
+            wire(form: { form }, into: rig.executor, input: rig.input, clock: rig.clock)
+            rig.executor.consentEnvironmentForTesting?.captureSnapshot = { requests.append($0); return form.snapshot(for: $0) }
+            rig.executor.enqueue(action)
+            await rig.executor.drain()
+            XCTAssertFalse(requests.isEmpty, name)
+            XCTAssertTrue(requests.allSatisfy { $0.isRisky == isRisky }, name)
+        }
+    }
+
+    func testAQuestionAboutADragNamesTheFileAndHoldsOnlyForIt() async throws {
+        for isReplaced in [false, true] {
+            var changed = false
+            let finder = FakeForm(appName: "Finder", bundleID: "com.apple.finder", elementLabel: "Folder")
+            let rig = try makeRig(confirmEveryChange: true)
+            defer { rig.cleanup() }
+            rig.resolver.elements = [:]
+            wire(form: { finder }, into: rig.executor, input: rig.input, clock: rig.clock, hitElement: { point in
+                let found = point.x > 500 ? self.under("AXImage", "Folder")
+                    : self.under("AXImage", changed ? "other.txt" : "plan.txt", id: changed ? 5005 : 5004)
+                return .init(element: AXUIElementCreateApplication(found.id), pid: 4242, info: found.info, dialog: nil, controls: [],
+                             missesControls: false, grip: nil)
+            })
+            rig.delegate.onPrompt = { _ in changed = isReplaced; return true }
+            rig.executor.enqueue(.drag(from: .point(CGPoint(x: 100, y: 100)), to: .point(CGPoint(x: 590, y: 256))))
+            await rig.executor.drain()
+            XCTAssertTrue(rig.delegate.prompts.first?.contains("plan.txt") == true, rig.delegate.prompts.first ?? "no question")
+            XCTAssertEqual(rig.input.drags.count, isReplaced ? 0 : 1)
+        }
+    }
+
+    func testASliderDragIgnoresAChangingLabelWhileAFileDragStops() async throws {
+        for isSlider in [true, false] {
+            var labelChanged = false
+            let form = FakeForm(appName: isSlider ? "QuickTime Player" : "Finder",
+                                bundleID: isSlider ? "com.apple.QuickTimePlayerX" : "com.apple.finder",
+                                elementLabel: "Target")
+            let rig = try makeRig(confirmEveryChange: true)
+            defer { rig.cleanup() }
+            rig.resolver.elements = [:]
+            let startHandle = AXUIElementCreateApplication(5004)
+            let endHandle = AXUIElementCreateApplication(5001)
+            wire(form: { form }, into: rig.executor, input: rig.input, clock: rig.clock, hitElement: { point in
+                if point.x > 500 {
+                    let found = self.under("AXImage", "Target")
+                    return .init(element: endHandle, pid: 4242, info: found.info, dialog: nil, controls: [],
+                                 missesControls: false, grip: nil)
+                }
+                let role = isSlider ? "AXSlider" : "AXImage"
+                let label = labelChanged ? (isSlider ? "1:04" : "other.txt") : (isSlider ? "1:02" : "plan.txt")
+                return .init(element: startHandle, pid: 4242,
+                             info: UIElementInfo(id: 0, role: role, label: label, frame: .zero),
+                             dialog: nil, controls: [], missesControls: false, grip: isSlider ? .slider : nil)
+            })
+            rig.delegate.onPrompt = { _ in labelChanged = true; return true }
+            rig.executor.enqueue(.drag(from: .point(CGPoint(x: 100, y: 100)), to: .point(CGPoint(x: 590, y: 256))))
+            await rig.executor.drain()
+            XCTAssertEqual(rig.input.drags.count, isSlider ? 1 : 0, isSlider ? "slider" : "file")
+        }
     }
 
     func testConfirmEveryChangeAsksBeforeEveryExternalActionButNotMove() async throws {
@@ -3263,5 +3704,21 @@ final class ActionExecutorConsentTests: XCTestCase {
             XCTAssertEqual(rig.input.clicks.count, 1)
             XCTAssertEqual(rig.delegate.prompts.count, asks ? 1 : 0)
         }
+    }
+
+    func testAuditN1ModelConfirmUsesModelSourceWhileLiveConsentUsesAppSource() async throws {
+        let rig = try makeRig()
+        defer { rig.cleanup() }
+        wire(form: { FakeForm() }, into: rig.executor, input: rig.input, clock: rig.clock)
+
+        // 1. Direct model `confirm` action -> `.model`
+        rig.executor.enqueue(.confirm("Proceed with sending?"))
+        await rig.executor.drain()
+        XCTAssertEqual(rig.delegate.sources, [.model])
+
+        // 2. Live consent check on risky click -> `.app`
+        rig.executor.enqueue(.click(.element(9), button: .left, count: 1, modifiers: []))
+        await rig.executor.drain()
+        XCTAssertEqual(rig.delegate.sources, [.model, .app])
     }
 }

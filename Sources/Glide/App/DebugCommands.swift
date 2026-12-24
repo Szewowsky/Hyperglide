@@ -327,7 +327,19 @@ private final class PrintingExecutorProxy: ActionExecuting, ActionExecutorDelega
     }
 
     func executorNeedsConfirmation(_ message: String) async -> Bool {
-        await delegate?.executorNeedsConfirmation(message) ?? false
+        await executorNeedsConfirmation(message, answer: .plain)
+    }
+
+    func executorNeedsConfirmation(_ message: String, answer: ConsentAnswer) async -> Bool {
+        await executorNeedsConfirmation(message, answer: answer, prompt: nil)
+    }
+
+    func executorNeedsConfirmation(_ message: String, answer: ConsentAnswer, prompt: ConsentPrompt?) async -> Bool {
+        await executorNeedsConfirmation(message, answer: answer, prompt: prompt, source: .app)
+    }
+
+    func executorNeedsConfirmation(_ message: String, answer: ConsentAnswer, prompt: ConsentPrompt?, source: ConsentSource) async -> Bool {
+        await delegate?.executorNeedsConfirmation(message, answer: answer, prompt: prompt, source: source) ?? false
     }
 
     func executorDidSay(_ text: String) {

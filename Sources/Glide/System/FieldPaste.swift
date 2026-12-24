@@ -102,6 +102,27 @@ struct FieldPasteEnvironment {
     var imageRestoreDelay: Duration = FieldPaste.imageRestoreDelay
     /// Tells the age of a look.
     var now: @MainActor () -> ContinuousClock.Instant = { ContinuousClock.now }
+    /// macOS version used to gate per-app Accessibility denial (only macOS 27.3+).
+    var osVersion: @MainActor () -> PermissionOSVersion = { .current }
+    /// Whether macOS Accessibility permission is granted (defaults to `true` in synthetic tests; `.live()` checks live macOS).
+    var hasAccessibilityPermission: @MainActor () -> Bool = { true }
+    /// Whether macOS refused control of `pid` (`AXError.apiDisabled`, macOS 27.3+ only).
+    var isAppControlDenied: @MainActor (pid_t) async -> Bool = { _ in false }
+
+    static func live(permissions: PermissionsProviding? = nil) -> FieldPasteEnvironment {
+        var env = FieldPasteEnvironment()
+        let versionProvider: @MainActor () -> PermissionOSVersion = { permissions?.osVersion ?? .current }
+        env.osVersion = versionProvider
+        if let permissions {
+            env.hasAccessibilityPermission = { permissions.accessStatus(.accessibility).isGranted }
+        } else {
+            env.hasAccessibilityPermission = { AXIsProcessTrusted() }
+        }
+        env.isAppControlDenied = { pid in
+            await ActuationAX.appControlDeniedAsync(pid: pid, osVersion: versionProvider())
+        }
+        return env
+    }
 }
 
 /// Pastes a text into the field where the user gave the command. The remembered place only says where; a new look right
@@ -257,6 +278,13 @@ enum FieldPaste {
 
     /// Waits briefly until the field of `place` has the keyboard and can take `content`; throws the reason when it doesn't.
     static func settle(_ place: CommandTarget, for content: Content, environment: FieldPasteEnvironment) async throws {
+        guard environment.hasAccessibilityPermission() else {
+            throw PermissionMissingError(.accessibility(appName: nil))
+        }
+        if place.pid > 0, environment.osVersion().hasPerAppAccessibilityScope, await environment.isAppControlDenied(place.pid) {
+            let name = NSRunningApplication(processIdentifier: place.pid)?.localizedName
+            throw PermissionMissingError(.accessibility(appName: name))
+        }
         let deadline = ContinuousClock.now + focusWait
         var problem = FieldPasteError.unreadable
         for look in 1...focusLooks {
@@ -286,6 +314,13 @@ enum FieldPaste {
     /// Stop before ⌘V sends nothing; after it, the app still gets the time to take the content.
     static func paste(_ content: Content, into place: CommandTarget, environment: FieldPasteEnvironment,
                       insertion prepare: @MainActor () async throws -> NoteArchive.Insertion) async throws -> String {
+        guard environment.hasAccessibilityPermission() else {
+            throw PermissionMissingError(.accessibility(appName: nil))
+        }
+        if place.pid > 0, environment.osVersion().hasPerAppAccessibilityScope, await environment.isAppControlDenied(place.pid) {
+            let name = NSRunningApplication(processIdentifier: place.pid)?.localizedName
+            throw PermissionMissingError(.accessibility(appName: name))
+        }
         guard let element = place.element else { throw FieldPasteError.unknownPlace }
         let insertion = try await prepare()
         try Task.checkCancellation()

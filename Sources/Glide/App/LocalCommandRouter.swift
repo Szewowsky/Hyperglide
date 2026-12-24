@@ -161,7 +161,7 @@ final class LocalCommandRouter {
     private enum Stage { case idle, confirming, running, interpreting }
 
     private let settings: AppSettings
-    private let confirm: @MainActor (String) async -> Bool
+    private let confirm: @MainActor (String, ConsentAnswer) async -> Bool
     private let hideBar: @MainActor () -> Void
     private let openSettings: @MainActor () -> Void
     private let clearDrawings: @MainActor () -> Void
@@ -169,6 +169,7 @@ final class LocalCommandRouter {
     private let setRecording: @MainActor (Bool) -> Void
     private let setConversation: @MainActor (Bool) -> Void
     private let feedback: @MainActor (String, Bool) -> Void
+    private let onMissingPermission: (@MainActor (PermissionRequirement, String?) -> Void)?
     private let actions: LocalCommandActions
     private let perf: PerfTrace
     private let keys: APIKeyStore
@@ -177,8 +178,15 @@ final class LocalCommandRouter {
     private let shouldHideBarOnRecordingStart: @MainActor () -> Bool
 
     private var stage: Stage = .idle {
-        didSet { if stage == .idle { target = nil } }
+        didSet {
+            if stage == .idle {
+                target = nil
+                currentRawRequest = nil
+            }
+        }
     }
+    /// Original command text being handled, kept so a missing permission can preserve it in the bar field.
+    private var currentRawRequest: String?
     /// Where the user worked when they gave the command now running. It belongs to this attempt alone, also while its
     /// confirmation card waits: a later reading changes nothing here. It may still be under way; the command doesn't wait
     /// for it. Nil without a command.
@@ -216,7 +224,8 @@ final class LocalCommandRouter {
     var isBusy: Bool { stage != .idle }
 
     init(settings: AppSettings,
-         confirm: @escaping @MainActor (String) async -> Bool,
+         confirm: @escaping @MainActor (String) async -> Bool = { _ in false },
+         confirmAnswer: (@MainActor (String, ConsentAnswer) async -> Bool)? = nil,
          hideBar: @escaping @MainActor () -> Void,
          openSettings: @escaping @MainActor () -> Void,
          clearDrawings: @escaping @MainActor () -> Void,
@@ -224,6 +233,7 @@ final class LocalCommandRouter {
          setRecording: @escaping @MainActor (Bool) -> Void,
          setConversation: @escaping @MainActor (Bool) -> Void,
          feedback: @escaping @MainActor (String, Bool) -> Void,
+         onMissingPermission: (@MainActor (PermissionRequirement, String?) -> Void)? = nil,
          actions: LocalCommandActions? = nil,
          perf: PerfTrace = .shared,
          keys: APIKeyStore? = nil,
@@ -236,7 +246,7 @@ final class LocalCommandRouter {
         self.openAISetup = openAISetup
         self.shouldHideBarOnRecordingStart = shouldHideBarOnRecordingStart ?? { !GlideStudioMode.shared.showCommandBarInCapture }
         self.settings = settings
-        self.confirm = confirm
+        self.confirm = confirmAnswer ?? { question, _ in await confirm(question) }
         self.hideBar = hideBar
         self.openSettings = openSettings
         self.clearDrawings = clearDrawings
@@ -244,6 +254,7 @@ final class LocalCommandRouter {
         self.setRecording = setRecording
         self.setConversation = setConversation
         self.feedback = feedback
+        self.onMissingPermission = onMissingPermission
         self.actions = actions ?? .live(notes: NoteShelf(settings: settings))
     }
 
@@ -303,6 +314,7 @@ final class LocalCommandRouter {
         trace = request
         perf.runsLocally(request)
         self.target = target
+        self.currentRawRequest = text
         run(command, restore: restore)
         if !isBusy { // Otherwise the command's task finishes it; a refusal did already.
             self.target = nil
@@ -368,7 +380,8 @@ final class LocalCommandRouter {
             default: break // `NoteShelf` asks, with the entry in the question.
             }
             return try await action(entry) { question in
-                try await router.approveChange([choice, question].compactMap { $0 }.joined(separator: "\n"))
+                try await router.approveChange([choice, question].compactMap { $0 }.joined(separator: "\n"),
+                                               answer: await Self.answer(to: question, for: local, target: target))
             }
         }, onError: restore)
         return true
@@ -417,7 +430,7 @@ final class LocalCommandRouter {
         setRecording(on)
     }
 
-    // MARK: Interpretation (spec 2026-12-22, D1)
+    // MARK: Interpretation (spec 2026-12-22)
 
     /// A newer request (another command, a task, a new conversation) takes over: an answer still awaited is dropped without
     /// a word. Nothing else is touched.
@@ -613,7 +626,7 @@ final class LocalCommandRouter {
         case .glide(.draftT3(let draft)):
             runAsync({ router in
                 let approve = router.approval(for: command)
-                if approve != nil { try await router.approveChange(L10n.tr("local_change.t3.open")) }
+                if approve != nil { try await router.approveChange(L10n.tr("local_change.t3.open"), answer: .open) }
                 return try await router.actions.openT3(draft, approve)
             }, onError: restore)
         case .glide(.clarifyShelfTransfer):
@@ -633,9 +646,10 @@ final class LocalCommandRouter {
             } else {
                 action = actions.note
             }
+            let place = target
             runAsync({ router in
                 let approve: NoteShelf.Approval = { question in
-                    try await router.approveChange(question)
+                    try await router.approveChange(question, answer: await Self.answer(to: question, for: command, target: place))
                 }
                 return try await action(note, router.settings.confirmEveryChange ? approve : nil)
             }, onError: restore)
@@ -755,7 +769,7 @@ final class LocalCommandRouter {
         currentTask = Task { [weak self] in
             // Stopped before the task started: no stale question, no card of a newer command dismissed.
             guard let self, self.isCurrent(token) else { return }
-            let approved = await self.confirm(Messages.startConfirmation)
+            let approved = await self.confirm(Messages.startConfirmation, ConsentAnswer(button: .record))
             guard self.isCurrent(token) else { return }
             guard approved else {
                 self.stage = .idle
@@ -788,16 +802,32 @@ final class LocalCommandRouter {
         }
     }
 
-    private func approveChange(_ question: String) async throws {
+    /// How a question before a local command may be approved. The command is the app's own, so its question is, too.
+    private static func answer(to question: String, for command: LocalCommand, target: CommandTargetReading?) async -> ConsentAnswer {
+        // Before a draft: only T3 Code opens.
+        if question == L10n.tr("local_change.t3.open") { return .open }
+        switch command {
+        case .glide(.draftT3), .glide(.note(.draftT3)):
+            return .text(question)
+        case .glide(.note(.paste)):
+            // Already read: the entry was matched to this place. With T3 Code in front the paste prepares a draft there.
+            guard let place = try? await target?.value(within: .seconds(1)), !place.isT3 else { return .text(question) }
+            return .shelfPaste(question, bundleID: place.bundleID)
+        default:
+            return .plain
+        }
+    }
+
+    private func approveChange(_ question: String, answer: ConsentAnswer = .plain) async throws {
         let token = generation
         guard isCurrent(token) else { throw CancellationError() }
-        let approved = await confirm(question)
+        let approved = await confirm(question, answer)
         guard isCurrent(token), approved else { throw CancellationError() }
     }
 
     private func approval(for command: LocalCommand) -> LocalCommandActions.Approval? {
         guard settings.confirmEveryChange, let question = changeQuestion(for: command) else { return nil }
-        return { try await self.approveChange(question) }
+        return { try await self.approveChange(question, answer: await Self.answer(to: question, for: command, target: nil)) }
     }
 
     private func changeQuestion(for command: LocalCommand) -> String? {
@@ -823,6 +853,7 @@ final class LocalCommandRouter {
         stage = .running
         generation += 1
         let token = generation
+        let rawRequest = currentRawRequest
         currentTask = Task { [weak self] in
             guard let self, self.isCurrent(token) else { return }
             do {
@@ -838,6 +869,15 @@ final class LocalCommandRouter {
                 onError?()
                 if error is CancellationError {
                     self.feedback(L10n.tr("local_change.cancelled"), false)
+                    self.finishTrace(.stopped)
+                    return
+                }
+                if let missing = error as? PermissionMissingError {
+                    if let onMissingPermission = self.onMissingPermission {
+                        onMissingPermission(missing.requirement, rawRequest)
+                    } else {
+                        self.feedback(Self.describe(error), true)
+                    }
                     self.finishTrace(.stopped)
                     return
                 }

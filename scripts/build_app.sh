@@ -18,7 +18,7 @@ APP_NAME="Hyperglide"
 EXECUTABLE_NAME="Glide"
 BUNDLE_ID="app.hyperglide.mac"
 VERSION="0.6.0"
-BUILD_NUMBER="34"
+BUILD_NUMBER="37"
 
 BUILD_DIR="${BUILD_DIR:-$ROOT/build}"
 APP_DIR="$BUILD_DIR/$APP_NAME.app"
@@ -138,11 +138,13 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
     <key>NSMicrophoneUsageDescription</key>
-    <string>Hyperglide listens to your voice instructions when you turn on the microphone.</string>
+    <string>Hyperglide uses the microphone when you talk to it. A model on this Mac or Apple turns your speech into text, depending on your choice.</string>
     <key>NSAudioCaptureUsageDescription</key>
     <string>When you hold the Astra clip shortcut, Hyperglide captures up to 10 seconds of Mac audio with screen frames for analysis by OpenAI.</string>
     <key>NSSpeechRecognitionUsageDescription</key>
-    <string>Hyperglide turns your speech into text on your Mac.</string>
+    <string>Apple turns your speech into text. Audio may be sent to Apple's servers. Hyperglide uses this only with your consent.</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>Before Hyperglide deletes files at your request, it asks Finder which ones are selected, to show you the full list.</string>
 </dict>
 </plist>
 PLIST

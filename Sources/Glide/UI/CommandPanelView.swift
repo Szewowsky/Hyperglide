@@ -28,7 +28,7 @@ struct CommandPanelView: View {
     /// The column of names in the history: the app's name on one line.
     static let historyNameWidth: CGFloat = 68
     static let replyMaxHeight: CGFloat = 220
-    static let confirmMaxHeight: CGFloat = 240
+    static let confirmMaxHeight: CGFloat = 280
     static let historyMaxHeight: CGFloat = 320
     static let maxHeightFraction: CGFloat = 0.6
 
@@ -43,6 +43,7 @@ struct CommandPanelView: View {
     @ObservedObject var model: CommandPanelModel
     let meter: CommandPanelVoiceMeter
     let pointer: CommandBarPointer
+    var hintHost: InWindowHintHost? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject private var l10n = AppLocalization.shared
     @State private var controlHeight: CGFloat = 108
@@ -111,6 +112,8 @@ struct CommandPanelView: View {
         // minHeight 0: until the window has grown, overflow goes below instead of the content
         // being centered and cut off at the top.
         .frame(maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: model.displayAnchor.alignment)
+        .inWindowHintHost(host: hintHost, pointer: pointer)
+        .inWindowHintsDisabled(surface == .confirming)
         .coordinateSpace(name: CommandBarPointer.space)
         .environmentObject(pointer)
         .followsLook()
@@ -145,7 +148,8 @@ private struct CommandBarRows: View {
         case .listening: return .listening
         case .transcribing: return .transcribing
         case .clip: return .clip
-        case .working, .steering, .confirming, .finished: return .status
+        case .working, .steering, .finished: return .status
+        case .confirming: return nil
         case .error: return model.panelIsKey ? nil : .status
         case .typing, .conversation: return nil
         }
@@ -200,6 +204,8 @@ private struct CommandBarRow<TextColumn: View, Trailing: View>: View {
     var glyph: CommandBarGlyphKind
     /// The first row hosts the minimize X while hovered (never on the confirmation).
     var allowsMinimize: Bool
+    var leadingPadding: CGFloat = CommandPanelView.leadingPadding
+    var glyphGap: CGFloat = CommandPanelView.glyphGap
     var trailingPadding: CGFloat = CommandPanelView.controlTrailing
     @ViewBuilder var text: () -> TextColumn
     @ViewBuilder var trailing: () -> Trailing
@@ -218,8 +224,8 @@ private struct CommandBarRow<TextColumn: View, Trailing: View>: View {
             }
             .frame(width: CommandPanelView.glyphWidth, height: height)
             .animation(.easeOut(duration: 0.12), value: showsX)
-            .padding(.leading, CommandPanelView.leadingPadding)
-            .padding(.trailing, CommandPanelView.glyphGap)
+            .padding(.leading, leadingPadding)
+            .padding(.trailing, glyphGap)
             text()
                 .frame(maxWidth: .infinity, alignment: .leading)
             trailing()
@@ -259,7 +265,8 @@ private struct CommandBarRestingRow: View {
                 }
             }
         }
-        .help(model.hotKeyName.isEmpty ? Brand.name : "\(Brand.name) (\(model.hotKeyName))")
+        // The 220x36 resting capsule has no room for tooltips without covering its label or buttons.
+        .inWindowHintsDisabled()
     }
 }
 
@@ -281,7 +288,7 @@ private struct CommandBarListeningRow: View {
                     .buttonStyle(.plain)
                     .padding(.horizontal, 6).padding(.vertical, 2)
                     .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 5))
-                    .help(l10n.tr("bar.listening.esc_help"))
+                    .inWindowHint(l10n.tr("bar.listening.esc_help"))
                     .accessibilityLabel(l10n.tr("bar.listening.esc_a11y"))
             }
             .font(.system(size: 12))
@@ -397,8 +404,8 @@ private struct CommandBarStatusRow: View {
                 }
             }
         }
-        .help(model.surface == .working || model.surface == .steering
-              ? (model.messages.last(where: { $0.role == .user && !$0.isSteer })?.text ?? "") : (model.latencyText ?? ""))
+        // Never expose the user's command text in a tooltip.
+        .inWindowHint(model.surface == .working || model.surface == .steering ? "" : (model.latencyText ?? ""))
     }
 }
 
@@ -427,10 +434,20 @@ private struct CommandBarFieldRow: View {
     let isFirst: Bool
     /// The microphone sits at the end of the field unless the composer's toolbar holds it.
     var showsMic = true
+    var leadingPadding: CGFloat = CommandPanelView.leadingPadding
+    var glyphGap: CGFloat = CommandPanelView.glyphGap
+    var trailingPadding: CGFloat = CommandPanelView.controlTrailing
     @ObservedObject private var l10n = AppLocalization.shared
 
     var body: some View {
-        CommandBarRow(model: model, glyph: glyph, allowsMinimize: isFirst) {
+        CommandBarRow(
+            model: model,
+            glyph: glyph,
+            allowsMinimize: isFirst,
+            leadingPadding: leadingPadding,
+            glyphGap: glyphGap,
+            trailingPadding: trailingPadding
+        ) {
             if model.isListening {
                 CommandBarTranscript(text: model.liveTranscript, instruction: l10n.tr(model.isPushToTalkSession
                     ? "bar.field.ptt_steer" : "bar.field.talk_continue"))
@@ -631,7 +648,7 @@ private struct CommandBarClipRow: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help(l10n.tr("bar.clip.cancel_help"))
+                .inWindowHint(l10n.tr("bar.clip.cancel_help"))
                 .accessibilityLabel(l10n.tr("bar.clip.cancel_a11y"))
             }
         }
@@ -698,9 +715,11 @@ struct CommandBarMicButton: View {
                 }
                 .buttonStyle(CommandBarIconButtonStyle(diameter: diameter, hovered: hovered))
             }
-            .help(l10n.tr("bar.mic.help_base")
+            .inWindowHint(l10n.tr("bar.mic.help_base")
                   + (hotKeyName.isEmpty ? "" : l10n.format("bar.mic.help_ptt", hotKeyName)))
             .accessibilityLabel(l10n.tr("bar.mic.a11y"))
+            .accessibilityHint(l10n.tr("bar.mic.help_base")
+                  + (hotKeyName.isEmpty ? "" : l10n.format("bar.mic.help_ptt", hotKeyName)))
         }
     }
 }
@@ -728,7 +747,7 @@ private struct CommandBarWaveformButton: View {
             .contentShape(Capsule())
         }
         .buttonStyle(CommandBarPressStyle())
-        .help(l10n.tr("bar.waveform.stop_help"))
+        .inWindowHint(l10n.tr("bar.waveform.stop_help"))
         .accessibilityLabel(l10n.tr("bar.waveform.stop_a11y"))
     }
 }
@@ -754,8 +773,9 @@ private struct CommandBarStopButton: View {
             }
             .buttonStyle(CommandBarStopStyle(hovered: hovered))
         }
-        .help(l10n.tr("bar.stop.help"))
+        .inWindowHint(l10n.tr("bar.stop.help"))
         .accessibilityLabel(l10n.tr("bar.stop.a11y"))
+        .accessibilityHint(l10n.tr("bar.stop.help"))
     }
 }
 
@@ -795,7 +815,7 @@ struct CommandBarMinimizeButton: View {
             }
             .buttonStyle(CommandBarPressStyle())
         }
-        .help(hotKeyName.isEmpty ? l10n.tr("bar.minimize.help") : l10n.format("bar.minimize.help_key", hotKeyName))
+        .inWindowHint(hotKeyName.isEmpty ? l10n.tr("bar.minimize.help") : l10n.format("bar.minimize.help_key", hotKeyName))
         .accessibilityLabel(l10n.tr("bar.minimize.a11y"))
     }
 }
@@ -815,18 +835,18 @@ private struct CommandBarElapsed: View {
                     .foregroundStyle(.secondary)
             } else if let startedAt, !animates {
                 Text(CommandBarTiming.elapsedText(Date().timeIntervalSince(startedAt)))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(SettingsTheme.inkSecondary)
             } else if let startedAt {
                 TimelineView(.periodic(from: startedAt, by: 1)) { context in
                     Text(CommandBarTiming.elapsedText(context.date.timeIntervalSince(startedAt)))
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(SettingsTheme.inkSecondary)
                 }
             }
         }
         .font(.system(size: 11).monospacedDigit())
         .lineLimit(1)
         .fixedSize()
-        .help(tooltip ?? "")
+        .inWindowHint(tooltip ?? "")
     }
 }
 
@@ -835,6 +855,15 @@ private struct CommandBarButtonStyle: ButtonStyle {
     let prominent: Bool
     var hovered = false
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.look) private var look
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var hoverOverlay: Color {
+        let colors = look.colors
+        let accent = colors.accent(dark: colorScheme == .dark)
+        // Darken under white ink and lighten under dark ink so hover never drops contrast below 4.5.
+        return colors.ink(on: accent).luminance > 0.5 ? .black : .white
+    }
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
@@ -848,7 +877,7 @@ private struct CommandBarButtonStyle: ButtonStyle {
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color.white.opacity(isEnabled && prominent && hovered ? 0.08 : 0))
+                    .fill(hoverOverlay.opacity(isEnabled && prominent && hovered ? 0.08 : 0))
             )
             .opacity(!isEnabled ? 0.65 : (configuration.isPressed ? 0.75 : 1))
             .contentShape(Rectangle())
@@ -858,17 +887,33 @@ private struct CommandBarButtonStyle: ButtonStyle {
 private struct CommandBarTextButton: View {
     let title: String
     let prominent: Bool
+    var role: ButtonRole? = nil
     var key: String?
+    /// When false and `key != nil`, the button keeps the keyed width (with title centered) so gaining
+    /// keyboard focus never shifts button x-coordinates.
+    var showsKey: Bool = true
     let action: () -> Void
 
     var body: some View {
         CommandBarHoverReader { hovered in
-            Button(action: action) {
-                HStack(spacing: 6) {
-                    Text(title)
+            Button(role: role, action: action) {
+                ZStack {
                     if let key {
-                        Text(key).font(.system(size: 11)).opacity(0.55)
-                            .accessibilityHidden(true)
+                        HStack(spacing: 6) {
+                            Text(title)
+                            Text(key).font(.system(size: 11, weight: .medium))
+                        }
+                        .opacity(0)
+                        .accessibilityHidden(true)
+                    }
+                    HStack(spacing: 6) {
+                        Text(title)
+                        if let key, showsKey {
+                            Text(key)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(prominent ? Color.uiOnAccent : SettingsTheme.inkSecondary)
+                                .accessibilityHidden(true)
+                        }
                     }
                 }
             }
@@ -889,7 +934,15 @@ private struct CommandBarSheet: View {
             if model.showsHistory {
                 VStack(alignment: .leading, spacing: CommandPanelView.sheetSpacing) {
                     CommandBarHistory(model: model)
-                    if model.checkingModelID == nil, let hint = model.setupHint {
+                    if let notice = model.permissionNotice {
+                        CommandBarPermissionNoticeRow(
+                            notice: notice,
+                            onPrimary: { model.onPermissionPrimaryAction(notice) },
+                            onSecondary: notice.secondaryAction != nil ? { model.onPermissionSecondaryAction(notice) } : nil,
+                            onNotNow: { model.onPermissionNotNow(notice.requirement) }
+                        )
+                        .transition(.identity)
+                    } else if model.checkingModelID == nil, let hint = model.setupHint {
                         CommandBarHint(text: hint, actionTitle: model.setupHintActionTitle,
                                        actionHintKey: model.setupHintActionHintKey, onAction: model.onSetupHintAction)
                             .transition(.identity)
@@ -899,7 +952,16 @@ private struct CommandBarSheet: View {
             } else {
                 switch model.surface {
                 case .typing:
-                    if model.checkingModelID == nil, let hint = model.setupHint {
+                    if let notice = model.permissionNotice {
+                        CommandBarPermissionNoticeRow(
+                            notice: notice,
+                            onPrimary: { model.onPermissionPrimaryAction(notice) },
+                            onSecondary: notice.secondaryAction != nil ? { model.onPermissionSecondaryAction(notice) } : nil,
+                            onNotNow: { model.onPermissionNotNow(notice.requirement) }
+                        )
+                        .padding(.bottom, CommandPanelView.sheetBottom)
+                        .transition(.identity)
+                    } else if model.checkingModelID == nil, let hint = model.setupHint {
                         CommandBarHint(text: hint, actionTitle: model.setupHintActionTitle,
                                        actionHintKey: model.setupHintActionHintKey, onAction: model.onSetupHintAction)
                             .padding(.bottom, CommandPanelView.sheetBottom)
@@ -910,6 +972,9 @@ private struct CommandBarSheet: View {
                         CommandBarAppleSpeechConsentCard(
                             requestID: requestID,
                             attemptRefused: model.appleSpeechAttemptRefused,
+                            showsStop: model.phase.isBusy,
+                            onStop: model.onStop,
+                            onMinimize: model.onMinimize,
                             onAnswer: model.onAppleSpeechAnswer
                         )
                         .id(requestID)
@@ -920,11 +985,21 @@ private struct CommandBarSheet: View {
                             CommandBarConfirm(
                                 confirmationID: confirmationID,
                                 question: question,
+                                prompt: model.confirmationPrompt,
+                                source: model.confirmationSource,
+                                panelIsKey: model.panelIsKey,
+                                inputIsEmpty: model.input.isEmpty,
                                 showsEscapeKey: model.panelIsKey,
-                                showsReturnKey: model.panelIsKey && model.input.isEmpty,
+                                showsReturnKey: model.panelIsKey && model.input.isEmpty && model.confirmationAnswer.allowsReturn
+                                    && model.confirmationFocus != .cancel,
+                                showsStop: model.phase.isBusy,
+                                answer: model.confirmationAnswer,
+                                focus: model.confirmationFocus,
                                 attemptRefused: model.confirmationAttemptRefused,
                                 privateInCapture: model.confirmationPrivateInCapture,
                                 maxCardHeight: model.maxCardHeight,
+                                onStop: model.onStop,
+                                onMinimize: model.onMinimize,
                                 onAnswer: { id, approved in
                                     if model.confirmationID != nil {
                                         model.onConfirmAnswer(id, approved)
@@ -934,12 +1009,23 @@ private struct CommandBarSheet: View {
                                 }
                             )
                             .id(confirmationID)
-                            if model.panelIsKey {
-                                // Typed words answer the card as a steer (it declines, then sends them).
-                                CommandBarFieldRow(model: model, meter: meter, glyph: .none,
-                                                   placeholder: L10n.tr("bar.prompt.confirm_steer"),
-                                                   isFirst: false)
-                            }
+                            Rectangle()
+                                .fill(SettingsTheme.hairline)
+                                .frame(height: 1)
+                                .padding(.horizontal, ConsentCardMetrics.inset)
+                                .accessibilityHidden(true)
+                            // Always present so clicking the card (making it key) never changes card height.
+                            // Typed words answer the card as a steer (it declines, then sends them).
+                            CommandBarFieldRow(
+                                model: model,
+                                meter: meter,
+                                glyph: .none,
+                                placeholder: L10n.tr("bar.prompt.confirm_steer"),
+                                isFirst: false,
+                                leadingPadding: ConsentCardMetrics.inset,
+                                glyphGap: CommandPanelView.glyphGap,
+                                trailingPadding: ConsentCardMetrics.inset
+                            )
                         }
                         .transition(.identity)
                     }
@@ -967,13 +1053,22 @@ private struct CommandBarSheet: View {
                         .padding(.top, model.isPushToTalkSession ? 6 : 0)
                     }
                 default:
-                    if model.latestReply != nil || (model.surface == .finished && model.setupHint != nil && model.checkingModelID == nil) {
+                    if model.latestReply != nil
+                        || (model.surface == .finished && (model.permissionNotice != nil || (model.setupHint != nil && model.checkingModelID == nil))) {
                         VStack(alignment: .leading, spacing: CommandPanelView.sheetSpacing) {
                             if let reply = model.latestReply {
                                 CommandBarReply(message: reply, isClip: model.outcome == .described,
                                                 isStreaming: model.isWritingReply)
                             }
-                            if model.surface == .finished, model.checkingModelID == nil, let hint = model.setupHint {
+                            if model.surface == .finished, let notice = model.permissionNotice {
+                                CommandBarPermissionNoticeRow(
+                                    notice: notice,
+                                    onPrimary: { model.onPermissionPrimaryAction(notice) },
+                                    onSecondary: notice.secondaryAction != nil ? { model.onPermissionSecondaryAction(notice) } : nil,
+                                    onNotNow: { model.onPermissionNotNow(notice.requirement) }
+                                )
+                                .transition(.identity)
+                            } else if model.surface == .finished, model.checkingModelID == nil, let hint = model.setupHint {
                                 CommandBarHint(text: hint, actionTitle: model.setupHintActionTitle,
                                                actionHintKey: model.setupHintActionHintKey, onAction: model.onSetupHintAction)
                                     .transition(.identity)
@@ -1015,6 +1110,52 @@ private struct CommandBarModelCheckingRow: View {
         }
         .padding(.trailing, CommandPanelView.buttonRowTrailing)
         .padding(.top, 4)
+    }
+}
+
+/// Missing macOS permission notice in the bar: one calm sentence with "Not now" and action buttons
+/// ("Turn on", "Open System Settings", or "Turn on" + "Reopen") when reminders are active, or a brief
+/// quiet reason alone when snoozed until the end of the day.
+/// Never uses `.help()` or `toolTip` (hidden surface).
+private struct CommandBarPermissionNoticeRow: View {
+    let notice: CommandBarPermissionNotice
+    let onPrimary: () -> Void
+    let onSecondary: (() -> Void)?
+    let onNotNow: () -> Void
+    @ObservedObject private var l10n = AppLocalization.shared
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 0) {
+                CommandBarGlyph(kind: .info)
+                    .frame(width: CommandPanelView.glyphWidth)
+                    .padding(.leading, CommandPanelView.leadingPadding)
+                    .padding(.trailing, CommandPanelView.glyphGap)
+                Text(notice.message)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.primary.opacity(0.92))
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.trailing, CommandPanelView.sheetTextTrailing)
+
+            if notice.showsActions {
+                HStack(spacing: CommandPanelView.controlGap) {
+                    Spacer(minLength: 0)
+                    CommandBarTextButton(title: l10n.tr("permission.missing.action.not_now"), prominent: false, action: onNotNow)
+                        .fixedSize(horizontal: true, vertical: false)
+                    if let secondaryKey = notice.secondaryButtonTitleKey, let onSecondary {
+                        CommandBarTextButton(title: l10n.tr(secondaryKey), prominent: false, action: onSecondary)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    CommandBarTextButton(title: l10n.tr(notice.primaryButtonTitleKey), prominent: true, action: onPrimary)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                .padding(.leading, CommandPanelView.textColumnX)
+                .padding(.trailing, CommandPanelView.buttonRowTrailing)
+            }
+        }
     }
 }
 
@@ -1073,8 +1214,9 @@ struct CommandBarCopyReply: View {
         }
         .buttonStyle(.plain)
         .foregroundStyle(.secondary)
-        .help(l10n.tr("bar.copy_reply.help"))
+        .inWindowHint(l10n.tr("bar.copy_reply.help"))
         .accessibilityLabel(l10n.tr(copied ? "bar.copy_reply.copied" : "bar.copy_reply.help"))
+        .accessibilityHint(l10n.tr("bar.copy_reply.help"))
         .task(id: copied) {
             guard copied else { return }
             do { try await Task.sleep(for: .seconds(1.5)) } catch { return }
@@ -1252,10 +1394,10 @@ private struct CommandBarErrorButtons: View {
             CommandBarTextButton(title: settingsTitle, prominent: false) { actions.onSettings() }
                 .accessibilityLabel(settingsTitle)
                 .accessibilityHint(actions.settingsHintKey.map { l10n.tr($0) } ?? "")
-            if let instruction = actions.retryInstruction {
+            if actions.retryInstruction != nil {
                 CommandBarTextButton(title: l10n.tr("bar.error.try_again"), prominent: true) { actions.onRetry() }
                     .disabled(!actions.retryEnabled)
-                    .help(l10n.format("bar.error.try_again_help", instruction.truncatedForDisplay(60)))
+                    .inWindowHint(l10n.tr("bar.error.try_again_hint"))
             }
         }
         .padding(.trailing, CommandPanelView.buttonRowTrailing)
@@ -1306,161 +1448,961 @@ private struct CommandBarErrorBody: View {
     }
 }
 
+/// Single source of truth for spacing and column geometry across every confirmation card family
+/// (action, AI question, chat message, recording start, Apple Speech consent).
+private enum ConsentCardMetrics {
+    static let inset: CGFloat = 20
+    static let textLeading: CGFloat = inset + CommandPanelView.glyphWidth + CommandPanelView.glyphGap
+    static let titleToBadgeGap: CGFloat = 6
+    static let titleToFirstGroup: CGFloat = 14
+    static let rowGap: CGFloat = 8
+    static let groupGap: CGFloat = 16
+    static let fileRowGap: CGFloat = 6
+    static let folderToListGap: CGFloat = 8
+    static let contentToScopeGap: CGFloat = 16
+    static let scopeToButtonsGap: CGFloat = 14
+    static let buttonsToSteerGap: CGFloat = 18
+    static let columnGap: CGFloat = 10
+    static let maxLabelWidth: CGFloat = 140
+    /// Three lines of 14 pt body copy: minimum readable body height before pinned warnings/target join the scroll area.
+    static let minPinnedBodyHeight: CGFloat = 60
+    /// Steer strip below the hairline divider (1 pt line + 44 pt field row).
+    static let steerChromeHeight: CGFloat = CommandPanelView.rowHeight + 1
+}
+
 private struct CommandBarConfirm: View {
     let confirmationID: UUID
     let question: String
+    let prompt: ConsentPrompt?
+    let source: ConsentSource
+    let panelIsKey: Bool
+    let inputIsEmpty: Bool
     /// Escape declines while the panel has keyboard focus.
     let showsEscapeKey: Bool
     /// Return approves only while the panel has keyboard focus and the steer field is empty.
     let showsReturnKey: Bool
+    /// Stop button shows on the question row while a task is busy (e.g. `.confirming`), in calm neutral style.
+    let showsStop: Bool
+    let answer: ConsentAnswer
+    let focus: ConfirmationButton?
     let attemptRefused: Bool
     let privateInCapture: Bool
     let maxCardHeight: CGFloat
+    let onStop: () -> Void
+    let onMinimize: () -> Void
     let onAnswer: (UUID, Bool) -> Void
     @ObservedObject private var l10n = AppLocalization.shared
-    @State private var questionHeight: CGFloat = 0
+    @State private var headerHeight: CGFloat = 0
+    @State private var metaHeight: CGFloat = 0
+    @State private var unstructuredMetaHeight: CGFloat = 0
+    @State private var footerHeight: CGFloat = 0
+    @State private var actionRowWidth: CGFloat = 0
+    @State private var buttonsWidth: CGFloat = 0
+    /// VoiceOver goes along with Tab, so it reads the button Space would press.
+    @AccessibilityFocusState private var spokenFocus: ConfirmationButton?
 
-    private var questionMaxHeight: CGFloat {
-        let chrome: CGFloat = 200
-            + (showsEscapeKey ? CommandPanelView.rowHeight : 0)
-            + (attemptRefused ? 48 : 0)
-        let available = maxCardHeight.isFinite
-            ? max(88, maxCardHeight - chrome)
-            : CommandPanelView.confirmMaxHeight
+    private static func measureLabel(_ text: String, size: CGFloat) -> CGFloat {
+        let font = NSFont.systemFont(ofSize: size, weight: .regular)
+        return ceil((text as NSString).size(withAttributes: [.font: font]).width)
+    }
+
+    private func labelColumnWidth(for sections: ConsentPromptSections) -> CGFloat {
+        var maxWidth: CGFloat = 0
+        func include(_ label: String, size: CGFloat) {
+            guard !label.isEmpty else { return }
+            maxWidth = max(maxWidth, Self.measureLabel(label, size: size))
+        }
+        for item in sections.fixedTarget {
+            let isPrimary = item.role == .detail || item.role == .element || item.role == .conversation
+            include(item.displayLabel, size: isPrimary ? 13 : 12.5)
+        }
+        if sections.pinnedFolder != nil || sections.inlineCommonFolder != nil {
+            include(l10n.tr("risk.consent.label.folder"), size: 12.5)
+        }
+        for item in sections.recipients {
+            include(item.displayLabel, size: 13)
+        }
+        for item in sections.summaryFields {
+            include(item.displayLabel, size: 13)
+        }
+        if !sections.files.isEmpty {
+            let key = sections.files.count == 1 ? "risk.consent.label.file" : "risk.consent.label.files"
+            include(l10n.tr(key), size: 13)
+        }
+        for item in sections.technical {
+            include(item.displayLabel, size: 11.5)
+        }
+        guard maxWidth > 0 else { return 0 }
+        // Add 2 pt buffer so subpixel rounding never wraps a measured label.
+        return min(ConsentCardMetrics.maxLabelWidth, maxWidth + 2)
+    }
+
+    private var structuredMiddleBudget: CGFloat {
+        guard maxCardHeight.isFinite else { return .infinity }
+        let header = headerHeight > 0 ? headerHeight : 40
+        let footer = footerHeight > 0 ? footerHeight : 96
+        let outerChrome: CGFloat = ConsentCardMetrics.inset + header + footer + ConsentCardMetrics.steerChromeHeight
+        return max(0, maxCardHeight - outerChrome)
+    }
+
+    private func scrollsMetaWithBody(for sections: ConsentPromptSections) -> Bool {
+        guard sections.hasMeta, maxCardHeight.isFinite else { return false }
+        if sections.hasScrollableContent {
+            let scrollTopGap = (sections.pinnedFolder != nil && sections.startsWithFiles)
+                ? ConsentCardMetrics.folderToListGap
+                : ConsentCardMetrics.groupGap
+            // Reserve top gap below title + gap above scroll + 5 pt hairline.
+            return (structuredMiddleBudget - metaHeight - (ConsentCardMetrics.titleToFirstGroup + scrollTopGap + 5)) < ConsentCardMetrics.minPinnedBodyHeight
+        }
+        return (metaHeight + ConsentCardMetrics.titleToFirstGroup) > structuredMiddleBudget
+    }
+
+    private func structuredScrollMaxHeight(for sections: ConsentPromptSections, scrollsMeta: Bool) -> CGFloat {
+        guard maxCardHeight.isFinite else { return CommandPanelView.confirmMaxHeight }
+        let available: CGFloat
+        if scrollsMeta || !sections.hasMeta {
+            // Reserve top gap below title + 5 pt hairline.
+            available = max(40, structuredMiddleBudget - (ConsentCardMetrics.titleToFirstGroup + 5))
+        } else {
+            let scrollTopGap = (sections.pinnedFolder != nil && sections.startsWithFiles)
+                ? ConsentCardMetrics.folderToListGap
+                : ConsentCardMetrics.groupGap
+            available = max(
+                ConsentCardMetrics.minPinnedBodyHeight,
+                structuredMiddleBudget - metaHeight - (ConsentCardMetrics.titleToFirstGroup + scrollTopGap + 5)
+            )
+        }
         return min(available, CommandPanelView.confirmMaxHeight)
     }
 
+    private var unstructuredScrollMaxHeight: CGFloat {
+        guard maxCardHeight.isFinite else { return CommandPanelView.confirmMaxHeight }
+        let footer = footerHeight > 0 ? footerHeight : 96
+        let chrome: CGFloat = ConsentCardMetrics.inset + unstructuredMetaHeight + footer + ConsentCardMetrics.steerChromeHeight + 5
+        return min(max(32, maxCardHeight - chrome), CommandPanelView.confirmMaxHeight)
+    }
+
+    private var buttonTitle: String { l10n.tr(answer.button.localizationKey) }
+
+    /// Mentions Return only when Return will actually approve right now (same condition as `↩`).
+    private var refusedText: String {
+        if showsReturnKey {
+            return l10n.format("bar.confirm.attempt_refused", buttonTitle)
+        }
+        if panelIsKey && inputIsEmpty {
+            return l10n.format("bar.confirm.attempt_refused_no_return", buttonTitle)
+        }
+        return l10n.format("bar.confirm.attempt_refused_click_only", buttonTitle)
+    }
+
+    private var scopeAttributedText: AttributedString {
+        let full = l10n.format("bar.confirm.scope_note", String(Int(CommandPanelController.confirmTimeout)))
+        var result = AttributedString(full)
+        result.font = .system(size: 11.5, weight: .regular)
+        result.foregroundColor = SettingsTheme.inkSecondary
+        let lead = l10n.tr("bar.confirm.one_time_badge") + "."
+        if let range = result.range(of: lead) {
+            result[range].font = .system(size: 11.5, weight: .medium)
+            result[range].foregroundColor = SettingsTheme.ink
+        }
+        return result
+    }
+
+    private var stacksRefusalAboveButtons: Bool {
+        actionRowWidth > 0 && buttonsWidth > 0 && (actionRowWidth - buttonsWidth - 10) < 160
+    }
+
     var body: some View {
-        let questionOverflows = questionHeight > questionMaxHeight
-        VStack(alignment: .leading, spacing: 10) {
-            VStack(alignment: .leading, spacing: 8) {
-                if privateInCapture {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 6) {
-                            oneTimeBadge.fixedSize()
-                            privateBadge.fixedSize()
-                        }
-                        VStack(alignment: .leading, spacing: 4) {
-                            oneTimeBadge.fixedSize()
-                            privateBadge.fixedSize()
+        let sections = prompt.map(ConsentPromptSections.init(prompt:))
+        let columnWidth = sections.map(labelColumnWidth(for:)) ?? 0
+        VStack(alignment: .leading, spacing: 0) {
+            if let prompt, let sections {
+                let hasMeta = sections.hasMeta
+                let scrollsMeta = scrollsMetaWithBody(for: sections)
+                let scrollLimit = structuredScrollMaxHeight(for: sections, scrollsMeta: scrollsMeta)
+                let scrollGap = (sections.pinnedFolder != nil && sections.startsWithFiles)
+                    ? ConsentCardMetrics.folderToListGap
+                    : ConsentCardMetrics.groupGap
+
+                structuredHeader(prompt: prompt)
+                    .onGeometryChange(for: CGFloat.self, of: { ceil($0.size.height) }) { headerHeight = $0 }
+
+                if scrollsMeta {
+                    CommandBarConfirmScroll(maxHeight: scrollLimit) {
+                        VStack(alignment: .leading, spacing: 0) {
+                            metaBlock(sections: sections, labelColumnWidth: columnWidth)
+                            if sections.hasScrollableContent {
+                                CommandBarStructuredScrollBody(sections: sections, labelColumnWidth: columnWidth)
+                                    .padding(.top, scrollGap)
+                            }
                         }
                     }
+                    .padding(.top, ConsentCardMetrics.titleToFirstGroup)
+                    .padding(.leading, ConsentCardMetrics.textLeading)
+                    .padding(.trailing, ConsentCardMetrics.inset)
                 } else {
-                    oneTimeBadge.fixedSize()
-                }
+                    if hasMeta {
+                        metaBlock(sections: sections, labelColumnWidth: columnWidth)
+                            .padding(.top, ConsentCardMetrics.titleToFirstGroup)
+                            .padding(.leading, ConsentCardMetrics.textLeading)
+                            .padding(.trailing, ConsentCardMetrics.inset)
+                    }
 
-                ScrollView(.vertical) {
-                    Text(verbatim: question)
-                        .font(.system(size: 14.5))
-                        .foregroundStyle(.primary)
-                        .lineSpacing(3)
+                    if sections.hasScrollableContent {
+                        CommandBarConfirmScroll(maxHeight: scrollLimit) {
+                            CommandBarStructuredScrollBody(sections: sections, labelColumnWidth: columnWidth)
+                        }
+                        .padding(.top, hasMeta ? scrollGap : ConsentCardMetrics.titleToFirstGroup)
+                        .padding(.leading, ConsentCardMetrics.textLeading)
+                        .padding(.trailing, ConsentCardMetrics.inset)
+                    }
+                }
+            } else {
+                unstructuredBody
+            }
+
+            VStack(alignment: .leading, spacing: ConsentCardMetrics.scopeToButtonsGap) {
+                Text(scopeAttributedText)
+                    .lineSpacing(1.5)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.leading, ConsentCardMetrics.textLeading)
+                    .padding(.trailing, ConsentCardMetrics.inset)
+
+                actionRow
+                    .padding(.leading, ConsentCardMetrics.textLeading)
+                    .padding(.trailing, ConsentCardMetrics.inset)
+            }
+            .padding(.top, ConsentCardMetrics.contentToScopeGap)
+            .padding(.bottom, ConsentCardMetrics.buttonsToSteerGap)
+            .onGeometryChange(for: CGFloat.self, of: { ceil($0.size.height) }) { footerHeight = $0 }
+        }
+        .padding(.top, ConsentCardMetrics.inset)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(l10n.tr("bar.headline.confirm"))
+        .onChange(of: focus) { _, button in
+            if let button { spokenFocus = button }
+        }
+        .onChange(of: attemptRefused) { _, refused in
+            if refused {
+                AccessibilityNotification.Announcement(refusedText).post()
+            }
+        }
+    }
+
+    private var noticeGlyph: some View {
+        Image(systemName: "questionmark.circle.fill")
+            .font(.system(size: 16))
+            .foregroundStyle(Color.uiNotice)
+            .frame(width: CommandPanelView.glyphWidth)
+            .padding(.top, 2)
+            .padding(.leading, ConsentCardMetrics.inset)
+            .padding(.trailing, CommandPanelView.glyphGap)
+            .accessibilityHidden(true)
+    }
+
+    private var headerControls: some View {
+        HStack(spacing: 6) {
+            if showsStop {
+                CommandBarQuietStopButton(action: onStop)
+            }
+            CommandBarQuietMinimizeButton(action: onMinimize)
+        }
+        .fixedSize()
+        .padding(.leading, 8)
+    }
+
+    private func structuredHeader(prompt: ConsentPrompt) -> some View {
+        HStack(alignment: .top, spacing: 0) {
+            noticeGlyph
+            VStack(alignment: .leading, spacing: ConsentCardMetrics.titleToBadgeGap) {
+                Text(verbatim: prompt.title)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(SettingsTheme.ink)
+                    .lineSpacing(2)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityAddTraits(.isHeader)
+                if privateInCapture {
+                    privateNotice
+                }
+            }
+            headerControls
+        }
+        .padding(.trailing, ConsentCardMetrics.inset)
+    }
+
+    private func metaBlock(sections: ConsentPromptSections, labelColumnWidth: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if !sections.warnings.isEmpty {
+                warningsBlock(sections.warnings)
+            }
+            if !sections.fixedTarget.isEmpty {
+                fixedTargetBlock(sections.fixedTarget, labelColumnWidth: labelColumnWidth)
+                    .padding(.top, sections.warnings.isEmpty ? 0 : ConsentCardMetrics.groupGap)
+            }
+            if let folder = sections.pinnedFolder {
+                CommandBarLabeledRow(
+                    label: l10n.tr("risk.consent.label.folder"),
+                    value: folder,
+                    labelColumnWidth: labelColumnWidth,
+                    labelSize: 12.5,
+                    valueSize: 12.5,
+                    valueWeight: .regular,
+                    valueColor: SettingsTheme.inkSecondary
+                )
+                .padding(.top, (sections.warnings.isEmpty && sections.fixedTarget.isEmpty) ? 0 : ConsentCardMetrics.groupGap)
+            }
+        }
+        .onGeometryChange(for: CGFloat.self, of: { ceil($0.size.height) }) { metaHeight = $0 }
+    }
+
+    private var unstructuredBody: some View {
+        let sanitized = ConsentGuard.sanitizeDisplay(question, preserveNewlines: true)
+        let isShortHeading = !sanitized.text.contains("\n") && sanitized.text.count <= 140
+        let showsAICaption = source == .model
+        let hasUnstructuredMeta = showsAICaption || privateInCapture || sanitized.removedHidden
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .top, spacing: 0) {
+                noticeGlyph
+                CommandBarConfirmScroll(maxHeight: unstructuredScrollMaxHeight) {
+                    Text(verbatim: sanitized.text)
+                        .font(.system(size: isShortHeading ? 15 : 14, weight: isShortHeading ? .semibold : .regular))
+                        .foregroundStyle(SettingsTheme.ink)
+                        .lineSpacing(isShortHeading ? 2 : 3)
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 9)
-                        .onGeometryChange(for: CGFloat.self, of: { ceil($0.size.height) }) { height in
-                            questionHeight = height
-                        }
+                        .accessibilityAddTraits(.isHeader)
                 }
-                .scrollIndicators(questionOverflows ? .automatic : .never)
-                .scrollBounceBehavior(.basedOnSize)
-                .frame(height: min(max(questionHeight, 1), questionMaxHeight))
-                .background(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(Color.white.opacity(0.05))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.11), lineWidth: 0.75)
-                )
-
-                Text(l10n.format("bar.confirm.scope_note", String(Int(CommandPanelController.confirmTimeout))))
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                headerControls
             }
-            .padding(.leading, CommandPanelView.textColumnX)
-            .padding(.trailing, CommandPanelView.sheetTextTrailing)
+            .padding(.trailing, ConsentCardMetrics.inset)
 
-            if attemptRefused {
-                CommandBarAttemptRefusedNote(text: l10n.tr("bar.confirm.attempt_refused"))
-            }
-
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: CommandPanelView.controlGap) {
-                    Spacer(minLength: 0)
-                    cancelButton.fixedSize()
-                    continueButton.fixedSize()
-                }
-                VStack(alignment: .trailing, spacing: CommandPanelView.controlGap) {
-                    HStack(spacing: CommandPanelView.controlGap) {
-                        Spacer(minLength: 0)
-                        cancelButton.fixedSize()
+            if hasUnstructuredMeta {
+                VStack(alignment: .leading, spacing: ConsentCardMetrics.titleToBadgeGap) {
+                    if showsAICaption {
+                        Text(l10n.tr("bar.confirm.from_ai"))
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(SettingsTheme.inkSecondary)
                     }
-                    HStack(spacing: CommandPanelView.controlGap) {
-                        Spacer(minLength: 0)
-                        continueButton.fixedSize()
+                    if privateInCapture {
+                        privateNotice
+                    }
+                    if sanitized.removedHidden {
+                        warningRow(l10n.tr("risk.consent.line.hidden_chars"))
+                            .padding(.top, (showsAICaption || privateInCapture) ? (ConsentCardMetrics.titleToFirstGroup - ConsentCardMetrics.titleToBadgeGap) : 0)
                     }
                 }
+                .padding(.top, ConsentCardMetrics.titleToBadgeGap)
+                .padding(.leading, ConsentCardMetrics.textLeading)
+                .padding(.trailing, ConsentCardMetrics.inset)
+                .onGeometryChange(for: CGFloat.self, of: { ceil($0.size.height) }) { unstructuredMetaHeight = $0 }
             }
-            .padding(.top, 2)
-            .padding(.leading, CommandPanelView.textColumnX)
-            .padding(.trailing, CommandPanelView.buttonRowTrailing)
         }
-        .padding(.bottom, CommandPanelView.sheetBottom)
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(l10n.tr("bar.headline.confirm"))
     }
 
-    private var oneTimeBadge: some View {
-        HStack(spacing: 4) {
-            Image(systemName: "checkmark.shield.fill")
-                .font(.system(size: 10, weight: .semibold))
+    private func warningsBlock(_ warnings: [ConsentPrompt.Item]) -> some View {
+        VStack(alignment: .leading, spacing: ConsentCardMetrics.rowGap) {
+            ForEach(Array(warnings.enumerated()), id: \.offset) { _, item in
+                warningRow(item.value)
+            }
+        }
+    }
+
+    private func warningRow(_ text: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 12.5))
+                .foregroundStyle(SettingsTheme.ink)
                 .accessibilityHidden(true)
-            Text(l10n.tr("bar.confirm.one_time_badge"))
-                .font(.system(size: 11, weight: .semibold))
+            Text(verbatim: text)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(SettingsTheme.ink)
+                .lineSpacing(1.5)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .foregroundStyle(Color.uiNotice)
-        .padding(.horizontal, 7)
-        .padding(.vertical, 3)
-        .background(Color.uiNotice.opacity(0.15), in: Capsule())
-        .overlay(Capsule().strokeBorder(Color.uiNotice.opacity(0.35), lineWidth: 0.6))
-        .accessibilityElement(children: .combine)
     }
 
-    private var privateBadge: some View {
-        HStack(spacing: 4) {
+    private func fixedTargetBlock(_ items: [ConsentPrompt.Item], labelColumnWidth: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: ConsentCardMetrics.rowGap) {
+            ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                let isPrimaryTarget = item.role == .detail || item.role == .element || item.role == .conversation
+                CommandBarLabeledRow(
+                    label: item.displayLabel,
+                    value: item.value,
+                    labelColumnWidth: labelColumnWidth,
+                    labelSize: isPrimaryTarget ? 13 : 12.5,
+                    valueSize: isPrimaryTarget ? 13 : 12.5,
+                    valueWeight: isPrimaryTarget ? .semibold : .regular,
+                    valueColor: isPrimaryTarget ? SettingsTheme.ink : SettingsTheme.inkSecondary
+                )
+            }
+        }
+    }
+
+    private var privateNotice: some View {
+        HStack(spacing: 5) {
             Image(systemName: "eye.slash.fill")
-                .font(.system(size: 10, weight: .semibold))
+                .font(.system(size: 11))
                 .accessibilityHidden(true)
             Text(l10n.tr("bar.confirm.private_badge"))
-                .font(.system(size: 11, weight: .semibold))
+                .font(.system(size: 11.5))
         }
-        .foregroundStyle(Color.orange)
-        .padding(.horizontal, 7)
-        .padding(.vertical, 3)
-        .background(Color.orange.opacity(0.15), in: Capsule())
-        .overlay(Capsule().strokeBorder(Color.orange.opacity(0.35), lineWidth: 0.6))
+        .foregroundStyle(SettingsTheme.inkSecondary)
         .accessibilityElement(children: .combine)
+    }
+
+    private var actionRow: some View {
+        Group {
+            if stacksRefusalAboveButtons {
+                VStack(alignment: .leading, spacing: 8) {
+                    refusalSlot
+                    HStack(spacing: 0) {
+                        Spacer(minLength: 0)
+                        buttonsPair
+                    }
+                }
+            } else {
+                HStack(alignment: .center, spacing: 10) {
+                    refusalSlot
+                    buttonsPair
+                }
+                .frame(minHeight: 32)
+            }
+        }
+        .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { actionRowWidth = $0 }
+    }
+
+    private var refusalSlot: some View {
+        let withReturn = l10n.format("bar.confirm.attempt_refused", buttonTitle)
+        let tabSpace = l10n.format("bar.confirm.attempt_refused_no_return", buttonTitle)
+        let clickOnly = l10n.format("bar.confirm.attempt_refused_click_only", buttonTitle)
+        return ZStack(alignment: .leading) {
+            // Invisible sizing ghosts of all variants reserve the tallest height from the start.
+            CommandBarAttemptRefusedNote(text: withReturn)
+                .opacity(0)
+                .accessibilityHidden(true)
+            CommandBarAttemptRefusedNote(text: tabSpace)
+                .opacity(0)
+                .accessibilityHidden(true)
+            CommandBarAttemptRefusedNote(text: clickOnly)
+                .opacity(0)
+                .accessibilityHidden(true)
+            if attemptRefused {
+                CommandBarAttemptRefusedNote(text: refusedText)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var buttonsPair: some View {
+        HStack(spacing: CommandPanelView.controlGap) {
+            cancelButton.fixedSize()
+            continueButton.fixedSize()
+        }
+        .fixedSize()
+        .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { buttonsWidth = $0 }
+    }
+
+    @ViewBuilder
+    private func focusRing(_ button: ConfirmationButton) -> some View {
+        if focus == button {
+            RoundedRectangle(cornerRadius: 10.5, style: .continuous)
+                .strokeBorder(Color.uiAccent, lineWidth: 2)
+                .padding(-4)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
     }
 
     private var cancelButton: some View {
         CommandBarTextButton(title: l10n.tr("bar.confirm.cancel"), prominent: false,
-                             key: showsEscapeKey ? "esc" : nil) {
+                             key: "esc", showsKey: showsEscapeKey) {
             onAnswer(confirmationID, false)
         }
         .accessibilityLabel(l10n.tr("bar.confirm.cancel"))
         .accessibilityHint(l10n.tr("bar.confirm.cancel_hint"))
+        .accessibilityFocused($spokenFocus, equals: .cancel)
+        .overlay(focusRing(.cancel))
     }
 
     private var continueButton: some View {
-        CommandBarTextButton(title: l10n.tr("bar.confirm.continue"), prominent: true,
-                             key: showsReturnKey ? "↩" : nil) {
+        let isDelete = answer.button == .delete
+        let reservesReturn = answer.allowsReturn && focus != .cancel
+        return CommandBarTextButton(title: l10n.tr(answer.button.localizationKey),
+                                    prominent: !isDelete,
+                                    role: isDelete ? .destructive : nil,
+                                    key: reservesReturn ? "↩" : nil,
+                                    showsKey: showsReturnKey) {
             onAnswer(confirmationID, true)
         }
-        .accessibilityLabel(l10n.tr("bar.confirm.continue"))
-        .accessibilityHint(l10n.tr("bar.confirm.continue_hint"))
+        .accessibilityLabel(l10n.tr(answer.button.localizationKey))
+        .accessibilityHint(l10n.tr(showsReturnKey ? "bar.confirm.continue_hint" : "bar.confirm.continue_hint_no_return"))
+        .accessibilityFocused($spokenFocus, equals: .approve)
+        .overlay(focusRing(.approve))
+    }
+}
+
+/// Calm neutral Stop button shown on the right side of the confirmation heading row while a task runs.
+private struct CommandBarQuietStopButton: View {
+    let action: () -> Void
+    @ObservedObject private var l10n = AppLocalization.shared
+
+    var body: some View {
+        CommandBarHoverReader { hovered in
+            Button(action: action) {
+                HStack(spacing: 4) {
+                    Image(systemName: "stop.fill").font(.system(size: 8, weight: .bold))
+                    Text(l10n.tr("bar.stop.button")).font(.system(size: 12, weight: .medium))
+                }
+                .foregroundStyle(hovered ? SettingsTheme.ink : SettingsTheme.inkSecondary)
+                .padding(.horizontal, 8)
+                .frame(height: 24)
+                .background(Capsule().fill(Color.primary.opacity(hovered ? 0.12 : 0.06)))
+                .contentShape(Capsule())
+            }
+            .buttonStyle(CommandBarPressStyle())
+        }
+        .accessibilityLabel(l10n.tr("bar.stop.a11y"))
+    }
+}
+
+/// Calm neutral minimize button shown on the right side of confirmation and Apple Speech heading rows.
+private struct CommandBarQuietMinimizeButton: View {
+    let action: () -> Void
+    @ObservedObject private var l10n = AppLocalization.shared
+
+    var body: some View {
+        CommandBarHoverReader { hovered in
+            Button(action: action) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(hovered ? SettingsTheme.ink : SettingsTheme.inkSecondary)
+                    .frame(width: 24, height: 24)
+                    .background(Circle().fill(Color.primary.opacity(hovered ? 0.12 : 0.06)))
+                    .contentShape(Circle())
+            }
+            .buttonStyle(CommandBarPressStyle())
+        }
+        .accessibilityLabel(l10n.tr("bar.minimize.a11y"))
+    }
+}
+
+/// Single labeled row with a shared label column width so values align vertically across the whole card.
+private struct CommandBarLabeledRow: View {
+    let label: String
+    let value: String
+    let labelColumnWidth: CGFloat
+    var labelSize: CGFloat = 13
+    var valueSize: CGFloat = 13
+    var valueWeight: Font.Weight = .regular
+    var valueColor: Color = SettingsTheme.ink
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: ConsentCardMetrics.columnGap) {
+            Text(verbatim: label)
+                .font(.system(size: labelSize))
+                .foregroundStyle(SettingsTheme.inkSecondary)
+                .frame(width: labelColumnWidth, alignment: .leading)
+            Text(verbatim: value)
+                .font(.system(size: valueSize, weight: valueWeight))
+                .foregroundStyle(valueColor)
+                .lineSpacing(1.5)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        // Keep label and value as separate AX children so layout checks can verify the shared value left edge.
+        .accessibilityElement(children: .contain)
+    }
+}
+
+/// Exhaustively routes every `ConsentPrompt.Role` into its visual slot so a future role cannot be silently dropped.
+private struct ConsentPromptSections {
+    var warnings: [ConsentPrompt.Item] = []
+    var fixedTarget: [ConsentPrompt.Item] = []
+    var recipients: [ConsentPrompt.Item] = []
+    var summaryFields: [ConsentPrompt.Item] = []
+    var files: [ConsentPrompt.Item] = []
+    var fileDisplays: [ConsentFileDisplay] = []
+    var commonFolder: String?
+    var pinnedFolder: String?
+    var inlineCommonFolder: String?
+    var contents: [ConsentPrompt.Item] = []
+    var otherFields: [ConsentPrompt.Item] = []
+    var notes: [ConsentPrompt.Item] = []
+    var technical: [ConsentPrompt.Item] = []
+
+    var hasMeta: Bool {
+        !warnings.isEmpty || !fixedTarget.isEmpty || pinnedFolder != nil
+    }
+
+    var startsWithFiles: Bool {
+        recipients.isEmpty && summaryFields.isEmpty && !files.isEmpty
+    }
+
+    var hasScrollableContent: Bool {
+        !recipients.isEmpty || !summaryFields.isEmpty || !files.isEmpty || !contents.isEmpty
+            || !otherFields.isEmpty || !notes.isEmpty || !technical.isEmpty
+    }
+
+    init(prompt: ConsentPrompt) {
+        var details: [ConsentPrompt.Item] = []
+        var elements: [ConsentPrompt.Item] = []
+        var conversations: [ConsentPrompt.Item] = []
+        var sites: [ConsentPrompt.Item] = []
+        var apps: [ConsentPrompt.Item] = []
+        var windows: [ConsentPrompt.Item] = []
+        var defaultButtons: [ConsentPrompt.Item] = []
+
+        for item in prompt.items {
+            switch item.role {
+            case .dialogWarning, .incompleteWarning, .conversationUnknown, .hiddenCharsWarning:
+                warnings.append(item)
+            case .detail:
+                details.append(item)
+            case .element:
+                elements.append(item)
+            case .conversation:
+                conversations.append(item)
+            case .site:
+                sites.append(item)
+            case .app:
+                apps.append(item)
+            case .window:
+                windows.append(item)
+            case .field(let kind):
+                switch kind {
+                case .recipient:
+                    recipients.append(item)
+                case .amount, .subject:
+                    summaryFields.append(item)
+                case .file:
+                    files.append(item)
+                case .content:
+                    contents.append(item)
+                case .other:
+                    if item.sublabel == ConsentGuard.defaultButtonLabel {
+                        defaultButtons.append(item)
+                    } else {
+                        otherFields.append(item)
+                    }
+                }
+            case .note:
+                notes.append(item)
+            }
+        }
+
+        fileDisplays = files.map { ConsentFileDisplay.split($0.value) }
+        commonFolder = ConsentFileDisplay.commonFolder(for: fileDisplays)
+
+        if prompt.isChatMessageSend {
+            // Known web chat message send: conversation, site, and app are the pinned target;
+            // "Shortcut return", element, window, and default-button sit in technical details at the bottom.
+            fixedTarget = conversations + sites + apps
+            technical = details + elements + windows + defaultButtons
+            inlineCommonFolder = commonFolder
+        } else if prompt.isFileDeletion {
+            // Finder deletion: title names the item(s); shared folder stays pinned above the scrolling file list;
+            // shortcut detail, app, window, and default-button sit in technical details at the bottom.
+            fixedTarget = elements + conversations + sites
+            pinnedFolder = commonFolder
+            technical = details + apps + windows + defaultButtons
+        } else {
+            // All other actions (open URL, click, delete button, pay, type, set...): action detail and target element
+            // stay pinned at the top BEFORE any page fields so they can never scroll out of view.
+            fixedTarget = details + elements + conversations + sites + apps
+            technical = windows + defaultButtons
+            inlineCommonFolder = commonFolder
+        }
+    }
+}
+
+/// Scroll wrapper for confirmation cards: grows up to `maxHeight`, adds a 12 pt bottom fade and a
+/// hairline separator below only when content overflows so the user can tell there is more to read.
+private struct CommandBarConfirmScroll<Content: View>: View {
+    let maxHeight: CGFloat
+    @ViewBuilder let content: () -> Content
+    @State private var contentHeight: CGFloat = 0
+    @State private var showTopFade = false
+    @State private var showBottomFade = false
+    private let space = "commandBarConfirmScroll"
+    private let fade: CGFloat = 12
+
+    var body: some View {
+        let overflows = contentHeight > maxHeight
+        VStack(alignment: .leading, spacing: 0) {
+            ScrollView(.vertical) {
+                content()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .onGeometryChange(for: CGFloat.self, of: { ceil($0.size.height) }) { contentHeight = $0 }
+                    .onGeometryChange(for: CommandBarFadingScroll<EmptyView>.Edges.self, of: { proxy in
+                        CommandBarFadingScroll<EmptyView>.edges(
+                            offset: proxy.frame(in: .named(space)).minY,
+                            contentHeight: proxy.size.height,
+                            maxHeight: maxHeight
+                        )
+                    }) { edges in
+                        if showTopFade != edges.top { showTopFade = edges.top }
+                        if showBottomFade != edges.bottom { showBottomFade = edges.bottom }
+                    }
+            }
+            .coordinateSpace(name: space)
+            .scrollIndicators(overflows ? .automatic : .never)
+            .scrollDisabled(!overflows)
+            .scrollBounceBehavior(.basedOnSize)
+            .frame(height: min(max(contentHeight, 1), maxHeight))
+            .mask {
+                VStack(spacing: 0) {
+                    if overflows && showTopFade {
+                        LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
+                            .frame(height: fade)
+                    }
+                    Color.black
+                    if overflows && showBottomFade {
+                        LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+                            .frame(height: fade)
+                    }
+                }
+            }
+
+            if overflows {
+                Rectangle()
+                    .fill(SettingsTheme.hairline)
+                    .frame(height: 1)
+                    .padding(.top, 4)
+            }
+        }
+    }
+}
+
+/// Scrollable structured body below the pinned warnings and target block: recipients first, summary fields
+/// and files next, then content and other fields/notes, then separate labeled technical rows (11.5 pt `inkSecondary`).
+private struct CommandBarStructuredScrollBody: View {
+    let sections: ConsentPromptSections
+    let labelColumnWidth: CGFloat
+    @ObservedObject private var l10n = AppLocalization.shared
+
+    private var hasBeforeFiles: Bool {
+        !sections.recipients.isEmpty || !sections.summaryFields.isEmpty
+    }
+
+    private var hasBeforeContent: Bool {
+        hasBeforeFiles || !sections.files.isEmpty
+    }
+
+    private var hasBeforeOther: Bool {
+        hasBeforeContent || !sections.contents.isEmpty
+    }
+
+    private var hasBeforeTechnical: Bool {
+        hasBeforeOther || !sections.otherFields.isEmpty || !sections.notes.isEmpty
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if !sections.recipients.isEmpty {
+                VStack(alignment: .leading, spacing: ConsentCardMetrics.rowGap) {
+                    ForEach(Array(sections.recipients.enumerated()), id: \.offset) { _, item in
+                        CommandBarLabeledRow(
+                            label: item.displayLabel,
+                            value: item.value,
+                            labelColumnWidth: labelColumnWidth,
+                            valueWeight: .semibold
+                        )
+                    }
+                }
+            }
+
+            summarySection(topPadding: !sections.recipients.isEmpty ? ConsentCardMetrics.rowGap : 0)
+
+            if !sections.fileDisplays.isEmpty {
+                ConsentFileListSection(
+                    files: sections.fileDisplays,
+                    inlineCommonFolder: sections.inlineCommonFolder,
+                    showsPerRowFolder: sections.commonFolder == nil,
+                    labelColumnWidth: labelColumnWidth,
+                    folderLabel: l10n.tr("risk.consent.label.folder"),
+                    filesLabel: l10n.tr(sections.fileDisplays.count == 1 ? "risk.consent.label.file" : "risk.consent.label.files")
+                )
+                .padding(.top, hasBeforeFiles ? ConsentCardMetrics.groupGap : 0)
+            }
+
+            contentSection(topPadding: hasBeforeContent ? ConsentCardMetrics.groupGap : 0)
+
+            if !sections.otherFields.isEmpty || !sections.notes.isEmpty {
+                VStack(alignment: .leading, spacing: ConsentCardMetrics.groupGap) {
+                    ForEach(Array(sections.otherFields.enumerated()), id: \.offset) { _, item in
+                        VStack(alignment: .leading, spacing: ConsentCardMetrics.rowGap) {
+                            Text(verbatim: item.displayLabel)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(SettingsTheme.inkSecondary)
+                            Text(verbatim: item.value)
+                                .font(.system(size: 13))
+                                .foregroundStyle(SettingsTheme.ink)
+                                .lineSpacing(2)
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    ForEach(Array(sections.notes.enumerated()), id: \.offset) { _, item in
+                        Text(verbatim: item.value)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(SettingsTheme.ink)
+                            .lineSpacing(2)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .padding(.top, hasBeforeOther ? ConsentCardMetrics.groupGap : 0)
+            }
+
+            if !sections.technical.isEmpty {
+                VStack(alignment: .leading, spacing: ConsentCardMetrics.rowGap) {
+                    ForEach(Array(sections.technical.enumerated()), id: \.offset) { _, item in
+                        CommandBarLabeledRow(
+                            label: item.displayLabel,
+                            value: item.value,
+                            labelColumnWidth: labelColumnWidth,
+                            labelSize: 11.5,
+                            valueSize: 11.5,
+                            valueWeight: .medium,
+                            valueColor: SettingsTheme.inkSecondary
+                        )
+                    }
+                }
+                .padding(.top, hasBeforeTechnical ? ConsentCardMetrics.groupGap : 0)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func summarySection(topPadding: CGFloat) -> some View {
+        if !sections.summaryFields.isEmpty {
+            VStack(alignment: .leading, spacing: ConsentCardMetrics.rowGap) {
+                ForEach(Array(sections.summaryFields.enumerated()), id: \.offset) { _, item in
+                    CommandBarLabeledRow(
+                        label: item.displayLabel,
+                        value: item.value,
+                        labelColumnWidth: labelColumnWidth,
+                        valueWeight: item.role == .field(.subject) ? .medium : .semibold
+                    )
+                }
+            }
+            .padding(.top, topPadding)
+        }
+    }
+
+    @ViewBuilder
+    private func contentSection(topPadding: CGFloat) -> some View {
+        if !sections.contents.isEmpty {
+            VStack(alignment: .leading, spacing: ConsentCardMetrics.groupGap) {
+                ForEach(Array(sections.contents.enumerated()), id: \.offset) { _, item in
+                    VStack(alignment: .leading, spacing: ConsentCardMetrics.rowGap) {
+                        Text(verbatim: item.displayLabel)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(SettingsTheme.inkSecondary)
+                        Text(verbatim: item.value)
+                            .font(.system(size: 14))
+                            .foregroundStyle(SettingsTheme.ink)
+                            .lineSpacing(3)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+            }
+            .padding(.top, topPadding)
+        }
+    }
+}
+
+/// Renders every file item in the confirmation card with aligned names, shared or per-row dimmed folders,
+/// middle truncation for long names, and the full path preserved in an in-window hint and for VoiceOver.
+private struct ConsentFileListSection: View {
+    let files: [ConsentFileDisplay]
+    let inlineCommonFolder: String?
+    let showsPerRowFolder: Bool
+    let labelColumnWidth: CGFloat
+    let folderLabel: String
+    let filesLabel: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if let folder = inlineCommonFolder {
+                CommandBarLabeledRow(
+                    label: folderLabel,
+                    value: folder,
+                    labelColumnWidth: labelColumnWidth,
+                    labelSize: 12.5,
+                    valueSize: 12.5,
+                    valueWeight: .regular,
+                    valueColor: SettingsTheme.inkSecondary
+                )
+                .padding(.bottom, ConsentCardMetrics.folderToListGap)
+            }
+            VStack(alignment: .leading, spacing: ConsentCardMetrics.fileRowGap) {
+                ForEach(Array(files.enumerated()), id: \.offset) { index, file in
+                    ConsentFileRowView(
+                        label: index == 0 ? filesLabel : "",
+                        display: file,
+                        labelColumnWidth: labelColumnWidth,
+                        showsFolder: showsPerRowFolder
+                    )
+                }
+            }
+        }
+    }
+}
+
+private struct ConsentFileRowView: View {
+    let label: String
+    let display: ConsentFileDisplay
+    let labelColumnWidth: CGFloat
+    let showsFolder: Bool
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: ConsentCardMetrics.columnGap) {
+            if label.isEmpty {
+                Color.clear
+                    .frame(width: labelColumnWidth, height: 1)
+                    .accessibilityHidden(true)
+            } else {
+                Text(verbatim: label)
+                    .font(.system(size: 13))
+                    .foregroundStyle(SettingsTheme.inkSecondary)
+                    .frame(width: labelColumnWidth, alignment: .leading)
+            }
+
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(verbatim: display.name)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(SettingsTheme.ink)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+                if showsFolder, let folder = display.folder {
+                    Text(verbatim: folder)
+                        .font(.system(size: 12))
+                        .foregroundStyle(SettingsTheme.inkSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .inWindowHintsDisabled(false)
+            .inWindowHint(display.fullPath, edge: .top)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(display.fullPath)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .contain)
     }
 }
 
@@ -1468,24 +2410,19 @@ private struct CommandBarAttemptRefusedNote: View {
     let text: String
 
     var body: some View {
-        HStack(alignment: .top, spacing: 7) {
-            Image(systemName: "exclamationmark.triangle.fill")
+        HStack(alignment: .top, spacing: 6) {
+            Image(systemName: "exclamationmark.circle.fill")
                 .font(.system(size: 12))
-                .foregroundStyle(Color.orange)
-                .padding(.top, 1)
+                .foregroundStyle(SettingsTheme.ink)
+                .padding(.top, 1.5)
                 .accessibilityHidden(true)
             Text(text)
                 .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(.primary)
+                .foregroundStyle(SettingsTheme.ink)
+                .lineSpacing(1.5)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.orange.opacity(0.38), lineWidth: 0.75))
-        .padding(.leading, CommandPanelView.textColumnX)
-        .padding(.trailing, CommandPanelView.sheetTextTrailing)
         .accessibilityElement(children: .combine)
     }
 }
@@ -1498,38 +2435,91 @@ private struct CommandBarAttemptRefusedNote: View {
 private struct CommandBarAppleSpeechConsentCard: View {
     let requestID: UUID
     let attemptRefused: Bool
+    let showsStop: Bool
+    let onStop: () -> Void
+    let onMinimize: () -> Void
     let onAnswer: (UUID, AppleSpeechChoice) -> Void
     @ObservedObject private var l10n = AppLocalization.shared
 
+    private var attributedBody: AttributedString {
+        let full = l10n.tr("speech.consent.body")
+        var result = AttributedString(full)
+        result.font = .system(size: 12.5, weight: .regular)
+        result.foregroundColor = SettingsTheme.inkSecondary
+        let recipient = l10n.tr("speech.consent.recipient_name")
+        if let range = result.range(of: recipient) {
+            result[range].font = .system(size: 12.5, weight: .medium)
+            result[range].foregroundColor = SettingsTheme.ink
+        }
+        return result
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            VStack(alignment: .leading, spacing: 6) {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 6) {
-                        micOffBadge.fixedSize()
-                        recipientBadge.fixedSize()
-                    }
-                    VStack(alignment: .leading, spacing: 4) {
-                        micOffBadge.fixedSize()
-                        recipientBadge.fixedSize()
-                    }
-                }
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .top, spacing: 0) {
+                Image(systemName: "questionmark.circle.fill")
+                    .font(.system(size: 16))
+                    .foregroundStyle(Color.uiNotice)
+                    .frame(width: CommandPanelView.glyphWidth)
+                    .padding(.top, 2)
+                    .padding(.leading, ConsentCardMetrics.inset)
+                    .padding(.trailing, CommandPanelView.glyphGap)
+                    .accessibilityHidden(true)
                 Text(l10n.tr("speech.consent.title"))
                     .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Text(l10n.tr("speech.consent.body"))
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(SettingsTheme.ink)
                     .lineSpacing(2)
                     .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityAddTraits(.isHeader)
+                HStack(spacing: 6) {
+                    if showsStop {
+                        CommandBarQuietStopButton(action: onStop)
+                    }
+                    CommandBarQuietMinimizeButton(action: onMinimize)
+                }
+                .fixedSize()
+                .padding(.leading, 8)
             }
-            .padding(.leading, CommandPanelView.textColumnX)
-            .padding(.trailing, CommandPanelView.sheetTextTrailing)
+            .padding(.trailing, ConsentCardMetrics.inset)
 
-            if attemptRefused {
-                CommandBarAttemptRefusedNote(text: l10n.tr("speech.consent.attempt_refused"))
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 6) {
+                    Image(systemName: "mic.slash.fill")
+                        .font(.system(size: 13))
+                        .foregroundStyle(SettingsTheme.inkSecondary)
+                        .accessibilityHidden(true)
+                    Text(l10n.tr("speech.consent.mic_off"))
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(SettingsTheme.inkSecondary)
+                }
+                .accessibilityElement(children: .combine)
+                .padding(.top, ConsentCardMetrics.titleToFirstGroup)
+
+                Text(attributedBody)
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, ConsentCardMetrics.rowGap)
+
+                ZStack(alignment: .leading) {
+                    // Invisible ghosts of both states reserve the taller height from the start.
+                    instructionText
+                        .opacity(0)
+                        .accessibilityHidden(true)
+                    CommandBarAttemptRefusedNote(text: l10n.tr("speech.consent.attempt_refused"))
+                        .opacity(0)
+                        .accessibilityHidden(true)
+                    if attemptRefused {
+                        CommandBarAttemptRefusedNote(text: l10n.tr("speech.consent.attempt_refused"))
+                    } else {
+                        instructionText
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, ConsentCardMetrics.groupGap)
             }
+            .padding(.leading, ConsentCardMetrics.textLeading)
+            .padding(.trailing, ConsentCardMetrics.inset)
 
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: CommandPanelView.controlGap) {
@@ -1549,40 +2539,33 @@ private struct CommandBarAppleSpeechConsentCard: View {
                         allowButton.fixedSize()
                     }
                 }
+                VStack(alignment: .trailing, spacing: CommandPanelView.controlGap) {
+                    HStack(spacing: 0) { Spacer(minLength: 0); localOnlyButton.fixedSize() }
+                    HStack(spacing: 0) { Spacer(minLength: 0); typeButton.fixedSize() }
+                    HStack(spacing: 0) { Spacer(minLength: 0); allowButton.fixedSize() }
+                }
             }
-            .padding(.top, 2)
-            .padding(.leading, CommandPanelView.textColumnX)
-            .padding(.trailing, CommandPanelView.buttonRowTrailing)
+            .padding(.top, ConsentCardMetrics.scopeToButtonsGap)
+            .padding(.leading, ConsentCardMetrics.inset)
+            .padding(.trailing, ConsentCardMetrics.inset)
         }
-        .padding(.bottom, CommandPanelView.sheetBottom)
+        .padding(.top, ConsentCardMetrics.inset)
+        .padding(.bottom, ConsentCardMetrics.inset)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(l10n.tr("speech.consent.title"))
-    }
-
-    private var micOffBadge: some View {
-        HStack(spacing: 4) {
-            Image(systemName: "mic.slash.fill")
-                .font(.system(size: 10, weight: .semibold))
-                .accessibilityHidden(true)
-            Text(l10n.tr("speech.consent.mic_off"))
-                .font(.system(size: 11, weight: .semibold))
+        .onChange(of: attemptRefused) { _, refused in
+            if refused {
+                AccessibilityNotification.Announcement(l10n.tr("speech.consent.attempt_refused")).post()
+            }
         }
-        .foregroundStyle(Color.orange)
-        .padding(.horizontal, 7)
-        .padding(.vertical, 3)
-        .background(Color.orange.opacity(0.15), in: Capsule())
-        .overlay(Capsule().strokeBorder(Color.orange.opacity(0.35), lineWidth: 0.6))
-        .accessibilityElement(children: .combine)
     }
 
-    private var recipientBadge: some View {
-        Text(l10n.tr("speech.consent.recipient_badge"))
-            .font(.system(size: 11, weight: .semibold))
-            .foregroundStyle(Color.uiNotice)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 3)
-            .background(Color.uiNotice.opacity(0.15), in: Capsule())
-            .overlay(Capsule().strokeBorder(Color.uiNotice.opacity(0.35), lineWidth: 0.6))
+    private var instructionText: some View {
+        Text(l10n.tr("speech.consent.instruction"))
+            .font(.system(size: 11.5))
+            .foregroundStyle(SettingsTheme.inkSecondary)
+            .lineSpacing(1.5)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     private var localOnlyButton: some View {
@@ -1770,7 +2753,9 @@ struct CommandPanelTextField: NSViewRepresentable {
 
     func updateNSView(_ field: NSTextField, context: Context) {
         context.coordinator.parent = self
-        if field.stringValue != text { field.stringValue = text }
+        // Reading `stringValue` ends an input method's composition, so a field being composed in is left alone.
+        let isComposing = (field.currentEditor() as? NSTextView)?.hasMarkedText() == true
+        if !isComposing, field.stringValue != text { field.stringValue = text }
         field.setAccessibilityLabel(L10n.tr("bar.textfield.a11y"))
         applyPlaceholder(to: field, coordinator: context.coordinator)
     }

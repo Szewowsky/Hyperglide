@@ -17,6 +17,7 @@ final class VoiceModelStore: ObservableObject {
 
     private let root: URL
     private let loader: Loader?
+    private let downloader: Downloader?
     private let isDownloaded: @Sendable (_ kind: VoiceAccuracy, _ root: URL) -> Bool
     private let perf: PerfTrace
     private var loadedEngines: [VoiceAccuracy: Engine] = [:]
@@ -30,11 +31,13 @@ final class VoiceModelStore: ObservableObject {
 
     typealias Decoder = @Sendable (_ samples: [Float], _ language: String) async -> ModelTranscriptOutcome
     typealias Loader = @Sendable (_ kind: VoiceAccuracy, _ root: URL) async throws -> Decoder
+    typealias Downloader = @Sendable (_ kind: VoiceAccuracy, _ root: URL, _ progress: @escaping @Sendable (Double) -> Void) async throws -> Void
     typealias MemoryPressureObserver = @MainActor (_ handler: @escaping @MainActor () -> Void) -> (() -> Void)
 
     /// - Parameters:
     ///   - decoder: Stands in for a loaded model (tests).
     ///   - loader: Substitutes model loading without touching disk or Core ML (tests).
+    ///   - downloader: Substitutes model download without touching the network or disk (tests).
     ///   - isDownloaded: Overrides on-disk installation checks (tests).
     ///   - perf: Latency trace recorder (tests).
     ///   - observeMemoryPressure: Registers a system memory-pressure listener when `memoryPressureObserver` is nil.
@@ -43,6 +46,7 @@ final class VoiceModelStore: ObservableObject {
          root: URL = VoiceModelStore.modelsRoot,
          decoder: Decoder? = nil,
          loader: Loader? = nil,
+         downloader: Downloader? = nil,
          isDownloaded: (@Sendable (_ kind: VoiceAccuracy, _ root: URL) -> Bool)? = nil,
          perf: PerfTrace = .shared,
          observeMemoryPressure: Bool = true,
@@ -50,6 +54,7 @@ final class VoiceModelStore: ObservableObject {
         self.selection = selection
         self.root = root
         self.loader = loader
+        self.downloader = downloader
         self.isDownloaded = isDownloaded ?? { Self.downloaded($0, root: $1) }
         self.perf = perf
         if let decoder {
@@ -214,6 +219,7 @@ final class VoiceModelStore: ObservableObject {
         // A cancelled Core ML compilation can continue for a while. Never launch two in parallel.
         let previous = preparation
         let loader = self.loader
+        let downloader = self.downloader
         preparation = Task { [weak self] in
             await previous?.value
             guard let self, self.ticket == token else { return }
@@ -222,12 +228,17 @@ final class VoiceModelStore: ObservableObject {
             }
             do {
                 if !installed {
-                    try await Self.downloadIfNeeded(kind, root: self.root) { [weak self] fraction in
+                    let progressHandler: @Sendable (Double) -> Void = { [weak self] fraction in
                         Task { @MainActor in
                             guard let self, self.ticket == token, case .downloading(let current) = self.state,
                                   fraction.isFinite, Int(fraction * 100) > Int(current * 100) else { return }
                             self.state = .downloading(fraction)
                         }
+                    }
+                    if let downloader {
+                        try await downloader(kind, self.root, progressHandler)
+                    } else {
+                        try await Self.downloadIfNeeded(kind, root: self.root, progress: progressHandler)
                     }
                 }
                 try Task.checkCancellation()

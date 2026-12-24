@@ -36,6 +36,16 @@ final class CommandPanelController: PanelPresenting {
     /// The panel is fading out; it is ordered out when the fade ends unless shown again.
     private var isHiding = false
     private var presentationGeneration = 0
+    /// Suppresses intermediate `model.$surface` capture changes while a transition enforces strict ordering.
+    private var isTransitioningCaptureContent = false
+    /// Invalidates deferred `.none -> .readOnly` reveals if content, visibility, or consent changes before commit.
+    private var captureRevealGeneration = 0
+    /// Cancellation handle for the currently scheduled `.none -> .readOnly` reveal, if any.
+    private var pendingCaptureRevealCancel: (() -> Void)?
+    /// When a decision card last went away (`uptime`): its rows may still be fading in a bar hidden and shown right after.
+    private var decisionClearedUptime: TimeInterval?
+    /// Tracks active IME marked-text composition in the field editor so B2 hides before marked text draws.
+    private var isComposingFieldText = false
     /// The user is dragging the bar (a synchronous drag loop): layout waits so the bar isn't yanked back.
     private var isDragging = false
 
@@ -89,6 +99,16 @@ final class CommandPanelController: PanelPresenting {
     var onConversationCleared: () -> Void = {}
     /// The bar appeared, went away or changed its place or size.
     var onBarChanged: () -> Void = {}
+    /// A task or local command stopped because a macOS permission is missing or an app refused control.
+    var onMissingPermission: ((_ requirement: PermissionRequirement, _ instruction: String?) -> Void)?
+    /// User clicked the primary button ("Turn on", "Open System Settings", or "Reopen") on the bar's notice.
+    var onPermissionPrimaryAction: ((CommandBarPermissionNotice) -> Void)?
+    /// User clicked the secondary button (e.g. "Turn on" alongside "Reopen") on the bar's notice.
+    var onPermissionSecondaryAction: ((CommandBarPermissionNotice) -> Void)?
+    /// User clicked "Not now" on the bar's missing-permission notice.
+    var onPermissionNotNow: ((PermissionRequirement) -> Void)?
+    /// Live permission lookup used once on bar show and keyboard focus to clear stale notices (no timers).
+    var isPermissionGranted: ((PermissionKind) -> Bool)?
     /// The event that pressed a decision control (action confirmation or Apple Speech consent). Tests replace it.
     var currentInputEvent: @MainActor () -> NSEvent? = { NSApp?.currentEvent }
     var isVoiceOverRunning: @MainActor () -> Bool = { NSWorkspace.shared.isVoiceOverEnabled }
@@ -104,6 +124,24 @@ final class CommandPanelController: PanelPresenting {
     /// Sleeps for the confirmation timeout; tests replace this to trigger expiry deterministically without waiting.
     var sleepForConfirmationTimeout: @MainActor (TimeInterval) async throws -> Void = { seconds in
         try await Task.sleep(for: .seconds(seconds))
+    }
+    /// Fixed delay before a `.none -> .readOnly` reveal on a visible window or decision card, counted from the
+    /// last content change. Must exceed every content/panel transition so old rows cannot leak into capture:
+    /// `CommandPanelView` surface spring (`response: 0.34`, `dampingFraction: 0.9`, settles in ~0.7-0.85 s),
+    /// `CommandBarTiming.shrinkDelay` (`0.36` s), `snapToAnchor` (`0.28` s), `HybridCommandBar` and
+    /// `CommandBarHeadline` (`0.18` s), and panel show/hide fades (`0.12`-`0.14` s), plus scheduling slack.
+    static let captureRevealDelay: TimeInterval = 1.0
+    /// Schedules a deferred `.none -> .readOnly` reveal after `delay` seconds and returns a cancellation handle.
+    /// Tests replace this to verify the real deferred path deterministically without waiting.
+    var scheduleCaptureReveal: @MainActor (TimeInterval, @escaping @MainActor () -> Void) -> () -> Void = { delay, action in
+        let task = Task { @MainActor in
+            // In steps, each counted once the previous one has run: old rows don't fade while the main thread stands still.
+            for _ in 0..<5 {
+                do { try await Task.sleep(for: .seconds(delay / 5)) } catch { return }
+            }
+            action()
+        }
+        return { task.cancel() }
     }
     /// How long the panel stays click-through after the agent's pointer arrives under it.
     static let clickThroughSlack: TimeInterval = 0.6
@@ -194,14 +232,21 @@ final class CommandPanelController: PanelPresenting {
             self.model.historyExpanded = false
             self.model.showsEffortDial = false
             self.model.hybridBar = enabled
-            self.applyCaptureVisibility(allowed: self.studioMode.showCommandBarInCapture)
+            self.applyCaptureVisibility(contentChanged: true)
             self.scheduleLayout()
         }.store(in: &subscriptions)
 
         resolvedStudio.$showCommandBarInCapture
             .removeDuplicates()
             .sink { [weak self] allowed in
-                self?.applyCaptureVisibility(allowed: allowed)
+                self?.applyCaptureVisibility(barAllowed: allowed)
+            }
+            .store(in: &subscriptions)
+
+        resolvedStudio.$showConfirmationInCapture
+            .removeDuplicates()
+            .sink { [weak self] allowed in
+                self?.applyCaptureVisibility(confirmationAllowed: allowed)
             }
             .store(in: &subscriptions)
 
@@ -260,8 +305,40 @@ final class CommandPanelController: PanelPresenting {
             .removeDuplicates()
             .sink { [weak self] surface in
                 guard let self else { return }
-                self.applyCaptureVisibility(allowed: self.studioMode.showCommandBarInCapture, surface: surface)
+                if !self.isTransitioningCaptureContent {
+                    self.applyCaptureVisibility(surface: surface, contentChanged: true)
+                }
                 self.scheduleLayout()
+            }
+            .store(in: &subscriptions)
+
+        // Private bar content shown on the action confirmation card (draft, listening, live transcript)
+        // must hide the window immediately when bar capture is off, and re-enter the reveal gate once cleared.
+        model.$input
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] input in
+                guard let self, !self.isTransitioningCaptureContent else { return }
+                self.applyCaptureVisibility(input: input, contentChanged: self.isDecisionVisible() && input.isEmpty)
+            }
+            .store(in: &subscriptions)
+
+        model.$isListening
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] listening in
+                guard let self, !self.isTransitioningCaptureContent else { return }
+                self.applyCaptureVisibility(isListening: listening, contentChanged: self.isDecisionVisible() && !listening)
+            }
+            .store(in: &subscriptions)
+
+        model.$liveTranscript
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] transcript in
+                guard let self, !self.isTransitioningCaptureContent else { return }
+                let cleared = transcript?.isEmpty ?? true
+                self.applyCaptureVisibility(liveTranscript: .some(transcript), contentChanged: self.isDecisionVisible() && cleared)
             }
             .store(in: &subscriptions)
 
@@ -306,35 +383,188 @@ final class CommandPanelController: PanelPresenting {
 
     var panelSharingTypeForTesting: NSWindow.SharingType { panel.sharingType }
 
+    var onPanelSharingTypeChangeForTesting: ((NSWindow.SharingType) -> Void)? {
+        get { panel.onSharingTypeChanged }
+        set { panel.onSharingTypeChanged = newValue }
+    }
+
     func setPresentationMode(_ active: Bool) {
-        applyCaptureVisibility(allowed: studioMode.showCommandBarInCapture, studioActive: active || studioMode.isActive)
+        applyCaptureVisibility(studioActive: active || studioMode.isActive)
     }
 
-    /// Decision cards (action confirmation, Apple Speech consent) are never exposed in capture,
-    /// even when the user enabled capturing the command bar for a stream or recording.
-    private func hidesPanelFromCaptureForDecision(surface: CommandBarSurface? = nil) -> Bool {
-        hasPendingConfirmation || model.confirmation != nil || (surface ?? model.surface) == .confirming
+    private func isDecisionVisible(surface: CommandBarSurface? = nil) -> Bool {
+        hasPendingConfirmation || model.confirmation != nil || model.appleSpeechRequestID != nil || (surface ?? model.surface) == .confirming
     }
 
-    private func applyCaptureVisibility(allowed: Bool, studioActive: Bool? = nil, surface: CommandBarSurface? = nil) {
-        let target: NSWindow.SharingType = (allowed && !hidesPanelFromCaptureForDecision(surface: surface)) ? .readOnly : .none
-        if panel.sharingType != target {
-            panel.sharingType = target
+    /// True while the action confirmation card's steer row holds or is receiving private bar text
+    /// (draft, live listening, live transcript, or uncommitted IME marked text).
+    private func hasPrivateBarContentOnConfirmation(input: String? = nil,
+                                                    isListening: Bool? = nil,
+                                                    liveTranscript: String?? = nil,
+                                                    isComposingText: Bool? = nil) -> Bool {
+        let currentInput = input ?? model.input
+        let listening = isListening ?? model.isListening
+        let transcript = liveTranscript ?? model.liveTranscript
+        let composing = isComposingText ?? (isComposingFieldText || panel.isComposingText)
+        return !currentInput.isEmpty || listening || !(transcript?.isEmpty ?? true) || composing
+    }
+
+    private func targetSharingType(forDecision decision: Bool,
+                                   isAppleSpeech: Bool? = nil,
+                                   barAllowed: Bool? = nil,
+                                   confirmationAllowed: Bool? = nil,
+                                   input: String? = nil,
+                                   isListening: Bool? = nil,
+                                   liveTranscript: String?? = nil,
+                                   isComposingText: Bool? = nil) -> NSWindow.SharingType {
+        let effectiveBarAllowed = barAllowed ?? studioMode.showCommandBarInCapture
+        let effectiveConfirmationAllowed = confirmationAllowed ?? studioMode.showConfirmationInCapture
+        if decision {
+            guard effectiveConfirmationAllowed else { return .none }
+            let appleSpeech = isAppleSpeech ?? (model.appleSpeechRequestID != nil)
+            if !appleSpeech,
+               !effectiveBarAllowed,
+               hasPrivateBarContentOnConfirmation(input: input,
+                                                  isListening: isListening,
+                                                  liveTranscript: liveTranscript,
+                                                  isComposingText: isComposingText) {
+                return .none
+            }
+            return .readOnly
         }
-        updateConfirmationCaptureIndicator(allowed: allowed, studioActive: studioActive)
+        return effectiveBarAllowed ? .readOnly : .none
     }
 
-    private func updateConfirmationCaptureIndicator(allowed: Bool? = nil, studioActive: Bool? = nil) {
-        let effectiveAllowed = allowed ?? studioMode.showCommandBarInCapture
+    private func cancelPendingCaptureReveal() {
+        captureRevealGeneration += 1
+        pendingCaptureRevealCancel?()
+        pendingCaptureRevealCancel = nil
+    }
+
+    /// Hides the panel from capture immediately and cancels any pending reveal. Always called before
+    /// content changes whenever either the outgoing or incoming surface is excluded from capture.
+    private func hidePanelFromCaptureImmediately() {
+        cancelPendingCaptureReveal()
+        if panel.sharingType != .none {
+            panel.sharingType = .none
+        }
+    }
+
+    /// Single gate for every capture-visibility change.
+    /// - Going to `.none` is always immediate.
+    /// - Going `.none -> .readOnly` is immediate only for a regular bar whose window is off screen, unless a
+    ///   decision card has just gone: the bar can be shown again before its rows are gone.
+    /// - For a visible window or any decision card (confirmation or Apple Speech), `.none -> .readOnly`
+    ///   waits `captureRevealDelay` from the last content change, then runs layout/display/flush and
+    ///   re-checks current consents and state. Waiting reduces the risk of exposing old animated frames
+    ///   on macOS (best effort; capture behavior remains under macOS and recorder control).
+    private func applyCaptureVisibility(barAllowed: Bool? = nil,
+                                        confirmationAllowed: Bool? = nil,
+                                        studioActive: Bool? = nil,
+                                        surface: CommandBarSurface? = nil,
+                                        input: String? = nil,
+                                        isListening: Bool? = nil,
+                                        liveTranscript: String?? = nil,
+                                        isComposingText: Bool? = nil,
+                                        contentChanged: Bool = false) {
+        let decision = isDecisionVisible(surface: surface)
+        let target = targetSharingType(forDecision: decision,
+                                       barAllowed: barAllowed,
+                                       confirmationAllowed: confirmationAllowed,
+                                       input: input,
+                                       isListening: isListening,
+                                       liveTranscript: liveTranscript,
+                                       isComposingText: isComposingText)
+        if target == .none {
+            hidePanelFromCaptureImmediately()
+        } else if isHiding {
+            // Keep `.none` through the fade-out animation until `orderOut` finishes; never schedule mid-fade.
+            cancelPendingCaptureReveal()
+        } else if panel.sharingType == .readOnly {
+            cancelPendingCaptureReveal()
+        } else if !panel.isVisible && !decision && !isDecisionFading {
+            cancelPendingCaptureReveal()
+            panel.sharingType = .readOnly
+        } else if contentChanged || pendingCaptureRevealCancel == nil {
+            scheduleDeferredCaptureReveal()
+        }
+        updateConfirmationCaptureIndicator(barAllowed: barAllowed,
+                                           confirmationAllowed: confirmationAllowed,
+                                           studioActive: studioActive,
+                                           input: input,
+                                           isListening: isListening,
+                                           liveTranscript: liveTranscript,
+                                           isComposingText: isComposingText)
+    }
+
+    private var isDecisionFading: Bool {
+        guard let decisionClearedUptime else { return false }
+        return uptime() - decisionClearedUptime < Self.captureRevealDelay
+    }
+
+    private func scheduleDeferredCaptureReveal() {
+        cancelPendingCaptureReveal()
+        let generation = captureRevealGeneration
+        pendingCaptureRevealCancel = scheduleCaptureReveal(Self.captureRevealDelay) { [weak self] in
+            guard let self, self.captureRevealGeneration == generation else { return }
+            self.pendingCaptureRevealCancel = nil
+            self.commitDeferredCaptureReveal(generation: generation)
+        }
+    }
+
+    private func commitDeferredCaptureReveal(generation: Int) {
+        guard !isHiding else { return }
+        panel.contentView?.layoutSubtreeIfNeeded()
+        panel.displayIfNeeded()
+        CATransaction.flush()
+        guard captureRevealGeneration == generation, !isHiding else { return }
+        let target = targetSharingType(forDecision: isDecisionVisible())
+        if target == .readOnly {
+            if panel.sharingType != .readOnly {
+                panel.sharingType = .readOnly
+            }
+        } else {
+            hidePanelFromCaptureImmediately()
+        }
+        updateConfirmationCaptureIndicator()
+    }
+
+    private func handleMarkedTextChanged(_ composing: Bool) {
+        guard isComposingFieldText != composing else { return }
+        isComposingFieldText = composing
+        applyCaptureVisibility(isComposingText: composing, contentChanged: isDecisionVisible() && !composing)
+    }
+
+    private func updateConfirmationCaptureIndicator(barAllowed: Bool? = nil,
+                                                    confirmationAllowed: Bool? = nil,
+                                                    studioActive: Bool? = nil,
+                                                    input: String? = nil,
+                                                    isListening: Bool? = nil,
+                                                    liveTranscript: String?? = nil,
+                                                    isComposingText: Bool? = nil) {
+        let effectiveBarAllowed = barAllowed ?? studioMode.showCommandBarInCapture
+        let effectiveConfirmationAllowed = confirmationAllowed ?? studioMode.showConfirmationInCapture
         let effectiveActive = studioActive ?? studioMode.isActive
-        let showsPrivate = (confirmContinuation != nil || confirmToken != nil) && (effectiveActive || effectiveAllowed)
+        let hasConfirmation = confirmContinuation != nil || confirmToken != nil
+        let target = targetSharingType(forDecision: true,
+                                       isAppleSpeech: false,
+                                       barAllowed: effectiveBarAllowed,
+                                       confirmationAllowed: effectiveConfirmationAllowed,
+                                       input: input,
+                                       isListening: isListening,
+                                       liveTranscript: liveTranscript,
+                                       isComposingText: isComposingText)
+        let isHiddenTarget = target == .none
+        let showsPrivate = hasConfirmation
+            && isHiddenTarget
+            && (effectiveActive || effectiveBarAllowed || effectiveConfirmationAllowed)
         if model.confirmationPrivateInCapture != showsPrivate {
             model.confirmationPrivateInCapture = showsPrivate
         }
     }
 
     private func configurePanel() {
-        applyCaptureVisibility(allowed: studioMode.showCommandBarInCapture)
+        applyCaptureVisibility()
         panel.becomesKeyOnlyIfNeeded = false
         panel.hidesOnDeactivate = false
         panel.level = .statusBar
@@ -363,10 +593,17 @@ final class CommandPanelController: PanelPresenting {
 
         panel.onEscape = { [weak self] in self?.handleEscape() }
         panel.onReturn = { [weak self] in self?.handleReturn() }
+        panel.onConfirmationEvent = { [weak self] in self?.handleConfirmationEvent($0) ?? false }
         panel.onClickWithoutKeyboard = { [weak self] in self?.willTakeKeyboard() }
         panel.onToggleVoice = { [weak self] in self?.toggleVoiceFromKeyboard() }
         panel.onNewConversation = { [weak self] in self?.requestNewConversation() }
         panel.onSettings = { [weak self] in self?.model.onSettings() }
+        panel.onWillInsertFieldText = { [weak self] in
+            self?.applyCaptureVisibility(input: " ")
+        }
+        panel.onMarkedTextChanged = { [weak self] composing in
+            self?.handleMarkedTextChanged(composing)
+        }
     }
 
     private func wireModel() {
@@ -423,6 +660,9 @@ final class CommandPanelController: PanelPresenting {
             self?.answerConfirmation(id, approved: approved)
         }
         model.onAppleSpeechAnswer = { [weak self] id, choice in self?.answerAppleSpeechConsent(id, choice: choice) }
+        model.onPermissionPrimaryAction = { [weak self] notice in self?.onPermissionPrimaryAction?(notice) }
+        model.onPermissionSecondaryAction = { [weak self] notice in self?.onPermissionSecondaryAction?(notice) }
+        model.onPermissionNotNow = { [weak self] requirement in self?.onPermissionNotNow?(requirement) }
         model.onContentHeightChange = { [weak self] height in self?.contentHeightChanged(height) }
         model.onReplyWritingEnded = { [weak self] in self?.flushPendingShadowIfNeeded() }
         // The X only hides the bar: a running task keeps going.
@@ -484,11 +724,19 @@ final class CommandPanelController: PanelPresenting {
     var hasPendingAppleSpeechConsent: Bool { model.appleSpeechRequestID != nil }
 
     func show() {
+        showPanel(checkPermissionNotice: true)
+    }
+
+    private func showPanel(checkPermissionNotice: Bool) {
+        if checkPermissionNotice {
+            clearPermissionNoticeIfNowGranted()
+        }
         if isVisible { return }
         presentationGeneration += 1
         refreshModelSections()
         let wasOnScreen = panel.isVisible
         isHiding = false
+        applyCaptureVisibility()
         // Shown again mid-fade: the key state was frozen for the fade.
         if !isSnapshotMode, model.panelIsKey != panel.isKeyWindow { model.panelIsKey = panel.isKeyWindow }
         if !wasOnScreen {
@@ -528,6 +776,13 @@ final class CommandPanelController: PanelPresenting {
         model.historyExpanded = false
         model.showsEffortDial = false
         clearNewThreadNotice()
+        // If fading out, mark `isHiding` before clearing any decision card so the reveal gate keeps `.none`
+        // through the fade-out animation until `orderOut` completes.
+        let willFadeOut = panel.isVisible && !isHiding
+        if willFadeOut {
+            isHiding = true
+            cancelPendingCaptureReveal()
+        }
         resolveConfirmation(false, restoreFocus: false)
         cancelAppleSpeechConsent()
         // Hiding ends listening and a clip being recorded; a clip already sent keeps going and its
@@ -535,8 +790,10 @@ final class CommandPanelController: PanelPresenting {
         if model.isListening || model.clipStatus?.isCapturing == true {
             delegate?.panelCancelledVoice()
         }
-        guard panel.isVisible, !isHiding else { return }
-        isHiding = true
+        guard willFadeOut else {
+            if !panel.isVisible { applyCaptureVisibility() }
+            return
+        }
         defer { onBarChanged() }
         if isSnapshotMode {
             model.panelIsKey = false
@@ -566,6 +823,7 @@ final class CommandPanelController: PanelPresenting {
                 guard let self, self.presentationGeneration == generation else { return }
                 self.isHiding = false
                 self.panel.orderOut(nil)
+                self.applyCaptureVisibility()
                 self.panel.alphaValue = 1
                 self.model.presentScale = 1
                 if self.model.panelIsKey { self.model.panelIsKey = false }
@@ -586,8 +844,9 @@ final class CommandPanelController: PanelPresenting {
     private var isKey: Bool { isSnapshotMode ? model.panelIsKey : panel.isKeyWindow }
 
     func focusInput() {
+        clearPermissionNoticeIfNowGranted()
         if !isKey { willTakeKeyboard() }
-        show()
+        showPanel(checkPermissionNotice: false)
         // The user opened it: it no longer hides by itself when Finished collapses.
         model.autoShown = false
         if isSnapshotMode {
@@ -627,8 +886,11 @@ final class CommandPanelController: PanelPresenting {
     private func keyboardMoved() {
         if !panel.isKeyWindow {
             lostKeyboard()
-        } else if !toldAboutKeyboard {
-            willTakeKeyboard()
+        } else {
+            clearPermissionNoticeIfNowGranted()
+            if !toldAboutKeyboard {
+                willTakeKeyboard()
+            }
         }
     }
 
@@ -636,6 +898,7 @@ final class CommandPanelController: PanelPresenting {
     @discardableResult
     private func focusField() -> Bool {
         guard let field = model.textField, field.window === panel, panel.isVisible else { return false }
+        if model.confirmationFocus != nil { model.confirmationFocus = nil }
         if panel.firstResponder !== field.currentEditor() {
             panel.makeFirstResponder(field)
         }
@@ -781,6 +1044,51 @@ final class CommandPanelController: PanelPresenting {
         if changed { scheduleLayout() }
     }
 
+    /// Shows the one-sentence missing-permission notice in the bar, preserving the stopped command in the input field.
+    func showPermissionNotice(_ notice: CommandBarPermissionNotice, preserveInstruction instruction: String?) {
+        clearNewThreadNotice()
+        collapseTask?.cancel()
+        collapseTask = nil
+        model.outcome = nil
+        model.errorDismissed = true
+        if let instruction {
+            preserveDraftIfEmpty(instruction)
+        }
+        model.permissionNotice = notice
+        showPanel(checkPermissionNotice: false)
+        scheduleLayout()
+    }
+
+    /// Single-shot check (zero timers) called on bar show and keyboard focus: clears a stale notice when
+    /// macOS now reports the permission granted. Never clears per-app denial on 27.3+ because overall
+    /// `AXIsProcessTrusted()` proves nothing about a specific app's scope.
+    func clearPermissionNoticeIfNowGranted() {
+        guard let notice = model.permissionNotice, let isPermissionGranted else { return }
+        if case .accessibility(let appName) = notice.requirement,
+           let appName, !appName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return
+        }
+        if isPermissionGranted(notice.kind) {
+            clearPermissionNotice()
+        }
+    }
+
+    func clearPermissionNotice() {
+        guard model.permissionNotice != nil else { return }
+        model.permissionNotice = nil
+        scheduleLayout()
+    }
+
+    func clearPermissionNotice(ifMatching kind: PermissionKind) {
+        guard model.permissionNotice?.kind == kind else { return }
+        model.permissionNotice = nil
+        scheduleLayout()
+    }
+
+    func agentMissingPermission(_ requirement: PermissionRequirement, instruction: String?) {
+        onMissingPermission?(requirement, instruction)
+    }
+
     func preserveDraftIfEmpty(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -870,6 +1178,7 @@ final class CommandPanelController: PanelPresenting {
     private func showResult(_ text: String, outcome: CommandBarOutcome, autoShown: Bool) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !model.phase.isBusy else { return }
+        if model.permissionNotice != nil { model.permissionNotice = nil }
         if model.clipStatus != nil { model.clipStatus = nil }
         clearSettlingTranscript()
         model.append(.agent, trimmed, source: outcome)
@@ -974,12 +1283,31 @@ final class CommandPanelController: PanelPresenting {
     }
 
     func agentConfirm(_ question: String) async -> Bool {
+        await agentConfirm(question, answer: .plain, prompt: nil, source: .app)
+    }
+
+    func agentConfirm(_ question: String, answer: ConsentAnswer) async -> Bool {
+        await agentConfirm(question, answer: answer, prompt: nil, source: .app)
+    }
+
+    func agentConfirm(_ question: String, answer: ConsentAnswer, prompt: ConsentPrompt?) async -> Bool {
+        await agentConfirm(question, answer: answer, prompt: prompt, source: .app)
+    }
+
+    func agentConfirm(_ question: String, answer: ConsentAnswer, prompt: ConsentPrompt?, source: ConsentSource) async -> Bool {
         if Task.isCancelled { return false }
+        // Hide BEFORE clearing a previous card or showing a new question whenever either surface is excluded.
+        let decisionTarget = targetSharingType(forDecision: true, isAppleSpeech: false)
+        let barTarget = targetSharingType(forDecision: false)
+        if decisionTarget == .none || barTarget == .none {
+            hidePanelFromCaptureImmediately()
+        }
         // A newer confirmation supersedes (declines) any pending one and inherits its focus state.
         let wasKey = confirmContinuation != nil ? wasKeyBeforeConfirm : (isVisible && isKey)
-        resolveConfirmation(false, restoreFocus: false)
+        isTransitioningCaptureContent = true
+        resolveConfirmation(false, restoreFocus: false, forReplacement: true)
         // One card at a time: the question replaces the Apple Speech card (withdrawn, nothing saved).
-        cancelAppleSpeechConsent()
+        cancelAppleSpeechConsent(forReplacement: true)
         let token = UUID()
         let shownAt = uptime()
         confirmToken = token
@@ -987,9 +1315,16 @@ final class CommandPanelController: PanelPresenting {
         confirmShownUptime = shownAt
         model.confirmationID = token
         if model.confirmationAttemptRefused { model.confirmationAttemptRefused = false }
-        model.confirmation = question
-        // Hide from screen recording / streaming BEFORE showing the decision card on screen.
-        applyCaptureVisibility(allowed: studioMode.showCommandBarInCapture)
+        model.confirmationAnswer = answer
+        model.confirmationPrompt = prompt
+        model.confirmationSource = source
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            model.confirmation = question
+        }
+        isTransitioningCaptureContent = false
+        applyCaptureVisibility(contentChanged: true)
         // Never grab the keyboard to ask: keys the user meant for another app (a Return included)
         // would land on the card. It is answered with a deliberate click/Space, or a fresh Return / Escape
         // once the user has focused the panel themselves.
@@ -1077,6 +1412,7 @@ final class CommandPanelController: PanelPresenting {
 
     func agentTaskStarted(_ instruction: String) {
         clearNewThreadNotice()
+        if model.permissionNotice != nil { model.permissionNotice = nil }
         if !model.phase.isBusy { model.taskDragged = false }
         model.historyExpanded = false
         model.showsEffortDial = false
@@ -1156,6 +1492,11 @@ final class CommandPanelController: PanelPresenting {
                 resignKeyFocus()
                 return
             }
+            // On Cancel, Return can only mean Cancel.
+            if model.confirmationFocus == .cancel, model.input.isEmpty {
+                resolveConfirmation(false)
+                return
+            }
             // Only an empty field approves (whitespace is just cleared).
             guard model.input.isEmpty else {
                 model.input = ""
@@ -1167,7 +1508,8 @@ final class CommandPanelController: PanelPresenting {
                 if let token = confirmToken { expireConfirmation(id: token) } else { resolveConfirmation(false) }
                 return
             }
-            guard isVisible,
+            guard model.confirmationAnswer.allowsReturn,
+                  isVisible,
                   isKey,
                   model.surface == .confirming,
                   model.appleSpeechRequestID == nil,
@@ -1204,6 +1546,7 @@ final class CommandPanelController: PanelPresenting {
         // A steer joins the conversation right away (the agent reads it at its next step).
         if model.phase.isBusy { model.append(.user, text, isSteer: true) }
         model.errorDismissed = true
+        if model.permissionNotice != nil { model.permissionNotice = nil }
         delegate?.panelSubmitted(text)
         // The agent acts in the user's app next (a steer included): hand the keyboard back unless AI setup opened.
         if skipNextReturnResign {
@@ -1273,6 +1616,8 @@ final class CommandPanelController: PanelPresenting {
         }
         if result.clearInput {
             model.input = ""
+        } else if model.permissionNotice != nil {
+            clearPermissionNotice()
         } else if result.dismissError {
             model.errorDismissed = true
         } else if result.hide {
@@ -1303,6 +1648,40 @@ final class CommandPanelController: PanelPresenting {
         guard model.isListening || !hasPendingConfirmation else { return }
         show()
         toggleVoiceFromKeyboard()
+    }
+
+    /// Tab, Space, Return and Escape for the card's two buttons, from an empty field on. Any other event goes its usual way.
+    private func handleConfirmationEvent(_ event: NSEvent) -> Bool {
+        guard confirmContinuation != nil, let id = confirmToken, isKey, model.surface == .confirming else { return false }
+        if event.type == .leftMouseDown, model.confirmationFocus != nil { model.confirmationFocus = nil }
+        guard event.type == .keyDown, model.input.isEmpty, !panel.isComposingText,
+              event.modifierFlags.isDisjoint(with: [.command, .control, .option]) else { return false }
+        if event.keyCode == 48 {
+            moveConfirmationFocus(back: event.modifierFlags.contains(.shift))
+            return true
+        }
+        guard let button = model.confirmationFocus else { return false }
+        switch event.keyCode {
+        case 49: answerConfirmation(id, approved: button == .approve)
+        case 36, 76: handleReturn()
+        case 53: handleEscape()
+        default: return false
+        }
+        return true
+    }
+
+    /// The field, Cancel, the approving button, and around again.
+    private func moveConfirmationFocus(back: Bool) {
+        let stops: [ConfirmationButton?] = [nil] + ConfirmationButton.allCases
+        let now = stops.firstIndex(of: model.confirmationFocus) ?? 0
+        let next = stops[(now + (back ? stops.count - 1 : 1)) % stops.count]
+        if next == nil {
+            focusField()
+        } else {
+            // The field must not take a Space meant for the button.
+            panel.makeFirstResponder(nil)
+        }
+        model.confirmationFocus = next
     }
 
     /// Answers the confirmation card matching `id`.
@@ -1353,17 +1732,40 @@ final class CommandPanelController: PanelPresenting {
     /// Resumes the pending `agentConfirm`. With `restoreFocus`, hands the keyboard back to the
     /// frontmost app after an approval (the agent acts there next), or after a decline if the
     /// panel only became key to answer.
-    private func resolveConfirmation(_ approved: Bool, restoreFocus: Bool = true) {
+    private func resolveConfirmation(_ approved: Bool, restoreFocus: Bool = true,
+                                     forReplacement: Bool = false) {
         confirmTimeoutTask?.cancel()
         confirmTimeoutTask = nil
         let continuation = confirmContinuation
+        let hadConfirmation = continuation != nil || confirmToken != nil || model.confirmation != nil
+        let hasAppleSpeech = model.appleSpeechRequestID != nil
+        if !forReplacement, hadConfirmation {
+            let nextTarget = targetSharingType(forDecision: hasAppleSpeech, isAppleSpeech: hasAppleSpeech)
+            // Hide BEFORE clearing the confirmation card so ordinary content is never exposed while `.readOnly`.
+            if nextTarget == .none {
+                hidePanelFromCaptureImmediately()
+            }
+            isTransitioningCaptureContent = true
+        }
+        if hadConfirmation { decisionClearedUptime = uptime() }
         confirmContinuation = nil
         confirmToken = nil
         confirmShownUptime = nil
         if model.confirmationID != nil { model.confirmationID = nil }
         if model.confirmationAttemptRefused { model.confirmationAttemptRefused = false }
         if model.confirmation != nil { model.confirmation = nil }
-        applyCaptureVisibility(allowed: studioMode.showCommandBarInCapture)
+        if model.confirmationPrompt != nil { model.confirmationPrompt = nil }
+        if model.confirmationSource != .app { model.confirmationSource = .app }
+        if model.confirmationFocus != nil { model.confirmationFocus = nil }
+        if model.confirmationAnswer != .plain { model.confirmationAnswer = .plain }
+        if !forReplacement {
+            if hadConfirmation {
+                isTransitioningCaptureContent = false
+                applyCaptureVisibility(contentChanged: true)
+            } else {
+                applyCaptureVisibility()
+            }
+        }
         guard let continuation else { return }
         continuation.resume(returning: approved)
         if restoreFocus && (approved || !wasKeyBeforeConfirm) { resignKeyFocus() }
@@ -1398,21 +1800,47 @@ final class CommandPanelController: PanelPresenting {
         guard confirmContinuation == nil else { return nil }
         let wasKey = isVisible && isKey
         let id = UUID()
+        let decisionTarget = targetSharingType(forDecision: true, isAppleSpeech: true)
+        let barTarget = targetSharingType(forDecision: false)
+        if decisionTarget == .none || barTarget == .none {
+            hidePanelFromCaptureImmediately()
+        }
+        isTransitioningCaptureContent = true
         appleSpeechShownUptime = uptime()
         if model.appleSpeechAttemptRefused { model.appleSpeechAttemptRefused = false }
-        model.appleSpeechRequestID = id
-        applyCaptureVisibility(allowed: studioMode.showCommandBarInCapture)
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            model.appleSpeechRequestID = id
+        }
+        isTransitioningCaptureContent = false
+        applyCaptureVisibility(contentChanged: true)
         if wasKey { focusInput() } else { show() }
         return id
     }
 
     /// Withdraws the Apple Speech card, if any, saving nothing (the answer stays as it was). Escape, Stop, hiding the bar,
     /// another card and any change of the answer elsewhere do it too.
-    func cancelAppleSpeechConsent() {
+    func cancelAppleSpeechConsent(forReplacement: Bool = false) {
+        let hadCard = model.appleSpeechRequestID != nil
+        let hasConfirmation = confirmContinuation != nil || confirmToken != nil || model.confirmation != nil
+        if !forReplacement, hadCard, targetSharingType(forDecision: hasConfirmation, isAppleSpeech: false) == .none {
+            hidePanelFromCaptureImmediately()
+        }
+        if !forReplacement, hadCard {
+            isTransitioningCaptureContent = true
+        }
+        if hadCard { decisionClearedUptime = uptime() }
         appleSpeechShownUptime = nil
         if model.appleSpeechAttemptRefused { model.appleSpeechAttemptRefused = false }
         if model.appleSpeechRequestID != nil { model.appleSpeechRequestID = nil }
-        applyCaptureVisibility(allowed: studioMode.showCommandBarInCapture)
+        guard !forReplacement else { return }
+        if hadCard {
+            isTransitioningCaptureContent = false
+            applyCaptureVisibility(contentChanged: true)
+        } else {
+            applyCaptureVisibility()
+        }
     }
 
     private func admitsDeliberateInput(cardShownAt: TimeInterval?) -> Bool {
@@ -1700,6 +2128,8 @@ final class CommandPanelController: PanelPresenting {
         resolveConfirmation(false)
     }
 
+    func debugSendEvent(_ event: NSEvent) { panel.sendEvent(event) }
+
     func debugKeyEquivalent(_ event: NSEvent) -> Bool {
         panel.performKeyEquivalent(with: event)
     }
@@ -1829,19 +2259,37 @@ private final class CommandPanelHostingView: NSHostingView<CommandPanelView> {
 private final class CommandPanelWindow: NSPanel {
     var onEscape: (() -> Void)?
     var onReturn: (() -> Void)?
+    /// Keys and clicks while a confirmation waits; true when it took the event.
+    var onConfirmationEvent: ((NSEvent) -> Bool)?
     var onToggleVoice: (() -> Void)?
     var onNewConversation: (() -> Void)?
     var onSettings: (() -> Void)?
     /// A click of the user that is about to give the bar the keyboard.
     var onClickWithoutKeyboard: (() -> Void)?
+    /// Fired before the field editor inserts non-empty text into storage (before any frame draws it).
+    var onWillInsertFieldText: (() -> Void)?
+    /// Fired when the field editor enters or leaves IME marked-text composition.
+    var onMarkedTextChanged: ((Bool) -> Void)?
+    /// Fired whenever `sharingType` actually changes (used to verify transition ordering in tests).
+    var onSharingTypeChanged: ((NSWindow.SharingType) -> Void)?
+
+    override var sharingType: NSWindow.SharingType {
+        didSet {
+            if sharingType != oldValue {
+                onSharingTypeChanged?(sharingType)
+            }
+        }
+    }
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
-    /// The field editor draws Glide's caret and selection (not the system accent).
-    private lazy var accentFieldEditor: NSTextView = {
-        let editor = NSTextView()
+    /// The field editor draws Glide's caret and selection (not the system accent) and reports incoming text/IME early.
+    private lazy var accentFieldEditor: CommandPanelFieldEditor = {
+        let editor = CommandPanelFieldEditor()
         editor.isFieldEditor = true
+        editor.onWillInsertText = { [weak self] in self?.onWillInsertFieldText?() }
+        editor.onMarkedTextChanged = { [weak self] composing in self?.onMarkedTextChanged?(composing) }
         return editor
     }()
 
@@ -1861,8 +2309,12 @@ private final class CommandPanelWindow: NSPanel {
     override func sendEvent(_ event: NSEvent) {
         if UISyntheticInputFilter.isSynthetic(event) { return }
         if event.type == .leftMouseDown, !isKeyWindow { onClickWithoutKeyboard?() }
+        if onConfirmationEvent?(event) == true { return }
         super.sendEvent(event)
     }
+
+    /// An input method has unfinished text in the field.
+    var isComposingText: Bool { (firstResponder as? NSTextView)?.hasMarkedText() ?? false }
 
     /// Escape when the text field isn't first responder (NSPanel would otherwise close).
     override func cancelOperation(_ sender: Any?) {
@@ -1900,7 +2352,63 @@ private final class CommandPanelWindow: NSPanel {
             if !event.isARepeat { onNewConversation?() }
             return true
         }
+        // ⌘Q: user quit (asks only when settings failed to save).
+        if event.type == .keyDown,
+           event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command,
+           event.charactersIgnoringModifiers?.lowercased() == "q",
+           let onQuit = UIQuitAction.handler {
+            if !event.isARepeat { onQuit() }
+            return true
+        }
         if super.performKeyEquivalent(with: event) { return true }
         return UIEditingShortcuts.perform(event)
+    }
+}
+
+/// Field editor for `CommandPanelTextField`: notifies the panel before text or IME marked text enters storage.
+private final class CommandPanelFieldEditor: NSTextView {
+    var onWillInsertText: (() -> Void)?
+    var onMarkedTextChanged: ((Bool) -> Void)?
+
+    override func shouldChangeText(in affectedCharRange: NSRange, replacementString: String?) -> Bool {
+        let allowed = super.shouldChangeText(in: affectedCharRange, replacementString: replacementString)
+        if allowed, let replacementString, !replacementString.isEmpty {
+            onWillInsertText?()
+        }
+        return allowed
+    }
+
+    override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        let hasIncoming: Bool
+        if let text = string as? String {
+            hasIncoming = !text.isEmpty
+        } else if let attributed = string as? NSAttributedString {
+            hasIncoming = attributed.length > 0
+        } else {
+            hasIncoming = false
+        }
+        if hasIncoming {
+            onMarkedTextChanged?(true)
+        }
+        super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
+        onMarkedTextChanged?(hasMarkedText())
+    }
+
+    override func unmarkText() {
+        super.unmarkText()
+        onMarkedTextChanged?(hasMarkedText())
+    }
+
+    override func didChangeText() {
+        super.didChangeText()
+        onMarkedTextChanged?(hasMarkedText())
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let resigned = super.resignFirstResponder()
+        if resigned {
+            onMarkedTextChanged?(hasMarkedText())
+        }
+        return resigned
     }
 }

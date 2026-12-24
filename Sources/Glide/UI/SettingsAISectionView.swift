@@ -28,7 +28,7 @@ struct SettingsModelSelectionStatusRows: View {
             VStack(alignment: .leading, spacing: 8) {
                 Label(error, systemImage: "exclamationmark.triangle.fill")
                     .font(.system(size: 11.5))
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(.red)
                     .fixedSize(horizontal: false, vertical: true)
                 if let openProviderTitle, let onOpenProvider {
                     Button(openProviderTitle, action: onOpenProvider)

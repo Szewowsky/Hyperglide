@@ -5,7 +5,7 @@ import GlideCore
 enum UpdateBlocker: String, CaseIterable {
     case setup, question, task, command, voice, recording, presentation, clip, settingsEdit
     /// Lost by a restart, but no reason to keep the window away.
-    case draft, openEditor, voiceModelDownload
+    case draft, openEditor, voiceModelDownload, savingSettings, settingsSaveFailed
 
     /// What it is and what to do about it, for someone who has just asked for the restart.
     var message: String {
@@ -39,6 +39,8 @@ struct UpdateQuiet {
     var onboarding: @MainActor () -> OnboardingWindowController?
     /// Asked last: making the Settings window takes a moment.
     var settingsWindow: @MainActor () -> SettingsWindowController?
+    /// True when changed controlled settings failed to reach disk.
+    var settingsSaveFailed: @MainActor () -> Bool = { false }
     var windows: @MainActor () -> [NSWindow] = { NSApp.windows }
 
     /// The first thing in the way, or nil when it is quiet.
@@ -58,8 +60,9 @@ struct UpdateQuiet {
         guard moment == .restart else { return nil }
         if !panel.model.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return .draft }
         // An editor in any window (a Shelf caption, a phrase, a question). macOS also refuses to quit over one.
-        if NSApp?.modalWindow != nil || windows().contains(where: { $0.attachedSheet != nil }) { return .openEditor }
+        if AppRelauncher.hasOpenModalOrSheet(windows: windows()) { return .openEditor }
         if case .downloading = voiceModel.state { return .voiceModelDownload }
+        if settingsSaveFailed() { return .settingsSaveFailed }
         return nil
     }
 }

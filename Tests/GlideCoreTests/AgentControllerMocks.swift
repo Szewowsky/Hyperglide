@@ -261,6 +261,12 @@ final class MockUI: AgentUI {
     private(set) var tasks: [String] = []
     private(set) var questions: [String] = []
     var confirmAnswer = true
+    /// How each of `questions` could be approved.
+    private(set) var answers: [ConsentAnswer] = []
+    func agentConfirm(_ question: String, answer: ConsentAnswer) async -> Bool {
+        answers.append(answer)
+        return await agentConfirm(question)
+    }
 
     func agentPhaseChanged(_ phase: AgentPhase) { phases.append(phase) }
     func agentActivity(_ text: String?) { activities.append(text) }

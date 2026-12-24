@@ -56,7 +56,8 @@ final class ActionExecutor: ActionExecuting {
     /// Called when an action is over, whichever way, also for one that was cancelled.
     var actionEndedForTesting: (() -> Void)?
 
-    private var env: ActuationConsentEnvironment { consentEnvironmentForTesting ?? .live }
+    private let defaultEnvironment: ActuationConsentEnvironment
+    private var env: ActuationConsentEnvironment { consentEnvironmentForTesting ?? defaultEnvironment }
     private var hooks: ActuationInputHooks { inputHooksForTesting ?? ActuationInputHooks() }
 
     private let resolver: any ElementResolving
@@ -189,12 +190,14 @@ final class ActionExecutor: ActionExecuting {
     private static let keyboardTargetTimeout: Duration = .milliseconds(500)
 
     init(resolver: any ElementResolving, overlay: any OverlayPresenting, settings: AppSettings,
-         input: InputController = InputController(), launcher: AppLauncher = AppLauncher(), prewarmLauncher: Bool = true) {
+         input: InputController = InputController(), launcher: AppLauncher = AppLauncher(), prewarmLauncher: Bool = true,
+         consentEnvironment: ActuationConsentEnvironment = .live) {
         self.resolver = resolver
         self.overlay = overlay
         self.settings = settings
         self.input = input
         self.launcher = launcher
+        self.defaultEnvironment = consentEnvironment
         if prewarmLauncher { launcher.prewarm() }
     }
 
@@ -333,7 +336,7 @@ final class ActionExecutor: ActionExecuting {
     // MARK: - Performing
 
     /// A model's `confirm` that was left to the next action's own question, until one of them is asked.
-    private var owedQuestion: (generation: Int, message: String)?
+    private var owedQuestion: (generation: Int, message: String, answer: ConsentAnswer)?
 
     private enum ExecutorError: Error {
         /// Reported to the delegate and fed back to the model.
@@ -342,6 +345,9 @@ final class ActionExecutor: ActionExecuting {
         case declined(String)
         /// Target changed or could not be verified: stop action & queue without retrying or leaking data.
         case consentStopped(ConsentStopReason)
+        /// macOS Accessibility permission is missing or macOS denied control of a specific app (`apiDisabled`).
+        /// Stops the task immediately without feeding a retryable error back to the model.
+        case missingPermission(PermissionRequirement)
     }
 
     /// `verify` found a button or field disabled; `resolveEnabled` gives it a moment before refusing.
@@ -359,7 +365,11 @@ final class ActionExecutor: ActionExecuting {
         let snapshot: ConsentSnapshot
         let request: ConsentCaptureRequest
         let approvedAt: TimeInterval
+        /// What the key would press, as the question named it.
+        let keyTarget: KeyTarget?
     }
+
+    private typealias KeyTarget = (key: String, target: LiveKeyCheck.Target)
 
     /// `byUser`: the user's own instant command, not the model's action.
     private func perform(_ action: Action, byUser: Bool, generation gen: Int) async {
@@ -404,6 +414,14 @@ final class ActionExecutor: ActionExecuting {
                 delegate?.executorDidFail(action, error: safeMessage)
                 Self.logger.error("\(action.actuationKind, privacy: .public) consent_stopped reason=\(reason.rawValue, privacy: .public)")
             }
+        } catch ExecutorError.missingPermission(let requirement) {
+            outcome = "missing_permission"
+            if gen == generation {
+                batchDrop.start(.declined, dropping: queue.map(\.action))
+                queue.removeAll()
+                delegate?.executorDidRequirePermission(requirement)
+                Self.logger.info("\(action.actuationKind, privacy: .public) stopped: missing permission")
+            }
         } catch {
             outcome = "cancelled"
         }
@@ -425,25 +443,84 @@ final class ActionExecutor: ActionExecuting {
         guard gen == generation else { throw CancellationError() }
     }
 
+    /// Stops before any pointer or keyboard event when overall Accessibility permission is off.
+    private func requireGeneralAccessibility() throws {
+        guard env.isAccessibilityTrusted() else {
+            throw ExecutorError.missingPermission(.accessibility(appName: nil))
+        }
+    }
+
+    /// On macOS 27.3+, checks whether macOS denied Accessibility control for `pid`.
+    /// On macOS 27.0-27.2, per-app denial does not exist and this returns `false` without any AX call.
+    private func isAppDenied(pid: pid_t) async -> Bool {
+        guard env.osVersion().hasPerAppAccessibilityScope, pid > 0, pid != env.ownPID() else { return false }
+        if await env.isAppControlDenied(pid) { return true }
+        if let obs = resolver.lastObservation, obs.pid == pid, obs.accessibilityDeniedForApp != nil {
+            return true
+        }
+        return false
+    }
+
+    /// Stops before any pointer or keyboard event when Accessibility permission is off or (on macOS 27.3+ only)
+    /// macOS explicitly refused control of the actual target app (`AXError.apiDisabled`).
+    /// Re-checks `checkCurrent(gen)` after the async probe so Stop mid-probe never emits any input.
+    private func requireControlAccess(
+        targetPID: pid_t? = nil,
+        point: CGPoint? = nil,
+        targetAppName: String? = nil,
+        generation gen: Int
+    ) async throws {
+        try requireGeneralAccessibility()
+        guard env.osVersion().hasPerAppAccessibilityScope else { return }
+        let front = env.frontmostApp()
+        let resolvedPID: pid_t? = targetPID
+            ?? point.flatMap { env.windowOwners($0)?.last }
+            ?? front?.pid
+        let resolvedName: String? = targetAppName
+            ?? (resolvedPID == resolver.lastObservation?.pid
+                ? (resolver.lastObservation?.accessibilityDeniedForApp ?? resolver.lastObservation?.appName)
+                : nil)
+            ?? (resolvedPID == front?.pid ? front?.name : nil)
+            ?? resolvedPID.flatMap { $0 > 0 ? NSRunningApplication(processIdentifier: $0)?.localizedName : nil }
+        if let pid = resolvedPID, pid > 0, pid != env.ownPID() {
+            let denied = await env.isAppControlDenied(pid)
+            try checkCurrent(gen)
+            if denied {
+                throw ExecutorError.missingPermission(.accessibility(appName: resolvedName))
+            }
+            if let obs = resolver.lastObservation, obs.pid == pid, let deniedApp = obs.accessibilityDeniedForApp {
+                throw ExecutorError.missingPermission(.accessibility(appName: deniedApp))
+            }
+        }
+    }
+
     private func execute(_ action: Action, byUser: Bool, generation gen: Int) async throws {
         switch action {
         case let .click(target, button, count, modifiers):
+            try requireGeneralAccessibility()
             let mods = modifiers.isEmpty ? "" : L10n.format("executor.activity.with_mods", KeyCombo(modifiers: modifiers, key: "").displayName)
             try announce(action, L10n.format("executor.activity.click_format", Self.clickVerb(button: button, count: count), phrase(for: target), mods))
             let resolved = try await resolveEnabled(target)
+            try await requireControlAccess(targetPID: resolved.element?.pid, point: resolved.point, generation: gen)
             try await click(resolved, target: target, button: button, count: count, modifiers: modifiers, generation: gen)
 
         case .move(let target):
+            try requireGeneralAccessibility()
             try announce(action, L10n.format("executor.activity.move", phrase(for: target)))
-            let point = try resolve(target).point
+            let resolved = try resolve(target)
+            try await requireControlAccess(targetPID: resolved.element?.pid, point: resolved.point, generation: gen)
+            let point = resolved.point
             try await withPointerPassThrough(at: [point]) {
                 await glide(to: point)
             }
 
         case let .drag(from, to):
+            try requireGeneralAccessibility()
             try announce(action, L10n.format("executor.activity.drag", phrase(for: from), phrase(for: to)))
             let start = try resolve(from)
             let end = try resolve(to)
+            try await requireControlAccess(targetPID: start.element?.pid, point: start.point, generation: gen)
+            try await requireControlAccess(targetPID: end.element?.pid, point: end.point, generation: gen)
             // Moving a slider or a window drops nothing, so what is under the end point doesn't matter.
             let grip = try await refuseMenuDrag(from: start, target: from)
             var dropsOnTrash = false
@@ -460,12 +537,17 @@ final class ActionExecutor: ActionExecuting {
             let landing = drop?.landing.flatMap { $0.info.label.isEmpty || drop?.risk == "menu" ? nil : $0 }
             let landingOperation = landing.map { RiskGate.classifyOperation(label: $0.info.label) } ?? .drag
             var approved: ApprovedConsent?
+            /// What the question said would be dragged. A list may be sorted anew while it is up.
+            var carried: ActuationAX.HitElement?
             if ConsentGuard.shouldConfirm(action: action, isRisky: isRisky, confirmEveryChange: settings.confirmEveryChange) {
                 let targetID: Int?
                 if case let .element(id) = to { targetID = id } else { targetID = nil }
+                carried = await env.hitElement(start.point)
+                let source = start.element == nil ? carried.flatMap { $0.info.label.isEmpty ? nil : "“\($0.info.label.truncatedForDisplay(32))”" } : nil
                 let request = ConsentCaptureRequest(
                     operation: dropsOnTrash ? .delete : (release.isRisky ? release.operation : landingOperation),
-                    operationDetail: landing.map { "“\($0.info.label.truncatedForDisplay(32))”" } ?? phrase(for: to),
+                    operationDetail: (source ?? phrase(for: from)) + " → "
+                        + (landing.map { "“\($0.info.label.truncatedForDisplay(32))”" } ?? phrase(for: to)),
                     rawOperationPayload: "drag:\(phrase(for: from))->\(phrase(for: to))",
                     isRisky: isRisky,
                     salt: ConsentGuard.newSalt(),
@@ -474,7 +556,13 @@ final class ActionExecutor: ActionExecuting {
                     point: end.element?.axElement == nil && landing == nil ? end.point : nil,
                     allowMissingWindow: dropsOnTrash
                 )
-                approved = try await requestLiveConsent(request, generation: gen)
+                approved = try await requestLiveConsent(request, generation: gen, recheck: {
+                    guard let drop else { return }
+                    try await self.requireSameRisk(release, for: end, originalTarget: to, button: .left)
+                    try await self.confirmDrop(end, target: to, isStill: drop, isReleasing: false)
+                }) { snapshot in
+                    dropsOnTrash ? .trash : .pressing(landing?.info ?? release.target, operation: request.operation, snapshot: snapshot)
+                }
             }
             try await askOwedQuestion(gen)
             try await withPointerPassThrough(at: [start.point, end.point]) {
@@ -482,6 +570,11 @@ final class ActionExecutor: ActionExecuting {
                 try Task.checkCancellation()
                 if let approved {
                     try await verifyLiveConsent(approved, generation: gen)
+                    if let carried {
+                        guard let now = await env.hitElement(start.point) else { throw ExecutorError.consentStopped(.unverifiable) }
+                        // A slider's label may include elapsed time and change while dragging the same control.
+                        guard CFEqual(now.element, carried.element), grip != nil || now.info.label == carried.info.label else { throw ExecutorError.consentStopped(.changed) }
+                    }
                 }
                 // Right before the button goes down: both ends are where they were, and still what they were.
                 let gripNow = try await refuseMenuDrag(from: start, target: from)
@@ -517,10 +610,13 @@ final class ActionExecutor: ActionExecuting {
             }
 
         case let .scroll(target, dx, dy):
+            try requireGeneralAccessibility()
             let scrollBase = Self.scrollDescription(dx: dx, dy: dy)
             try announce(action, target.map { L10n.format("executor.activity.scroll_in", scrollBase, phrase(for: $0)) } ?? scrollBase)
             let resolvedTarget = try target.map { try resolve($0) }
             let point = resolvedTarget?.point
+            let accessPoint = point ?? currentMouseLocation()
+            try await requireControlAccess(targetPID: resolvedTarget?.element?.pid, point: accessPoint, generation: gen)
             var approved: ApprovedConsent?
             if ConsentGuard.shouldConfirm(action: action, isRisky: false, confirmEveryChange: settings.confirmEveryChange) {
                 let targetID: Int?
@@ -535,7 +631,7 @@ final class ActionExecutor: ActionExecuting {
                     axElement: resolvedTarget?.element?.axElement,
                     point: resolvedTarget?.element?.axElement == nil ? point : nil
                 )
-                approved = try await requestLiveConsent(request, generation: gen)
+                approved = try await requestLiveConsent(request, generation: gen) { _ in .plain }
             }
             // Without a target the wheel event goes wherever the pointer is, which may be the panel
             // the user just clicked into.
@@ -551,8 +647,10 @@ final class ActionExecutor: ActionExecuting {
             }
 
         case .type(let text):
+            try requireGeneralAccessibility()
             await prepareKeyboard()
             try await ensureKeyboardTarget()
+            try await requireControlAccess(generation: gen)
             try refuseControlCharacters(in: text, bundleID: env.frontmostApp()?.bundleID)
             let field = try await focusForText(generation: gen)
             try refusePassword(field)
@@ -560,9 +658,21 @@ final class ActionExecutor: ActionExecuting {
             try await typeGuarded(text, firstField: field, action: action, approvedSet: nil, generation: gen)
 
         case let .set(target, text):
+            try requireGeneralAccessibility()
+            if case let .element(id) = target, let resolved = resolver.resolve(elementID: id) {
+                let f = resolved.info.frame
+                try await requireControlAccess(targetPID: resolved.pid, point: CGPoint(x: f.midX, y: f.midY), generation: gen)
+            } else if case let .point(canvasPoint) = target {
+                let point = resolver.currentCanvas.toScreen(canvasPoint)
+                try await requireControlAccess(point: point, generation: gen)
+            } else {
+                try await requireControlAccess(generation: gen)
+            }
             try await set(target, to: text, action: action, generation: gen)
 
         case .key(let combos):
+            try requireGeneralAccessibility()
+            try await requireControlAccess(generation: gen)
             let unknown = unknownKeys(in: combos)
             try announce(action, try await keyDescription(combos, areKnown: unknown.isEmpty, generation: gen))
             guard unknown.isEmpty else {
@@ -574,41 +684,52 @@ final class ActionExecutor: ActionExecuting {
 
         case .open(let target):
             try announce(action, L10n.format("executor.activity.open", target.truncatedForDisplay(48)))
-            // While keys are held for another app, no keys: the page opens through the launcher.
+            // While keys are held for another app (or Accessibility is missing/denied for the browser on 27.3+),
+            // no keys: the page opens through the launcher so opening apps and URLs works without clicking permission.
             if let url = AppLauncher.webURL(for: target), activeKeyboardHold() == nil,
+               env.isAccessibilityTrusted(),
                let browser = frontmostBrowser() {
-                var approvedOpen: ApprovedConsent?
-                if ConsentGuard.shouldConfirm(action: action, isRisky: false, confirmEveryChange: settings.confirmEveryChange) {
-                    let detail = L10n.format("risk.consent.open_current_tab", url.absoluteString.truncatedForDisplay(100))
-                    let request = ConsentCaptureRequest(
-                        operation: .open,
-                        operationDetail: detail,
-                        rawOperationPayload: "open-tab:\(url.absoluteString)",
-                        isRisky: false,
-                        salt: ConsentGuard.newSalt(),
-                        expectedApp: (pid: browser.pid, name: browser.name, bundleID: env.frontmostApp()?.bundleID)
-                    )
-                    approvedOpen = try await requestLiveConsent(request, generation: gen)
-                }
-                if let approvedOpen {
-                    try await verifyOpenTarget(approvedOpen, expectedBrowserPID: browser.pid, generation: gen)
-                }
-                // Same tab, like typing in the address bar: "open YouTube" then "play a video"
-                // must not leave the user with two YouTube tabs.
-                if try await openInCurrentTab(url, in: browser, generation: gen) {
-                    try Task.checkCancellation() // a Stop during the last settle: no feedback for the next task
-                    addFeedback("opened \(url.absoluteString.truncatedForDisplay(80)) in the current \(browser.name) tab")
+                let browserDenied = await isAppDenied(pid: browser.pid)
+                try checkCurrent(gen)
+                if !browserDenied {
+                    var approvedOpen: ApprovedConsent?
+                    if ConsentGuard.shouldConfirm(action: action, isRisky: false, confirmEveryChange: settings.confirmEveryChange) {
+                        let detail = L10n.format("risk.consent.open_current_tab", url.absoluteString.truncatedForDisplay(100))
+                        let request = ConsentCaptureRequest(
+                            operation: .open,
+                            operationDetail: detail,
+                            rawOperationPayload: "open-tab:\(url.absoluteString)",
+                            isRisky: false,
+                            salt: ConsentGuard.newSalt(),
+                            expectedApp: (pid: browser.pid, name: browser.name, bundleID: env.frontmostApp()?.bundleID)
+                        )
+                        approvedOpen = try await requestLiveConsent(request, generation: gen) { _ in .open }
+                    }
+                    if let approvedOpen {
+                        try await verifyOpenTarget(approvedOpen, expectedBrowserPID: browser.pid, generation: gen)
+                    }
+                    // Same tab, like typing in the address bar: "open YouTube" then "play a video"
+                    // must not leave the user with two YouTube tabs.
+                    if try await openInCurrentTab(url, in: browser, generation: gen) {
+                        try Task.checkCancellation() // a Stop during the last settle: no feedback for the next task
+                        addFeedback("opened \(url.absoluteString.truncatedForDisplay(80)) in the current \(browser.name) tab")
+                        break
+                    }
+                    if approvedOpen != nil { throw ExecutorError.consentStopped(.changed) }
+                    let result = try await launcherResult {
+                        try await self.openWebPage(url, in: browser)
+                    }
+                    adoptOpenResult(result, note: "the address bar didn't take focus, so it opened in a new tab",
+                                    generation: gen)
                     break
                 }
-                if approvedOpen != nil { throw ExecutorError.consentStopped(.changed) }
-                let result = try await launcherResult {
-                    try await self.openWebPage(url, in: browser)
-                }
-                adoptOpenResult(result, note: "the address bar didn't take focus, so it opened in a new tab",
-                                generation: gen)
-                break
             }
             var preapproved = false
+            let runsCode = AppLauncher.runsCode(target)
+            // The yes to a plain Open is none to running a script the file has become since.
+            func requireSameFile() throws {
+                guard runsCode || !AppLauncher.runsCode(target) else { throw ExecutorError.consentStopped(.changed) }
+            }
             if ConsentGuard.shouldConfirm(action: action, isRisky: false, confirmEveryChange: settings.confirmEveryChange) {
                 let request = ConsentCaptureRequest(
                     operation: .open,
@@ -618,14 +739,16 @@ final class ActionExecutor: ActionExecuting {
                     salt: ConsentGuard.newSalt(),
                     allowMissingWindow: true
                 )
-                let approved = try await requestLiveConsent(request, generation: gen)
+                let approved = try await requestLiveConsent(request, generation: gen) { _ in .opening(runsCode: runsCode) }
                 try await verifyLiveConsent(approved, generation: gen)
+                try requireSameFile()
                 preapproved = true
             }
             let result = try await launcherResult {
                 try await self.openTarget(target) { prompt in
                     if preapproved {
                         preapproved = false
+                        try requireSameFile()
                         return
                     }
                     let request = ConsentCaptureRequest(
@@ -636,8 +759,9 @@ final class ActionExecutor: ActionExecuting {
                         salt: ConsentGuard.newSalt(),
                         allowMissingWindow: true
                     )
-                    let approved = try await self.requestLiveConsent(request, generation: gen)
+                    let approved = try await self.requestLiveConsent(request, generation: gen) { _ in .opening(runsCode: runsCode) }
                     try await self.verifyLiveConsent(approved, generation: gen)
+                    try requireSameFile()
                 }
             }
             adoptOpenResult(result, note: nil, generation: gen)
@@ -662,12 +786,14 @@ final class ActionExecutor: ActionExecuting {
             try announce(action, action.uiActivityDescription)
             // Avoid double-prompting when the very next queued action is guaranteed to ask with
             // full live-target details. A plain model confirm never waives live consent either way.
-            if shouldCoalesceConfirm(withNext: queue.first?.action) {
+            let next = queue.first?.action
+            let answer = ConsentAnswer.question(message, before: next, screen: resolver.lastObservation, runsInTerminal: mayRunInTerminal())
+            if shouldCoalesceConfirm(withNext: next) {
                 Self.logger.debug("Coalescing confirm into next action's live consent check")
-                owedQuestion = (gen, message)
+                owedQuestion = (gen, message, answer)
                 return
             }
-            try await askUser(message, generation: gen)
+            try await askUser(message, answer: answer, source: .model, generation: gen)
 
         case .look, .done:
             return // handled by the agent loop
@@ -710,7 +836,11 @@ final class ActionExecutor: ActionExecuting {
                 axElement: target.element?.axElement ?? riskInfo.enclosing?.element,
                 point: target.element?.axElement == nil && riskInfo.enclosing == nil ? target.point : nil
             )
-            approved = try await requestLiveConsent(request, generation: gen)
+            approved = try await requestLiveConsent(request, generation: gen, recheck: {
+                try await self.requireSameRisk(riskInfo, for: target, originalTarget: originalTarget, button: button)
+            }) { snapshot in
+                .pressing(riskInfo.target, operation: riskInfo.operation, isPlain: button == .left && modifiers.isEmpty, snapshot: snapshot)
+            }
         }
         try await askOwedQuestion(gen)
 
@@ -923,6 +1053,57 @@ final class ActionExecutor: ActionExecuting {
         return point.flatMap(terminalWindow) != nil
     }
 
+    /// Text that runs a line in a terminal, or is pasted there and may run at once.
+    private func runsLines(_ text: String) -> Bool { text.contains(where: \.isNewline) || willPaste(text) }
+
+    /// Whether what follows a model's question, up to its next one, may be pasted or run a line in a terminal. In doubt yes.
+    private func mayRunInTerminal() -> Bool {
+        let front = env.frontmostApp()
+        // In a terminal the queue isn't looked at: the model may still be writing what comes next.
+        guard let bundleID = activeKeyboardHold().map({ env.bundleID($0.pid) }) ?? front?.bundleID,
+              !RiskGate.isTerminal(bundleID: bundleID) else { return true }
+        /// Another app may be in front by then.
+        var isElsewhere = false
+        for next in queue.map(\.action) {
+            switch next {
+            case .confirm:
+                return false
+            case .open:
+                isElsewhere = true
+            case .click(let target, _, _, _), .drag(_, let target):
+                if mayLeadToTerminal(target) { isElsewhere = true }
+            case .type(let text):
+                if isElsewhere, runsLines(text) { return true }
+            case .set(let target, let text):
+                if runsLines(text), isElsewhere || mayLeadToTerminal(target) { return true }
+            case .key(let combos):
+                for combo in combos {
+                    if isElsewhere, RiskGate.wouldRunOrPaste(combo) { return true }
+                    // Any shortcut may bring up another app: ⌘Tab, ⌘H, ⌘Q, ⌃→, or ⌘Space and a name.
+                    if combo.modifiers.contains(.command) || combo.modifiers.contains(.control) { isElsewhere = true }
+                }
+            default:
+                break
+            }
+        }
+        return false
+    }
+
+    /// A terminal is there, the Dock, which brings up any app, or nobody knows what.
+    private func mayLeadToTerminal(_ target: Target) -> Bool {
+        func mayLead(_ pid: pid_t) -> Bool {
+            env.bundleID(pid).map { RiskGate.isTerminal(bundleID: $0) || $0 == "com.apple.dock" } ?? true
+        }
+        switch target {
+        case .element(let id):
+            return resolver.resolve(elementID: id).map { mayLead($0.pid) } ?? true
+        case .point(let canvasPoint):
+            let point = resolver.currentCanvas.toScreen(canvasPoint)
+            guard let owners = env.windowOwners(point) else { return true }
+            return terminalWindow(at: point) != nil || owners.last.map(mayLead) == true
+        }
+    }
+
     private func terminalWindow(at point: CGPoint) -> pid_t? {
         env.windowOwners(point)?.first { RiskGate.isTerminal(bundleID: env.bundleID($0)) }
     }
@@ -956,6 +1137,8 @@ final class ActionExecutor: ActionExecuting {
         var hit: ActuationAX.HitElement?
         /// The risky button around it, for the question: the icon alone wouldn't say what the click does.
         var enclosing: ActuationAX.HitElement.Control?
+        /// What the click presses, as it was read now. Nil when only the model's older screen says so.
+        var target: UIElementInfo?
     }
 
     /// Evaluates click risk against live element metadata, and for coordinate clicks against what is under the point and the
@@ -1003,6 +1186,7 @@ final class ActionExecutor: ActionExecuting {
             }
         }
         guard let info else { return result }
+        result.target = info
         if let label = RiskGate.riskyLabel(info) {
             return risky(RiskGate.classifyOperation(label: label))
         }
@@ -1251,6 +1435,12 @@ final class ActionExecutor: ActionExecuting {
             if resolved.element == nil { askedField = await env.hitElement(resolved.point)?.element }
         }
 
+        // This yes also covers the paste, and in a terminal that may run at once.
+        let runsLines = runsLines(text)
+        func answer(_ snapshot: ConsentSnapshot) -> ConsentAnswer {
+            .text(text, runsInTerminal: runsLines && isTerminal(snapshot.target.pid))
+        }
+
         // Approve before clicking into a field if known risky or confirmEveryChange is active.
         var approvedSet: ApprovedConsent?
         if ConsentGuard.shouldConfirm(action: action, isRisky: setRisky, confirmEveryChange: settings.confirmEveryChange) {
@@ -1268,7 +1458,7 @@ final class ActionExecutor: ActionExecuting {
                 typedTextIsSensitive: knownSecure || !kindKnown
             )
             await rememberField()
-            approvedSet = try await requestLiveConsent(request, generation: gen)
+            approvedSet = try await requestLiveConsent(request, generation: gen, answer: answer)
         } else if owedQuestion?.generation == gen {
             // Before the field is touched: replacing its text is an effect, too. It may have changed during the question.
             await rememberField()
@@ -1331,7 +1521,7 @@ final class ActionExecutor: ActionExecuting {
                 typedText: text,
                 typedTextIsSensitive: true
             )
-            approvedSet = try await requestLiveConsent(request, generation: gen)
+            approvedSet = try await requestLiveConsent(request, generation: gen, answer: answer)
         }
         await prepareKeyboard()
         if let approvedSet { try await verifyLiveConsent(approvedSet, generation: gen) }
@@ -1860,7 +2050,9 @@ final class ActionExecutor: ActionExecuting {
                         leavesWindowUnread: place.isTerminal,
                         notes: questionNotes(at: place)
                     )
-                    let approved = try await requestLiveConsent(request, generation: gen)
+                    let approved = try await requestLiveConsent(request, generation: gen) { [isTerminal = place.isTerminal] _ in
+                        .text(text, runsInTerminal: isTerminal)
+                    }
                     isBound = true
                     await prepareKeyboard()
                     try await ensureKeyboardTarget()
@@ -1907,7 +2099,7 @@ final class ActionExecutor: ActionExecuting {
                             leavesWindowUnread: place.isTerminal,
                             notes: questionNotes(at: place)
                         )
-                        let approved = try await requestLiveConsent(request, generation: gen)
+                        let approved = try await requestLiveConsent(request, generation: gen) { _ in .text(text) }
                         isBound = true
                         await prepareKeyboard()
                         try await ensureKeyboardTarget()
@@ -1929,7 +2121,8 @@ final class ActionExecutor: ActionExecuting {
                 // newly-enabled default buttons, warning dialogs, and confirmEveryChange).
                 for key in part[newline...] {
                     let name = key == "\t" ? "tab" : "return"
-                    let judged = try await approveKey(KeyCombo(key: name), typedTail: String(key), isSensitiveField: isSensitive, generation: gen)
+                    let judged = try await approveKey(KeyCombo(key: name), typedTail: String(key), isSensitiveField: isSensitive,
+                                                      runsCommand: RiskGate.dangerousShellText(text) != nil, generation: gen)
                     try Task.checkCancellation()
                     try await typeInput(String(key), field: field, isBound: isBound, place: judged.place, approval: judged.approval, generation: gen)
                     await settle(Self.keySettle)
@@ -1956,7 +2149,7 @@ final class ActionExecutor: ActionExecuting {
                         typedTextIsSensitive: isSensitive,
                         isKeyAction: true
                     )
-                    let approved = try await requestLiveConsent(request, generation: gen)
+                    let approved = try await requestLiveConsent(request, generation: gen) { _ in .text(text) }
                     isBound = true
                     await prepareKeyboard()
                     try await ensureKeyboardTarget()
@@ -2067,7 +2260,8 @@ final class ActionExecutor: ActionExecuting {
     /// when `confirmEveryChange` is on. Stops when the live target can't be verified. The key may go only to the returned place,
     /// and only after `confirmPlace` and `confirmApproval`.
     private func approveKey(_ combo: KeyCombo, textField: ActuationAX.FocusedField? = nil, byUser: Bool = false,
-                            typedTail: String? = nil, isSensitiveField: Bool = false, generation gen: Int) async throws -> JudgedKey {
+                            typedTail: String? = nil, isSensitiveField: Bool = false, runsCommand: Bool = false,
+                            generation gen: Int) async throws -> JudgedKey {
         var place = await lookAtPlace { bundleID in
             RiskGate.isTerminal(bundleID: bundleID) || (Self.isBrowser(bundleID) && RiskGate.returnSendsInChat(combo))
         }
@@ -2085,10 +2279,12 @@ final class ActionExecutor: ActionExecuting {
         // The browser answered, but reports no focused element.
         let hasNoFocus = pageUnknown && place.focus?.isRead == true && place.focus?.element == nil
         var keyQuestion: LiveKeyCheck.Question?
+        var keyTarget: KeyTarget?
         if LiveKeyCheck.isGuarded(combo) {
             // Also in a terminal and without a focus: a yes to "run the line" must not press a dialog's Delete unseen.
             guard let target = await env.keyTarget(combo.key) else { throw ExecutorError.consentStopped(.unverifiable) }
             keyQuestion = LiveKeyCheck.question(key: combo.key, target: target, appName: appName)
+            keyTarget = (combo.key, target)
             try Task.checkCancellation()
         }
         let isRisky = riskyOperation != nil || keyQuestion != nil || kindUnknown || pastesInTerminal || pageUnknown
@@ -2102,7 +2298,7 @@ final class ActionExecutor: ActionExecuting {
                 await prepareKeyboard()
                 try await ensureKeyboardTarget()
                 return try await approveKey(combo, textField: textField, byUser: byUser, typedTail: typedTail,
-                                            isSensitiveField: isSensitiveField, generation: gen)
+                                            isSensitiveField: isSensitiveField, runsCommand: runsCommand, generation: gen)
             }
             return JudgedKey(place: place)
         }
@@ -2149,7 +2345,11 @@ final class ActionExecutor: ActionExecuting {
             leavesWindowUnread: leavesWindowUnread,
             notes: notes
         )
-        let approved = try await requestLiveConsent(request, generation: gen)
+        let approved = try await requestLiveConsent(request, generation: gen, keyTarget: keyTarget) {
+            [keyTarget, inBrowserChat = place.page == .chat] snapshot in
+            .key(combo, target: keyTarget?.target, bundleID: bundleID, appName: appName, inBrowserChat: inBrowserChat,
+                 runsCommand: runsCommand, snapshot: snapshot)
+        }
         await prepareKeyboard()
         try await ensureKeyboardTarget()
         try await verifyLiveAppMatches(approved.snapshot)
@@ -2592,12 +2792,16 @@ final class ActionExecutor: ActionExecuting {
     @discardableResult
     private func askOwedQuestion(_ gen: Int) async throws -> Bool {
         guard let owed = owedQuestion, owed.generation == gen else { return false }
-        try await askUser(owed.message, generation: gen)
+        try await askUser(owed.message, answer: owed.answer, source: .model, generation: gen)
         return true
     }
 
     /// Captures the live target & fields, fails closed when unverifiable, and asks the user once.
-    private func requestLiveConsent(_ request: ConsentCaptureRequest, generation gen: Int) async throws -> ApprovedConsent {
+    /// `answer`: how this question may be approved, judged by what was just read. What it was judged by before that
+    /// (`keyTarget`, `recheck`) must still be the same: otherwise the button would speak of one thing and the yes cover another.
+    private func requestLiveConsent(_ request: ConsentCaptureRequest, generation gen: Int, keyTarget: KeyTarget? = nil,
+                                    recheck: () async throws -> Void = {},
+                                    answer: (ConsentSnapshot) -> ConsentAnswer) async throws -> ApprovedConsent {
         if request.isBrowserChatSend { await settle(Self.chatSettle) }
         let initial = await env.captureSnapshot(request)
         try Task.checkCancellation()
@@ -2609,9 +2813,29 @@ final class ActionExecutor: ActionExecuting {
         if snapshot.isUnverifiable {
             throw ExecutorError.consentStopped(.unverifiable)
         }
-        let prompt = ConsentGuard.formatPrompt(for: snapshot)
-        try await askUser(prompt, generation: gen)
-        return ApprovedConsent(snapshot: snapshot, request: request, approvedAt: env.uptime())
+        try await requireSameKeyTarget(keyTarget)
+        try await recheck()
+        try checkCurrent(gen)
+        let structured = ConsentGuard.prompt(for: snapshot)
+        try await askUser(structured.flatText, answer: answer(snapshot), prompt: structured, generation: gen)
+        return ApprovedConsent(snapshot: snapshot, request: request, approvedAt: env.uptime(), keyTarget: keyTarget)
+    }
+
+    private func requireSameKeyTarget(_ was: KeyTarget?) async throws {
+        guard let was else { return }
+        guard let now = await env.keyTarget(was.key) else { throw ExecutorError.consentStopped(.unverifiable) }
+        guard now.isSame(as: was.target) else { throw ExecutorError.consentStopped(.changed) }
+    }
+
+    /// Judges a click or a drop again. Only a button counts: the text of anything else may change on its own.
+    private func requireSameRisk(_ was: ClickRisk, for resolved: ResolvedTarget, originalTarget: Target, button: MouseButton) async throws {
+        let now = await liveClickRisk(for: resolved, originalTarget: originalTarget, button: button)
+        if was.hit != nil, now.hit == nil { throw ExecutorError.consentStopped(.unverifiable) }
+        func label(_ risk: ClickRisk) -> String? {
+            risk.target.flatMap { RiskGate.committingRoles.contains($0.role) ? $0.label : nil }
+        }
+        guard now.isRisky == was.isRisky, now.operation == was.operation, label(now) == label(was),
+              DropLook.same(now.enclosing?.element, was.enclosing?.element) else { throw ExecutorError.consentStopped(.changed) }
     }
 
     /// Re-reads the live target & fields using the approved snapshot's salt and stops the action
@@ -2619,8 +2843,11 @@ final class ActionExecutor: ActionExecuting {
     private func verifyLiveConsent(_ approved: ApprovedConsent, generation gen: Int) async throws {
         try Task.checkCancellation()
         guard gen == generation else { throw CancellationError() }
+        try await requireSameKeyTarget(approved.keyTarget)
+        try checkCurrent(gen)
         var recheck = approved.request
         recheck.salt = approved.snapshot.salt
+        recheck.looksForDialog = false
         let live = await env.captureSnapshot(recheck)
         try Task.checkCancellation()
         guard gen == generation else { throw CancellationError() }
@@ -2661,9 +2888,10 @@ final class ActionExecutor: ActionExecuting {
 
     /// Asks the user; throws `.declined` on "no", or `CancellationError` if the queue was
     /// cancelled while the question was up. Callers never reuse approval across actions.
-    private func askUser(_ message: String, generation gen: Int) async throws {
+    private func askUser(_ message: String, answer: ConsentAnswer, prompt: ConsentPrompt? = nil,
+                         source: ConsentSource = .app, generation gen: Int) async throws {
         owedQuestion = nil
-        let approved = await delegate?.executorNeedsConfirmation(message) ?? false
+        let approved = await delegate?.executorNeedsConfirmation(message, answer: answer, prompt: prompt, source: source) ?? false
         guard gen == generation, !Task.isCancelled else { throw CancellationError() }
         guard approved else { throw ExecutorError.declined(message) }
     }

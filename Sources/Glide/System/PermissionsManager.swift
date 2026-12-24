@@ -11,15 +11,49 @@ import Speech
 /// tri-state status.
 @MainActor
 final class PermissionsManager: PermissionsProviding {
+    /// Injectable OS seams so tests can simulate macOS 27.2 and 27.3, permission status,
+    /// System Settings window geometry, link opening, and relaunch without touching real macOS TCC.
+    struct Environment {
+        var osVersion: () -> PermissionOSVersion = { .current }
+        var screenRecordingGranted: () -> Bool = { CGPreflightScreenCaptureAccess() }
+        var requestScreenRecording: () -> Bool = { CGRequestScreenCaptureAccess() }
+        var accessibilityGranted: () -> Bool = { AXIsProcessTrusted() }
+        var requestAccessibilityPrompt: () -> Bool = {
+            // "AXTrustedCheckOptionPrompt" is the value of kAXTrustedCheckOptionPrompt (a mutable C global).
+            let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+            return AXIsProcessTrustedWithOptions(options)
+        }
+        var openURL: (URL) -> Bool = { NSWorkspace.shared.open($0) }
+        var settingsWindowFrame: @MainActor () -> CGRect? = { SystemSettingsWindowLocator.windowFrame() }
+        var isSystemSettingsRunning: @MainActor () -> Bool = { SystemSettingsWindowLocator.isRunning() }
+        var appBundleURL: () -> URL? = { PermissionAppBundle.currentURL() }
+        var appBundleInstallState: () -> PermissionBundleInstallState? = { nil }
+        var expectedBundleIdentifier: () -> String? = { Bundle.main.bundleIdentifier }
+        var validateRelaunchBundle: (URL, String?) -> Bool = { url, expected in
+            PermissionAppBundle.isValidRelaunchBundle(url, expectedBundleIdentifier: expected)
+        }
+        var hasOpenModalOrSheet: @MainActor () -> Bool = { AppRelauncher.hasOpenModalOrSheet() }
+        var startRelaunch: @MainActor (URL) throws -> Void = { PermissionsManager.relaunchShell = try AppRelauncher.start($0) }
+        /// Whether the shell started above still waits for this process to end. It gives up after a minute.
+        var isRelaunchWaiting: @MainActor () -> Bool = { PermissionsManager.relaunchShell?.isRunning == true }
+        var terminateApp: @MainActor () -> Void = { NSApp.terminate(nil) }
+    }
 
-    init() {}
+    private let env: Environment
+    private static var relaunchShell: Process?
+
+    init(environment: Environment = Environment()) {
+        self.env = environment
+    }
+
+    var osVersion: PermissionOSVersion { env.osVersion() }
 
     func state(_ kind: PermissionKind) -> PermissionState {
         switch kind {
         case .screenRecording:
-            return CGPreflightScreenCaptureAccess() ? .granted : .denied
+            return env.screenRecordingGranted() ? .granted : .denied
         case .accessibility:
-            return AXIsProcessTrusted() ? .granted : .denied
+            return env.accessibilityGranted() ? .granted : .denied
         case .microphone:
             return Self.state(of: AVCaptureDevice.authorizationStatus(for: .audio))
         case .speechRecognition:
@@ -27,21 +61,26 @@ final class PermissionsManager: PermissionsProviding {
         }
     }
 
+    func accessStatus(_ kind: PermissionKind) -> PermissionAccessStatus {
+        PermissionAccessStatus.from(kind: kind, state: state(kind), osVersion: osVersion)
+    }
+
     func request(_ kind: PermissionKind) async -> PermissionState {
         switch kind {
         case .screenRecording:
-            if CGPreflightScreenCaptureAccess() { return .granted }
+            if env.screenRecordingGranted() { return .granted }
             // Shows the system alert the first time; later calls just return the current state.
-            if CGRequestScreenCaptureAccess() { return .granted }
+            if env.requestScreenRecording() { return .granted }
             openSystemSettings(.screenRecording)
             return .denied
 
         case .accessibility:
-            if AXIsProcessTrusted() { return .granted }
-            // The system shows its own dialog pointing the user to System Settings.
-            // "AXTrustedCheckOptionPrompt" is the value of kAXTrustedCheckOptionPrompt (a mutable C global).
-            let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
-            return AXIsProcessTrustedWithOptions(options) ? .granted : .denied
+            if env.accessibilityGranted() { return .granted }
+            if osVersion.hasPerAppAccessibilityScope {
+                openSystemSettings(.accessibility)
+                return env.accessibilityGranted() ? .granted : .denied
+            }
+            return env.requestAccessibilityPrompt() ? .granted : .denied
 
         case .microphone:
             let before = AVCaptureDevice.authorizationStatus(for: .audio)
@@ -62,6 +101,11 @@ final class PermissionsManager: PermissionsProviding {
     }
 
     func openSystemSettings(_ kind: PermissionKind) {
+        guard let url = Self.systemSettingsURL(for: kind) else { return }
+        _ = env.openURL(url)
+    }
+
+    static func systemSettingsURL(for kind: PermissionKind) -> URL? {
         let anchor: String
         switch kind {
         case .screenRecording: anchor = "Privacy_ScreenCapture"
@@ -69,8 +113,36 @@ final class PermissionsManager: PermissionsProviding {
         case .microphone: anchor = "Privacy_Microphone"
         case .speechRecognition: anchor = "Privacy_SpeechRecognition"
         }
-        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(anchor)") else { return }
-        NSWorkspace.shared.open(url)
+        return URL(string: "x-apple.systempreferences:com.apple.preference.security?\(anchor)")
+    }
+
+    func settingsWindowFrame() -> CGRect? {
+        env.settingsWindowFrame()
+    }
+
+    func isSystemSettingsRunning() -> Bool {
+        env.isSystemSettingsRunning()
+    }
+
+    func appBundleURL() -> URL? {
+        env.appBundleURL()
+    }
+
+    func appBundleInstallState() -> PermissionBundleInstallState {
+        env.appBundleInstallState() ?? PermissionAppBundle.installState(for: env.appBundleURL())
+    }
+
+    func relaunchApp() throws {
+        if env.hasOpenModalOrSheet() {
+            throw PermissionRelaunchError.openModalOrSheet
+        }
+        guard let bundleURL = env.appBundleURL(),
+              env.validateRelaunchBundle(bundleURL, env.expectedBundleIdentifier()) else {
+            throw PermissionRelaunchError.missingBundle
+        }
+        // macOS may have refused the last quit. Two waiting shells would open two copies; none would open none.
+        if !env.isRelaunchWaiting() { try env.startRelaunch(bundleURL) }
+        env.terminateApp()
     }
 
     private static func state(of status: AVAuthorizationStatus) -> PermissionState {

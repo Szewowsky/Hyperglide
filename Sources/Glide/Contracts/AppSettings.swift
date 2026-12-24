@@ -273,12 +273,15 @@ enum AppleSpeechConsent: String, Sendable, Equatable {
 /// User preferences, persisted in UserDefaults. Read and written on the main actor.
 @MainActor
 final class AppSettings: ObservableObject {
-    static let shared = AppSettings()
+    static let shared = AppSettings(defaults: TrackedSettingsDefaults.live)
     /// Model ID shown by the command bar when AI has not been activated yet.
     nonisolated static let unselectedModelID = ""
 
     private let defaults: UserDefaults?
     private let preferredLanguages: [String]
+    /// Writes a privacy marker BEFORE writing `defaults` when tightening one of the six privacy settings, and clears it
+    /// on a conscious change back. Nil for in-memory drafts (`defaults == nil`) and isolated tests.
+    weak var privacyMarkerHandler: PrivacyMarkerHandling?
 
     @Published var model: String {
         didSet {
@@ -298,7 +301,23 @@ final class AppSettings: ObservableObject {
     /// Missing or empty = the preset's own URL.
     @Published var providerBaseURLs: [String: String] { didSet { defaults?.set(providerBaseURLs, forKey: Keys.baseURLs) } }
     /// Screenshot sending per provider id (`ProviderImageMode` raw values); missing = automatic.
-    @Published var providerImageModes: [String: String] { didSet { defaults?.set(providerImageModes, forKey: Keys.imageModes) } }
+    @Published var providerImageModes: [String: String] {
+        willSet {
+            guard defaults != nil else { return }
+            let never = ProviderImageMode.never.rawValue
+            for (provider, mode) in newValue where mode == never && providerImageModes[provider] != never {
+                privacyMarkerHandler?.recordPrivacyTightening(.providerScreenshots(provider: provider))
+            }
+        }
+        didSet {
+            defaults?.set(providerImageModes, forKey: Keys.imageModes)
+            guard defaults != nil else { return }
+            let never = ProviderImageMode.never.rawValue
+            for (provider, oldMode) in oldValue where oldMode == never && providerImageModes[provider] != never {
+                privacyMarkerHandler?.clearPrivacyTightening(.providerScreenshots(provider: provider))
+            }
+        }
+    }
     /// The last model used with each provider, so switching providers back and forth keeps the choice.
     /// "claude" holds the last Claude Code model.
     @Published private(set) var providerModels: [String: String] {
@@ -333,7 +352,19 @@ final class AppSettings: ObservableObject {
     /// The reasoning level picked for each Codex model (model id → level); missing = `CodexReasoningCatalog.defaultLevel`.
     @Published private(set) var codexEfforts: [String: String] { didSet { defaults?.set(codexEfforts, forKey: Keys.codexEfforts) } }
     @Published var mouseSpeed: MouseSpeed { didSet { defaults?.set(mouseSpeed.rawValue, forKey: Keys.mouseSpeed) } }
-    @Published var screenshotPolicy: ScreenshotPolicy { didSet { defaults?.set(screenshotPolicy.rawValue, forKey: Keys.screenshotPolicy) } }
+    @Published var screenshotPolicy: ScreenshotPolicy {
+        willSet {
+            if defaults != nil, newValue == .never, screenshotPolicy != .never {
+                privacyMarkerHandler?.recordPrivacyTightening(.screenshotPolicy)
+            }
+        }
+        didSet {
+            defaults?.set(screenshotPolicy.rawValue, forKey: Keys.screenshotPolicy)
+            if defaults != nil, oldValue == .never, screenshotPolicy != .never {
+                privacyMarkerHandler?.clearPrivacyTightening(.screenshotPolicy)
+            }
+        }
+    }
     /// Canvas / screenshot width in pixels (1024, 1280 or 1568).
     @Published var screenshotWidth: Int { didSet { defaults?.set(screenshotWidth, forKey: Keys.screenshotWidth) } }
     @Published var maxStepsPerTask: Int { didSet { defaults?.set(maxStepsPerTask, forKey: Keys.maxSteps) } }
@@ -356,14 +387,39 @@ final class AppSettings: ObservableObject {
     /// bound, for when the microphone can't tell that it is quiet.
     @Published var voiceCommitPause: Double { didSet { defaults?.set(voiceCommitPause, forKey: Keys.voicePause) } }
     /// The speech engine is independent of the model that receives the instruction.
-    @Published var voiceAccuracy: VoiceAccuracy { didSet { defaults?.set(voiceAccuracy.rawValue, forKey: Keys.voiceAccuracy) } }
+    @Published var voiceAccuracy: VoiceAccuracy {
+        willSet {
+            if defaults != nil, newValue != .appleOnly, localPushToTalkWasChosen, localPushToTalk {
+                privacyMarkerHandler?.recordPrivacyTightening(.localSpeech(engine: newValue.rawValue))
+            }
+        }
+        didSet {
+            defaults?.set(voiceAccuracy.rawValue, forKey: Keys.voiceAccuracy)
+            if defaults != nil, voiceAccuracy == .appleOnly {
+                privacyMarkerHandler?.clearPrivacyTightening(.localSpeech(engine: nil))
+            }
+        }
+    }
     /// A held shortcut uses the on-device model alone: no Apple Speech, no live words. On unless the user said
     /// otherwise (see `localPushToTalkWasChosen`). Apple Speech, as the fallback for a model that isn't ready or as the
     /// chosen engine, is a recipient of the voice: it needs `appleSpeechConsent`, never this setting (R6).
     @Published var localPushToTalk: Bool {
+        willSet {
+            if defaults != nil, newValue, (!localPushToTalkWasChosen || !localPushToTalk) {
+                let engine = voiceAccuracy == .appleOnly ? nil : voiceAccuracy.rawValue
+                privacyMarkerHandler?.recordPrivacyTightening(.localSpeech(engine: engine))
+            }
+        }
         didSet {
             defaults?.set(localPushToTalk, forKey: Keys.localPushToTalk)
+            // Never compared first: the privacy marker already answers reads of the engine before it is saved.
+            if localPushToTalk, voiceAccuracy != .appleOnly {
+                defaults?.set(voiceAccuracy.rawValue, forKey: Keys.voiceAccuracy)
+            }
             localPushToTalkWasChosen = true
+            if defaults != nil, !localPushToTalk {
+                privacyMarkerHandler?.clearPrivacyTightening(.localSpeech(engine: nil))
+            }
         }
     }
     /// The user set `localPushToTalk` themselves. Having chosen "bez Apple", they are never handed to Apple.
@@ -393,7 +449,19 @@ final class AppSettings: ObservableObject {
         didSet { defaults?.set(astraClipHotKey?.storageString ?? "", forKey: Keys.astraClipHotKey) }
     }
     /// The user agreed that held clips (screen frames and system sound) are sent to OpenAI. Off by default.
-    @Published var astraClipConsent: Bool { didSet { defaults?.set(astraClipConsent, forKey: Keys.astraClipConsent) } }
+    @Published var astraClipConsent: Bool {
+        willSet {
+            if defaults != nil, !newValue, astraClipConsent {
+                privacyMarkerHandler?.recordPrivacyTightening(.astraClipConsent)
+            }
+        }
+        didSet {
+            defaults?.set(astraClipConsent, forKey: Keys.astraClipConsent)
+            if defaults != nil, astraClipConsent, !oldValue {
+                privacyMarkerHandler?.clearPrivacyTightening(.astraClipConsent)
+            }
+        }
+    }
     /// Skip the eight-second expiry. Manual movement is an independent setting.
     @Published var keepAnnotations: Bool { didSet { defaults?.set(keepAnnotations, forKey: Keys.keepAnnotations) } }
     @Published var dismissOnMouseMove: Bool { didSet { defaults?.set(dismissOnMouseMove, forKey: Keys.dismissOnMouseMove) } }
@@ -401,7 +469,8 @@ final class AppSettings: ObservableObject {
     @Published var appearance: AppearanceStyle {
         didSet {
             guard appearance != oldValue else { return }
-            defaults?.set(try? JSONEncoder().encode(appearance), forKey: Keys.appearance)
+            // Never nil: a checked key is never removed (`ControlledSettings`).
+            if let data = try? JSONEncoder().encode(appearance) { defaults?.set(data, forKey: Keys.appearance) }
         }
     }
     /// Pause the agent while the user moves the mouse or types.
@@ -411,7 +480,17 @@ final class AppSettings: ObservableObject {
     /// “Model rozpoznaje komendy, których nie znam”: a request for the Shelf that the grammar doesn't know goes to the
     /// active model with a list of the entries (spec 2026-12-22, D1 and D2). Off: that list is never sent. On by default.
     @Published var modelInterpretsCommands: Bool {
-        didSet { defaults?.set(modelInterpretsCommands, forKey: InterpretationKeys.enabled) }
+        willSet {
+            if defaults != nil, !newValue, modelInterpretsCommands {
+                privacyMarkerHandler?.recordPrivacyTightening(.modelInterpretsCommands)
+            }
+        }
+        didSet {
+            defaults?.set(modelInterpretsCommands, forKey: InterpretationKeys.enabled)
+            if defaults != nil, modelInterpretsCommands, !oldValue {
+                privacyMarkerHandler?.clearPrivacyTightening(.modelInterpretsCommands)
+            }
+        }
     }
     /// Ask GitHub once a day whether there is a newer Hyperglide. Off: only "Check now" in Settings asks. On by default.
     @Published var checksForUpdates: Bool { didSet { defaults?.set(checksForUpdates, forKey: UpdateKeys.checks) } }
@@ -420,13 +499,87 @@ final class AppSettings: ObservableObject {
     /// Ask for confirmation before every external change (clicks, typing, shortcuts, app/file actions),
     /// not only risky ones (issue 11, story 17). Saved per profile; off by default.
     @Published var confirmEveryChange: Bool {
-        didSet { defaults?.set(confirmEveryChange, forKey: ConfirmationKeys.confirmEveryChange) }
+        willSet {
+            if defaults != nil, newValue, !confirmEveryChange {
+                privacyMarkerHandler?.recordPrivacyTightening(.confirmEveryChange)
+            }
+        }
+        didSet {
+            defaults?.set(confirmEveryChange, forKey: ConfirmationKeys.confirmEveryChange)
+            if defaults != nil, !confirmEveryChange, oldValue {
+                privacyMarkerHandler?.clearPrivacyTightening(.confirmEveryChange)
+            }
+        }
     }
     @Published var hasCompletedOnboarding: Bool {
         didSet {
-            defaults?.set(hasCompletedOnboarding, forKey: Keys.onboarded)
+            // Never write `false`: the legacy workMode migration interprets explicit `false` as an interrupted 0.5.1 profile
+            // and would turn on confirm-every-change.
+            guard hasCompletedOnboarding else { return }
+            defaults?.set(true, forKey: Keys.onboarded)
         }
     }
+    /// How onboarding finished (`.none`, `.completed`, `.skipped`). Never removed from preferences.
+    @Published private(set) var onboardingOutcome: OnboardingOutcome {
+        didSet {
+            defaults?.set(onboardingOutcome.rawValue, forKey: OnboardingKeys.outcome)
+        }
+    }
+    /// Saved resume step while onboarding is unfinished; `""` once completed or skipped. Never removed.
+    @Published private(set) var onboardingStep: OnboardingPage? {
+        didSet {
+            defaults?.set(onboardingStep?.storageKey ?? "", forKey: OnboardingKeys.currentStep)
+        }
+    }
+    /// Non-secret draft AI provider chosen in step 3 before connecting. Never activates AI and never stores API keys.
+    @Published private(set) var onboardingAIDraftProvider: String {
+        didSet {
+            defaults?.set(onboardingAIDraftProvider, forKey: OnboardingKeys.aiDraftProvider)
+        }
+    }
+    /// True after upgrading an existing profile with unfinished onboarding until the user starts or finishes the wizard.
+    @Published private(set) var onboardingUpdatedIncomplete: Bool {
+        didSet {
+            defaults?.set(onboardingUpdatedIncomplete, forKey: OnboardingKeys.updatedIncomplete)
+        }
+    }
+    /// Version stamp recorded on the previous launch; used to recognize the first start after an update.
+    @Published private(set) var lastLaunchedAppVersion: String {
+        didSet {
+            defaults?.set(lastLaunchedAppVersion, forKey: OnboardingKeys.lastLaunchedVersion)
+        }
+    }
+    /// True after the user clicked "Reopen Hyperglide" from step 4 so the next launch knows a relaunch was tried.
+    /// Controlled key: never removed, reset to `false` once granted or onboarding finishes.
+    @Published private(set) var onboardingScreenRelaunchAttempted: Bool {
+        didSet {
+            defaults?.set(onboardingScreenRelaunchAttempted, forKey: OnboardingKeys.screenRelaunchAttempted)
+        }
+    }
+    /// Local calendar day ("yyyy-MM-dd") on which the user chose "Not now" for Screen Recording reminders, or `""`.
+    /// Controlled key: never removed.
+    @Published private(set) var permissionSnoozedDayScreen: String {
+        didSet {
+            defaults?.set(permissionSnoozedDayScreen, forKey: PermissionReminderKeys.snoozedDayScreen)
+        }
+    }
+    /// Local calendar day ("yyyy-MM-dd") on which the user chose "Not now" for Accessibility reminders, or `""`.
+    /// Controlled key: never removed.
+    @Published private(set) var permissionSnoozedDayClicking: String {
+        didSet {
+            defaults?.set(permissionSnoozedDayClicking, forKey: PermissionReminderKeys.snoozedDayClicking)
+        }
+    }
+    /// Local calendar day stamps ("yyyy-MM-dd") keyed by app name for per-app Accessibility denial "Not now" snoozes.
+    /// Kept separate from overall Accessibility so snoozing one app never silences general clicking reminders.
+    /// Controlled key: never removed.
+    @Published private(set) var permissionSnoozedDayAppControl: [String: String] {
+        didSet {
+            defaults?.set(permissionSnoozedDayAppControl, forKey: PermissionReminderKeys.snoozedDayAppControl)
+        }
+    }
+    /// Whether `defaults` already held non-fresh Hyperglide settings at `init` time (before migrations or edits).
+    let hasExistingProfileAtInit: Bool
     @Published var interfaceLanguage: InterfaceLanguage {
         didSet {
             guard let defaults else { return }
@@ -442,6 +595,7 @@ final class AppSettings: ObservableObject {
     init(defaults: UserDefaults? = .standard, preferredLanguages: [String] = Locale.preferredLanguages) {
         self.defaults = defaults
         self.preferredLanguages = preferredLanguages
+        self.hasExistingProfileAtInit = defaults.map(Self.detectExistingProfile(defaults:)) ?? false
         if let defaults {
             Self.migrateAnthropicModels55To56IfNeeded(defaults: defaults)
         }
@@ -453,7 +607,7 @@ final class AppSettings: ObservableObject {
         previouslyUsedProviders = Set(defaults?.stringArray(forKey: ProviderListKeys.usedBefore) ?? Array(remembered.keys))
         hiddenProviders = Set(defaults?.stringArray(forKey: ProviderListKeys.hidden) ?? [])
         savedProviders = Set(defaults?.stringArray(forKey: ProviderListKeys.saved) ?? [])
-        cliInstallCheck = defaults === UserDefaults.standard ? { AppSettings.cliLooksInstalled($0) } : { _ in false }
+        cliInstallCheck = (defaults === UserDefaults.standard || defaults === TrackedSettingsDefaults.live) ? { AppSettings.cliLooksInstalled($0) } : { _ in false }
         effort = defaults?.string(forKey: Keys.effort) ?? "low"
         codexEfforts = defaults?.dictionary(forKey: Keys.codexEfforts) as? [String: String] ?? [:]
         mouseSpeed = MouseSpeed(rawValue: defaults?.string(forKey: Keys.mouseSpeed) ?? "") ?? .fast
@@ -515,7 +669,23 @@ final class AppSettings: ObservableObject {
         checksForUpdates = defaults?.object(forKey: UpdateKeys.checks) as? Bool ?? true
         hasSeenInterpretationNotice = defaults?.bool(forKey: InterpretationKeys.noticeSeen) ?? false
         confirmEveryChange = defaults.map(Self.migrateLegacyWorkModeIfNeeded(defaults:)) ?? false
-        hasCompletedOnboarding = defaults?.bool(forKey: Keys.onboarded) ?? false
+        let storedOutcome = (defaults?.string(forKey: OnboardingKeys.outcome))
+            .flatMap(OnboardingOutcome.init(rawValue:)) ?? .none
+        onboardingOutcome = storedOutcome
+        hasCompletedOnboarding = (defaults?.bool(forKey: Keys.onboarded) ?? false) || storedOutcome != .none
+        let storedStepKey = defaults?.string(forKey: OnboardingKeys.currentStep) ?? ""
+        onboardingStep = storedOutcome == .none && !(defaults?.bool(forKey: Keys.onboarded) ?? false)
+            ? OnboardingPage(storageKey: storedStepKey)
+            : nil
+        let storedDraft = defaults?.string(forKey: OnboardingKeys.aiDraftProvider)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        onboardingAIDraftProvider = Self.isKnownProvider(storedDraft) ? storedDraft : ""
+        onboardingUpdatedIncomplete = defaults?.bool(forKey: OnboardingKeys.updatedIncomplete) ?? false
+        lastLaunchedAppVersion = defaults?.string(forKey: OnboardingKeys.lastLaunchedVersion) ?? ""
+        onboardingScreenRelaunchAttempted = defaults?.bool(forKey: OnboardingKeys.screenRelaunchAttempted) ?? false
+        permissionSnoozedDayScreen = defaults?.string(forKey: PermissionReminderKeys.snoozedDayScreen) ?? ""
+        permissionSnoozedDayClicking = defaults?.string(forKey: PermissionReminderKeys.snoozedDayClicking) ?? ""
+        permissionSnoozedDayAppControl = (defaults?.dictionary(forKey: PermissionReminderKeys.snoozedDayAppControl) as? [String: String]) ?? [:]
         aiActivationState = defaults.map(Self.resolveInitialAIActivation(defaults:)) ?? .unconfigured
         let savedLanguage = InterfaceLanguage(rawValue: defaults?.string(forKey: Keys.interfaceLanguage) ?? "") ?? .system
         interfaceLanguage = savedLanguage
@@ -845,7 +1015,13 @@ final class AppSettings: ObservableObject {
     /// never grants or revokes.
     func setAppleSpeechConsent(_ consent: AppleSpeechConsent) {
         guard let defaults else { return }
+        if consent == .denied {
+            privacyMarkerHandler?.recordPrivacyTightening(.appleSpeechConsent)
+        }
         defaults.set(consent.rawValue, forKey: SpeechConsentKeys.appleSpeech)
+        if consent == .granted {
+            privacyMarkerHandler?.clearPrivacyTightening(.appleSpeechConsent)
+        }
         guard appleSpeechConsent != consent else { return }
         appleSpeechConsent = consent
     }
@@ -857,15 +1033,130 @@ final class AppSettings: ObservableObject {
     var usesClaudeCode: Bool { isAIActivated && apiPreset == nil }
     var barModelID: String { isAIActivated ? model : Self.unselectedModelID }
     var canCompleteOnboarding: Bool { isAIActivated || isAISkipped }
+    /// Once completed or skipped, onboarding never comes back on its own, even if permissions are missing.
+    var isOnboardingFinished: Bool { hasCompletedOnboarding || onboardingOutcome != .none }
 
     func needsSetup(missingRequiredPermissions: Bool) -> Bool {
-        !hasCompletedOnboarding || missingRequiredPermissions
+        !isOnboardingFinished
     }
 
-    /// True when onboarding already completed earlier and reopened solely because required macOS
-    /// permissions were revoked — AI choice or skip state must remain untouched.
+    /// True when onboarding already completed earlier and reopened while required macOS permissions are missing.
     func onboardingReturnsForPermissionsOnly(missingRequiredPermissions: Bool) -> Bool {
-        hasCompletedOnboarding && missingRequiredPermissions && canCompleteOnboarding
+        isOnboardingFinished && missingRequiredPermissions && canCompleteOnboarding
+    }
+
+    /// Saves the current step immediately while onboarding is unfinished. Ignored once completed or skipped.
+    func recordOnboardingStep(_ page: OnboardingPage) {
+        guard !isOnboardingFinished else { return }
+        if onboardingUpdatedIncomplete { onboardingUpdatedIncomplete = false }
+        if onboardingStep != page { onboardingStep = page }
+    }
+
+    /// Saves the non-secret AI provider draft for step 3 while onboarding is unfinished. Never activates AI.
+    func recordOnboardingAIDraft(_ providerID: String) {
+        guard !isOnboardingFinished else { return }
+        let normalized = Self.isKnownProvider(providerID) ? providerID : ""
+        if onboardingAIDraftProvider != normalized { onboardingAIDraftProvider = normalized }
+    }
+
+    /// Marks onboarding finished through the wizard and clears transient progress to terminal values.
+    func markOnboardingCompleted() {
+        ensureAIMigrationMarkedIfUnconfigured()
+        if onboardingOutcome != .completed { onboardingOutcome = .completed }
+        if !hasCompletedOnboarding { hasCompletedOnboarding = true }
+        if onboardingStep != nil { onboardingStep = nil }
+        if !onboardingAIDraftProvider.isEmpty { onboardingAIDraftProvider = "" }
+        if onboardingUpdatedIncomplete { onboardingUpdatedIncomplete = false }
+        if onboardingScreenRelaunchAttempted { onboardingScreenRelaunchAttempted = false }
+    }
+
+    /// Marks onboarding ended via "Skip setup" without changing active AI or any user settings.
+    /// Once onboarding is already finished, "Skip setup" writes nothing at all.
+    func markOnboardingSkipped() {
+        guard !isOnboardingFinished else { return }
+        ensureAIMigrationMarkedIfUnconfigured()
+        if onboardingOutcome != .skipped { onboardingOutcome = .skipped }
+        if !hasCompletedOnboarding { hasCompletedOnboarding = true }
+        if onboardingStep != nil { onboardingStep = nil }
+        if !onboardingAIDraftProvider.isEmpty { onboardingAIDraftProvider = "" }
+        if onboardingUpdatedIncomplete { onboardingUpdatedIncomplete = false }
+        if onboardingScreenRelaunchAttempted { onboardingScreenRelaunchAttempted = false }
+    }
+
+    /// Records whether the user explicitly triggered a relaunch from the Screen permission step.
+    func setOnboardingScreenRelaunchAttempted(_ attempted: Bool) {
+        if onboardingScreenRelaunchAttempted != attempted {
+            onboardingScreenRelaunchAttempted = attempted
+        }
+    }
+
+    /// Local calendar day stamp ("yyyy-MM-dd") when the user chose "Not now" for `kind`, or `""`.
+    func permissionReminderSnoozedDay(for kind: PermissionKind) -> String {
+        switch kind {
+        case .screenRecording: return permissionSnoozedDayScreen
+        case .accessibility: return permissionSnoozedDayClicking
+        case .microphone, .speechRecognition: return ""
+        }
+    }
+
+    /// Persists the local calendar day stamp for "Not now" without ever removing the controlled key.
+    func setPermissionReminderSnoozedDay(_ day: String, for kind: PermissionKind) {
+        switch kind {
+        case .screenRecording:
+            if permissionSnoozedDayScreen != day { permissionSnoozedDayScreen = day }
+        case .accessibility:
+            if permissionSnoozedDayClicking != day { permissionSnoozedDayClicking = day }
+        case .microphone, .speechRecognition:
+            break
+        }
+    }
+
+    /// Local calendar day stamp ("yyyy-MM-dd") when the user chose "Not now" for per-app denial of `appName`, or `""`.
+    func permissionReminderSnoozedDay(forApp appName: String) -> String {
+        let key = appName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return "" }
+        return permissionSnoozedDayAppControl[key] ?? ""
+    }
+
+    /// Persists the local calendar day stamp for per-app denial of `appName` (separate from overall Accessibility).
+    func setPermissionReminderSnoozedDay(_ day: String, forApp appName: String) {
+        let key = appName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return }
+        if permissionSnoozedDayAppControl[key] != day {
+            var next = permissionSnoozedDayAppControl
+            next[key] = day
+            permissionSnoozedDayAppControl = next
+        }
+    }
+
+    /// Records the running version stamp after the launch policy has been evaluated.
+    func recordLaunchedVersion(_ version: String, markUpdatedIncomplete: Bool) {
+        if markUpdatedIncomplete, !isOnboardingFinished, onboardingStep == nil, !onboardingUpdatedIncomplete {
+            onboardingUpdatedIncomplete = true
+        }
+        let trimmed = version.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, lastLaunchedAppVersion != trimmed else { return }
+        lastLaunchedAppVersion = trimmed
+    }
+
+    /// Ensures setting `hasCompletedOnboarding = true` on a new profile never triggers the 0.5.1 auto-activation heuristic.
+    private func ensureAIMigrationMarkedIfUnconfigured() {
+        guard let defaults, aiActivationState == .unconfigured, !defaults.bool(forKey: ActivationKeys.aiMigrationDone) else {
+            return
+        }
+        defaults.set(AIActivationState.unconfigured.rawValue, forKey: ActivationKeys.aiActivationState)
+        defaults.set(true, forKey: ActivationKeys.aiMigrationDone)
+    }
+
+    /// Detects whether `defaults` holds settings from an existing profile (excluding a brand-new `SettingsGuard` fresh start).
+    nonisolated static func detectExistingProfile(defaults: UserDefaults) -> Bool {
+        let startedFresh = defaults.object(forKey: ControlledSettings.startedFreshKey) != nil
+        let freshOnlyKeys = Set(strictPrivacy.keys)
+        for key in savedKeys where key != OnboardingKeys.lastLaunchedVersion {
+            if startedFresh && freshOnlyKeys.contains(key) { continue }
+            if defaults.object(forKey: key) != nil { return true }
+        }
+        return false
     }
 
     /// Activates AI with `newModel` (or the current model). The provider becomes a saved connection, shown again
@@ -936,6 +1227,11 @@ final class AppSettings: ObservableObject {
             return stored
         }
         if defaults.bool(forKey: ActivationKeys.aiMigrationDone) {
+            return .unconfigured
+        }
+        if let outcomeRaw = defaults.string(forKey: OnboardingKeys.outcome),
+           let outcome = OnboardingOutcome(rawValue: outcomeRaw),
+           outcome != .none {
             return .unconfigured
         }
         let savedModel = defaults.string(forKey: Keys.model)?
@@ -1420,5 +1716,66 @@ final class AppSettings: ObservableObject {
     /// Keys of one-time Anthropic model migrations (0.6.0 stable), outside `Keys` so pre-rename key parity checks remain exact.
     private enum AnthropicModelMigrationKeys {
         static let migrated55To56 = "migration.anthropicModels55To56.v060"
+    }
+
+    /// Keys of the seven-step onboarding and update detection (Preview 9), outside `Keys` for pre-rename parity.
+    /// Controlled keys: never removed, only set to terminal values (`""` / `false`).
+    private enum OnboardingKeys {
+        static let outcome = "onboardingOutcome"
+        static let currentStep = "onboardingCurrentStep"
+        static let aiDraftProvider = "onboardingAIDraftProvider"
+        static let updatedIncomplete = "onboardingUpdatedIncomplete"
+        static let lastLaunchedVersion = "lastLaunchedAppVersion"
+        static let screenRelaunchAttempted = "onboardingScreenRelaunchAttempted"
+    }
+
+    /// Keys of per-permission "Not now" snooze day stamps (Preview 9). Controlled keys: never removed.
+    private enum PermissionReminderKeys {
+        static let snoozedDayScreen = "permissionReminderSnoozedDayScreen"
+        static let snoozedDayClicking = "permissionReminderSnoozedDayClicking"
+        static let snoozedDayAppControl = "permissionReminderSnoozedDayAppControl"
+    }
+}
+
+// MARK: - What the start check knows about these settings
+
+extension AppSettings {
+    /// Every key above, for `ControlledSettings`. `SettingsGuardTests` fails when one is missing here.
+    nonisolated static let savedKeys: [String] = [
+        Keys.model, Keys.baseURLs, Keys.imageModes, Keys.providerModels, Keys.effort, Keys.codexEfforts, Keys.mouseSpeed,
+        Keys.screenshotPolicy, Keys.screenshotWidth, Keys.maxSteps, Keys.custom, Keys.claudePath, Keys.voiceLocale,
+        Keys.voiceInputDeviceUID, Keys.voiceInputDeviceName, Keys.pushToTalk, Keys.hybridBar, Keys.voiceCommitMode,
+        Keys.voicePause, Keys.voiceAccuracy, Keys.localPushToTalk, Keys.commandAliases, Keys.speak, Keys.hotKey,
+        Keys.conversationHotKey, Keys.astraClipHotKey, Keys.astraClipConsent, Keys.keepAnnotations, Keys.dismissOnMouseMove,
+        Keys.appearance, Keys.pauseOnInput, Keys.instantCommands, Keys.onboarded, Keys.interfaceLanguage,
+        ProviderListKeys.hidden, ProviderListKeys.saved, ProviderListKeys.usedBefore,
+        ActivationKeys.aiActivationState, ActivationKeys.aiMigrationDone,
+        LegacyWorkModeKeys.workMode,
+        SpeechConsentKeys.appleSpeech,
+        CommandKeys.disabled,
+        InterpretationKeys.enabled, InterpretationKeys.noticeSeen,
+        UpdateKeys.checks,
+        ConfirmationKeys.confirmEveryChange, ConfirmationKeys.migratedLegacyWorkMode,
+        AnthropicModelMigrationKeys.migrated55To56,
+        OnboardingKeys.outcome, OnboardingKeys.currentStep, OnboardingKeys.aiDraftProvider,
+        OnboardingKeys.updatedIncomplete, OnboardingKeys.lastLaunchedVersion, OnboardingKeys.screenRelaunchAttempted,
+        PermissionReminderKeys.snoozedDayScreen, PermissionReminderKeys.snoozedDayClicking,
+        PermissionReminderKeys.snoozedDayAppControl,
+    ]
+
+    /// The six privacy settings of the Preview 9 spec in their stricter form, as saved values: what new settings start
+    /// with after unreadable ones. Both consents are not given, so Hyperglide asks again.
+    nonisolated static var strictPrivacy: [String: Any] {
+        [
+            Keys.astraClipConsent: false,
+            SpeechConsentKeys.appleSpeech: AppleSpeechConsent.undecided.rawValue,
+            // For every provider at once: each one's own choice counts only when this isn't "never".
+            Keys.screenshotPolicy: ScreenshotPolicy.never.rawValue,
+            InterpretationKeys.enabled: false,
+            ConfirmationKeys.confirmEveryChange: true,
+            // Speech without Apple, together with the engine it uses.
+            Keys.localPushToTalk: true,
+            Keys.voiceAccuracy: VoiceAccuracy.parakeetV3.rawValue,
+        ]
     }
 }

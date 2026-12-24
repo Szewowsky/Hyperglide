@@ -205,14 +205,48 @@ extension ActionExecuting {
     public var isIdle: Bool { false }
 }
 
+/// A macOS privacy permission needed to continue a task or command.
+public enum PermissionRequirement: Equatable, Sendable {
+    case screenRecording
+    /// Missing overall Accessibility permission (`appName == nil`) or macOS denied control of a specific app
+    /// (`kAXErrorAPIDisabled` / `-25211` while overall permission is granted).
+    case accessibility(appName: String?)
+}
+
 @MainActor
 public protocol ActionExecutorDelegate: AnyObject {
     func executorWillPerform(_ action: Action, description: String)
     func executorDidFail(_ action: Action, error: String)
     /// For `confirm`: return true to continue. Returning false makes the executor cancel the rest of the queue.
     func executorNeedsConfirmation(_ message: String) async -> Bool
+    /// The same with how the question may be approved. The executor always asks this way.
+    func executorNeedsConfirmation(_ message: String, answer: ConsentAnswer) async -> Bool
+    /// The same with structured display data built from `ConsentSnapshot` (nil for freeform/model questions).
+    func executorNeedsConfirmation(_ message: String, answer: ConsentAnswer, prompt: ConsentPrompt?) async -> Bool
+    /// The same with explicit question source (`.model` only for model `confirm` actions).
+    func executorNeedsConfirmation(_ message: String, answer: ConsentAnswer, prompt: ConsentPrompt?, source: ConsentSource) async -> Bool
     /// For `say`.
     func executorDidSay(_ text: String)
+    /// Control was refused because macOS permission is missing or denied for a specific app.
+    /// The task must stop immediately without retrying via another method.
+    func executorDidRequirePermission(_ requirement: PermissionRequirement)
+}
+
+extension ActionExecutorDelegate {
+    /// For one that shows no button.
+    public func executorNeedsConfirmation(_ message: String, answer: ConsentAnswer) async -> Bool {
+        await executorNeedsConfirmation(message)
+    }
+
+    public func executorNeedsConfirmation(_ message: String, answer: ConsentAnswer, prompt: ConsentPrompt?) async -> Bool {
+        await executorNeedsConfirmation(message, answer: answer)
+    }
+
+    public func executorNeedsConfirmation(_ message: String, answer: ConsentAnswer, prompt: ConsentPrompt?, source: ConsentSource) async -> Bool {
+        await executorNeedsConfirmation(message, answer: answer, prompt: prompt)
+    }
+
+    public func executorDidRequirePermission(_ requirement: PermissionRequirement) {}
 }
 
 /// The user-facing surface the agent loop reports to (the command panel).
@@ -228,6 +262,12 @@ public protocol AgentUI: AnyObject {
     func agentSaying(_ text: String?)
     func agentError(_ text: String)
     func agentConfirm(_ question: String) async -> Bool
+    /// The same with how the question may be approved. The agent always asks this way.
+    func agentConfirm(_ question: String, answer: ConsentAnswer) async -> Bool
+    /// The same with structured display data built from `ConsentSnapshot` (nil for freeform/model questions).
+    func agentConfirm(_ question: String, answer: ConsentAnswer, prompt: ConsentPrompt?) async -> Bool
+    /// The same with explicit question source (`.model` only for model `confirm` actions).
+    func agentConfirm(_ question: String, answer: ConsentAnswer, prompt: ConsentPrompt?, source: ConsentSource) async -> Bool
     func agentMetrics(_ metrics: TurnMetrics)
     /// A new task started (the panel may clear old messages).
     func agentTaskStarted(_ instruction: String)
@@ -239,13 +279,25 @@ public protocol AgentUI: AnyObject {
     /// together with any offer to send it again. Nothing the user saved or is writing is meant. `unsent`: the running
     /// task's words that never went out, if any; only those may be offered again.
     func agentConnectionChanged(unsent: String?)
+    /// A task stopped because a required macOS permission is missing or macOS denied control of a specific app.
+    /// `instruction` is kept in the bar field and never resumed automatically.
+    func agentMissingPermission(_ requirement: PermissionRequirement, instruction: String?)
 }
 
 extension AgentUI {
+    /// For one that shows no button.
+    public func agentConfirm(_ question: String, answer: ConsentAnswer) async -> Bool { await agentConfirm(question) }
+    public func agentConfirm(_ question: String, answer: ConsentAnswer, prompt: ConsentPrompt?) async -> Bool {
+        await agentConfirm(question, answer: answer)
+    }
+    public func agentConfirm(_ question: String, answer: ConsentAnswer, prompt: ConsentPrompt?, source: ConsentSource) async -> Bool {
+        await agentConfirm(question, answer: answer, prompt: prompt)
+    }
     public func agentSaying(_ text: String?) {}
     public func agentNeedsAISetup(for instruction: String) {}
     public func agentInstructionNotSent(_ instruction: String) {}
     public func agentConnectionChanged(unsent: String?) {}
+    public func agentMissingPermission(_ requirement: PermissionRequirement, instruction: String?) {}
 }
 
 /// The model backend: a long-lived `claude -p --input-format stream-json` process.

@@ -160,11 +160,15 @@ public enum RiskGate {
     /// apps put in a button's accessible name are left out: a parenthesized or bracketed part and anything
     /// from a modifier glyph on ("Send (⌘Enter)" needs only "send").
     static func waiverWords(_ label: String) -> Set<String> {
+        let needed = Set(words(withoutHints(label))).subtracting(waiverStopwords)
+        return needed.isEmpty ? Set(words(label)).subtracting(waiverStopwords) : needed
+    }
+
+    static func withoutHints(_ label: String) -> String {
         var core = String(String.UnicodeScalarView(label.unicodeScalars.filter { $0.properties.generalCategory != .format }))
         core = core.replacingOccurrences(of: #"\([^)]*\)|\[[^\]]*\]"#, with: " ", options: .regularExpression)
         if let glyph = core.firstIndex(where: { "⌘⌥⇧⌃".contains($0) }) { core = String(core[..<glyph]) }
-        let needed = Set(words(core)).subtracting(waiverStopwords)
-        return needed.isEmpty ? Set(words(label)).subtracting(waiverStopwords) : needed
+        return core
     }
 
     /// Whether a model-written `confirm` names the same step as the gate's question, so asking again
@@ -256,6 +260,14 @@ public enum RiskGate {
 
     /// Label beginnings (whole words, diacritic-folded) of buttons that send, publish, pay or delete.
     private static let riskyPhrases: [[String]] = sendPhrases + publishPhrases + paymentPhrases + deletePhrases
+
+    /// Whether a question or a label speaks of deleting, logging out or paying anywhere in it. A wrong yes only takes Return away.
+    static func mentionsDeletionOrPayment(_ text: String) -> Bool {
+        let words = words(text)
+        return (deletePhrases + paymentPhrases).contains { phrase in
+            words.indices.contains { words[$0...].starts(with: phrase) }
+        }
+    }
 
     /// The element a click lands on: by id, or the smallest element of `roles` (any role for nil) under a point.
     public static func element(at target: Target, in screen: ScreenObservation,
@@ -426,10 +438,16 @@ public enum RiskGate {
 
     /// Return with any modifiers, and the control characters a shell reads as Return.
     public static func runsTerminalLine(_ combo: KeyCombo, bundleID: String?) -> Bool {
-        guard isTerminal(bundleID: bundleID) else { return false }
+        isTerminal(bundleID: bundleID) && wouldRunLine(combo)
+    }
+
+    private static func wouldRunLine(_ combo: KeyCombo) -> Bool {
         if combo.key == "return" || combo.key == "keypadenter" { return true }
         return combo.modifiers.contains(.control) && ["j", "m", "o"].contains(combo.key)
     }
+
+    /// Whether `combo`, pressed in a terminal, runs a line or pastes.
+    public static func wouldRunOrPaste(_ combo: KeyCombo) -> Bool { wouldRunLine(combo) || combo.pastes }
 
     /// A menu item or button that puts the clipboard or the selection where the insertion point is.
     public static func pastes(_ element: UIElementInfo) -> Bool {
@@ -568,6 +586,14 @@ public enum LiveKeyCheck {
         /// The text of that sheet or window, nil when it wasn't read (see `needsContainerText`).
         public var containerText: String?
 
+        /// The key would press the same buttons, with the same warning around them.
+        public func isSame(as other: Target) -> Bool {
+            func same(_ one: UIElementInfo?, _ two: UIElementInfo?) -> Bool {
+                one?.role == two?.role && one?.label == two?.label && one?.enabled == two?.enabled
+            }
+            return same(focused, other.focused) && same(defaultButton, other.defaultButton) && containerText == other.containerText
+        }
+
         public init(focused: UIElementInfo?, defaultButton: UIElementInfo?, containerText: String? = nil) {
             self.focused = focused
             self.defaultButton = defaultButton
@@ -628,15 +654,27 @@ public enum LiveKeyCheck {
         }
     }
 
+    /// The buttons `key` presses.
+    static func pressed(key: String, target: Target) -> [UIElementInfo] {
+        candidates(key: key, focused: target.focused, defaultButton: target.defaultButton).map(\.element)
+    }
+
     /// The question to ask before pressing `key` ("return", "keypadenter" or "space"), or nil.
     public static func question(key: String, target: Target, appName: String) -> Question? {
+        questions(key: key, target: target, appName: appName).first
+    }
+
+    /// One for every button that needs it.
+    static func questions(key: String, target: Target, appName: String) -> [Question] {
+        var result: [Question] = []
         for (element, isDefault) in candidates(key: key, focused: target.focused, defaultButton: target.defaultButton) {
             let label = ObservationFormatter.clean(element.label, max: 40)
             if let risky = RiskGate.riskyLabel(element) {
                 let text = isDefault
                     ? L10n.format("risk.live_default", appName, risky)
                     : L10n.format("risk.key_focused", risky, appName)
-                return Question(text: text, operation: RiskGate.classifyOperation(label: risky), waiverWords: RiskGate.waiverWords(risky))
+                result.append(Question(text: text, operation: RiskGate.classifyOperation(label: risky), waiverWords: RiskGate.waiverWords(risky)))
+                continue
             }
             guard let containerText = target.containerText else { continue }
             var inDialog = element
@@ -645,10 +683,10 @@ public enum LiveKeyCheck {
                 let text = isDefault
                     ? L10n.format("risk.live_default_warning", appName, label, warning)
                     : L10n.format("risk.key_focused_warning", label, appName, warning)
-                return Question(text: text, operation: .submit, waiverWords: [])
+                result.append(Question(text: text, operation: .submit, waiverWords: []))
             }
         }
-        return nil
+        return result
     }
 }
 

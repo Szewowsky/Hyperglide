@@ -77,7 +77,7 @@ final class UpdateRig {
     var busy: UpdateBlocker?
     lazy var blocker: (UpdateQuiet.Moment) -> UpdateBlocker? = { [unowned self] moment in
         guard let busy = self.busy else { return nil }
-        let onlyRestart: Set<UpdateBlocker> = [.draft, .openEditor, .voiceModelDownload]
+        let onlyRestart: Set<UpdateBlocker> = [.draft, .openEditor, .voiceModelDownload, .savingSettings, .settingsSaveFailed]
         return moment == .prompt && onlyRestart.contains(busy) ? nil : busy
     }
     private(set) var announced: [String] = []

@@ -87,6 +87,8 @@ enum CommandBarSurface: Equatable {
         var clip = false
         /// A local result or clip can be the only message, even after its banner has collapsed.
         var hasStandaloneReply = false
+        /// A missing macOS permission notice is shown below the field.
+        var hasPermissionNotice = false
     }
 
     static func resolve(_ s: Inputs) -> CommandBarSurface {
@@ -98,7 +100,7 @@ enum CommandBarSurface: Equatable {
         if s.newestIsError && !s.errorDismissed { return .error }
         if s.panelIsKey { return s.messageCount > 1 || s.hasStandaloneReply ? .conversation : .typing }
         if s.hasOutcome { return .finished }
-        if s.hasInput { return .typing }
+        if s.hasInput || s.hasPermissionNotice { return .typing }
         return .resting
     }
 }
@@ -465,6 +467,53 @@ struct ActionConfirmationInput: Equatable {
 
 // MARK: - Model
 
+/// One-sentence notice shown in the command bar when a command stopped due to a missing macOS permission
+/// or per-app control denial.
+struct CommandBarPermissionNotice: Equatable, Sendable {
+    enum PrimaryAction: Equatable, Sendable {
+        /// Opens System Settings and shows the floating Permission Card.
+        case turnOnWithCard
+        /// Opens System Settings only (per-app denial on macOS 27.3+: no Permission Card).
+        case openSystemSettingsOnly
+        /// Relaunches Hyperglide so macOS refreshes cached Screen Recording status.
+        case relaunch
+    }
+
+    var requirement: PermissionRequirement
+    var message: String
+    /// True when action buttons are offered; false when reminders for this permission
+    /// were snoozed until the end of the day (the command still briefly states why it did not run).
+    var showsActions: Bool
+    var primaryAction: PrimaryAction = .turnOnWithCard
+    var secondaryAction: PrimaryAction? = nil
+
+    var kind: PermissionKind {
+        switch requirement {
+        case .screenRecording: return .screenRecording
+        case .accessibility: return .accessibility
+        }
+    }
+
+    var primaryButtonTitleKey: String {
+        Self.titleKey(for: primaryAction)
+    }
+
+    var secondaryButtonTitleKey: String? {
+        secondaryAction.map(Self.titleKey(for:))
+    }
+
+    private static func titleKey(for action: PrimaryAction) -> String {
+        switch action {
+        case .turnOnWithCard: return "permission.missing.action.turn_on"
+        case .openSystemSettingsOnly: return "permission.action.open_settings"
+        case .relaunch: return "permission.missing.action.reopen"
+        }
+    }
+}
+
+/// The confirmation card's buttons, in the order of Tab.
+enum ConfirmationButton: CaseIterable, Hashable { case cancel, approve }
+
 /// State behind the command panel's SwiftUI content. Owned and driven by `CommandPanelController`.
 @MainActor
 final class CommandPanelModel: ObservableObject {
@@ -511,6 +560,15 @@ final class CommandPanelModel: ObservableObject {
     @Published var activity: String?
     /// The pending confirmation question, if any.
     @Published var confirmation: String? { didSet { refreshSurface() } }
+    /// Safe structured fields built directly from `ConsentSnapshot`, nil for freeform/model questions.
+    @Published var confirmationPrompt: ConsentPrompt?
+    /// Explicit origin of the active confirmation question (`.model` only for model-initiated `confirm` actions).
+    @Published var confirmationSource: ConsentSource = .app
+    /// What the approving button says and whether Return may press it.
+    @Published var confirmationAnswer = ConsentAnswer.plain
+    /// The card's button the keyboard is on; nil while it is in the field. Tab moves it whatever macOS's keyboard navigation
+    /// setting says, so it is the bar's own, not the system's focus.
+    @Published var confirmationFocus: ConfirmationButton?
     /// Identity of the active confirmation card: an answer for an older or withdrawn card is ignored.
     @Published var confirmationID: UUID?
     /// The last approval attempt on the confirmation card was not conscious human input: the card stays and says so.
@@ -518,13 +576,23 @@ final class CommandPanelModel: ObservableObject {
     /// The confirmation card is actively shielded from screen capture while streaming/presentation mode is on.
     @Published var confirmationPrivateInCapture = false
     /// The panel has keyboard focus, so Return / Escape reach it (the confirm card shows those keys only then).
-    @Published var panelIsKey = false { didSet { refreshSurface() } }
+    @Published var panelIsKey = false {
+        didSet {
+            if !panelIsKey, confirmationFocus != nil { confirmationFocus = nil }
+            refreshSurface()
+        }
+    }
     @Published var metrics: TurnMetrics?
     @Published var setupHint: String?
     @Published var setupHintActionTitle: String?
     /// Localization key of what the action does, for VoiceOver; translated where it is shown.
     @Published var setupHintActionHintKey: String?
     var onSetupHintAction: (() -> Void)?
+    /// Missing macOS permission notice shown in the bar without opening Settings automatically.
+    @Published var permissionNotice: CommandBarPermissionNotice? { didSet { refreshSurface() } }
+    var onPermissionPrimaryAction: (CommandBarPermissionNotice) -> Void = { _ in }
+    var onPermissionSecondaryAction: (CommandBarPermissionNotice) -> Void = { _ in }
+    var onPermissionNotNow: (PermissionRequirement) -> Void = { _ in }
     @Published var modelID: String
     /// The model picked from a bar that is still being checked (mirrors `AppSettings.checkingModelID`); nil
     /// otherwise. Meanwhile nothing is sent, Try Again waits and the pill keeps the previous model.
@@ -761,6 +829,7 @@ final class CommandPanelModel: ObservableObject {
     /// Keep all task, permission, error and clip controls on their existing surfaces.
     var usesHybridCard: Bool {
         guard hybridBar else { return false }
+        if permissionNotice != nil { return false }
         switch surface {
         case .typing: return setupHint == nil
         case .finished, .conversation: return latestReply != nil && outcome != .stopped
@@ -804,9 +873,9 @@ final class CommandPanelModel: ObservableObject {
         switch surface {
         case .resting, .clip: return false
         case .listening, .transcribing: return voiceReply != nil
-        case .typing: return setupHint != nil
+        case .typing: return permissionNotice != nil || setupHint != nil
         case .working: return latestReply != nil
-        case .finished: return latestReply != nil || setupHint != nil
+        case .finished: return latestReply != nil || permissionNotice != nil || setupHint != nil
         case .steering: return showsHistory || latestReply != nil
         case .confirming, .conversation: return true
         case .error: return newestError != nil
@@ -841,7 +910,8 @@ final class CommandPanelModel: ObservableObject {
             messageCount: messages.count,
             hasOutcome: outcome != nil,
             clip: clipStatus != nil,
-            hasStandaloneReply: messages.count == 1 && latestReply != nil))
+            hasStandaloneReply: messages.count == 1 && latestReply != nil,
+            hasPermissionNotice: permissionNotice != nil))
         guard next != surface else { return }
         surface = next
         // A disappearing toolbar can outlive its replacement during a resize.

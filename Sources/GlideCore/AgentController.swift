@@ -43,6 +43,9 @@ public final class AgentController: ActionExecutorDelegate {
     private var repeatStreak = 0
     /// The task's first message, until it has been sent (a steer before then folds into it).
     private var unsentTaskInstruction: String?
+    /// Ordered instructions of the running task (original prompt followed by every steer), kept so the bar can
+    /// preserve all of them line-by-line when a missing permission stops the task.
+    private var currentTaskInstructions: [String] = []
     private var pendingSteer: String?
     /// A steer is waiting for the interrupted turn's `result` before it is sent.
     private var steerAwaitsInterruptedResult = false
@@ -241,6 +244,7 @@ public final class AgentController: ActionExecutorDelegate {
         batchFailure = nil
         clearSteer()
         unsentTaskInstruction = nil
+        currentTaskInstructions = []
         returnableInstruction = nil
         taskAwaitsCLI = false
         phaseBeforeConfirm = nil
@@ -390,13 +394,25 @@ public final class AgentController: ActionExecutorDelegate {
     }
 
     public func executorNeedsConfirmation(_ message: String) async -> Bool {
+        await executorNeedsConfirmation(message, answer: .plain, prompt: nil, source: .app)
+    }
+
+    public func executorNeedsConfirmation(_ message: String, answer: ConsentAnswer) async -> Bool {
+        await executorNeedsConfirmation(message, answer: answer, prompt: nil, source: .app)
+    }
+
+    public func executorNeedsConfirmation(_ message: String, answer: ConsentAnswer, prompt: ConsentPrompt?) async -> Bool {
+        await executorNeedsConfirmation(message, answer: answer, prompt: prompt, source: .app)
+    }
+
+    public func executorNeedsConfirmation(_ message: String, answer: ConsentAnswer, prompt: ConsentPrompt?, source: ConsentSource) async -> Bool {
         guard phase.isBusy else { return false } // The task ended as the question came up.
         // Unknown effects are always blocked, before and after waiting for the user's answer.
         guard !refuseIfBlocked(.confirm(message)) else { return false }
         let gen = generation
         if phase != .confirming { phaseBeforeConfirm = phase }
         phase = .confirming
-        let approved = await ui.agentConfirm(message)
+        let approved = await ui.agentConfirm(message, answer: answer, prompt: prompt, source: source)
         guard gen == generation else { return false }
         let restored = phaseBeforeConfirm ?? .acting
         phaseBeforeConfirm = nil
@@ -411,6 +427,24 @@ public final class AgentController: ActionExecutorDelegate {
         guard !stopIfConnectionChanged() else { return false }
         phase = restored
         return true
+    }
+
+    public func executorDidRequirePermission(_ requirement: PermissionRequirement) {
+        stopForMissingPermission(requirement)
+    }
+
+    private func stopForMissingPermission(_ requirement: PermissionRequirement) {
+        let lines = currentTaskInstructions
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let instruction: String? = if !lines.isEmpty {
+            lines.joined(separator: "\n")
+        } else {
+            unsentTaskInstruction ?? pendingSteer
+        }
+        instantRunFailed = false
+        stop()
+        ui.agentMissingPermission(requirement, instruction: instruction)
     }
 
     public func executorDidSay(_ text: String) {
@@ -438,6 +472,7 @@ public final class AgentController: ActionExecutorDelegate {
         executor.isPaused = false
         instantRunFailed = false
         runsInstantly = true
+        currentTaskInstructions = [instruction]
         // Ends any dropping left from a task that ended on a failure, so these commands run. From here on the
         // feedback is about this request alone: if a command fails, that is all the model hears of it.
         _ = executor.takeFeedback()
@@ -520,6 +555,7 @@ public final class AgentController: ActionExecutorDelegate {
         taskAwaitsCLI = false
         executor.isPaused = false
         unsentTaskInstruction = instruction
+        currentTaskInstructions = [instruction]
         returnableInstruction = nil
         lastUnsent = nil
         taskConnection = current.connection
@@ -840,6 +876,7 @@ public final class AgentController: ActionExecutorDelegate {
         if let unsent = unsentTaskInstruction {
             // The task's first message hasn't gone out yet (still observing): fold the new words into it.
             unsentTaskInstruction = "\(unsent); \(instruction)"
+            currentTaskInstructions.append(instruction)
             if taskAwaitsCLI {
                 phase = .starting // It goes out once the CLI is found.
             } else {
@@ -851,6 +888,7 @@ public final class AgentController: ActionExecutorDelegate {
         phase = .thinking
 
         pendingSteer = pendingSteer.map { "\($0); \(instruction)" } ?? instruction
+        currentTaskInstructions.append(instruction)
         if turnInFlight {
             ignoredTurns += 1
             session.interrupt()
@@ -915,6 +953,12 @@ public final class AgentController: ActionExecutorDelegate {
         let clock = ContinuousClock()
         let started = clock.now
         guard var observation = await observeOnce(current, modelAsked: wantScreenshot, generation: gen) else { return }
+        if current.screenshotPolicy != .never,
+           !observation.screenRecordingAvailable,
+           current.screenshotPolicy == .always || wantScreenshot {
+            stopForMissingPermission(.screenRecording)
+            return
+        }
         var readStarted = started
         var settleMs: Int?
         if let settle, case .continuation = outgoing, !pendingBatch.isEmpty {
@@ -1570,6 +1614,7 @@ public final class AgentController: ActionExecutorDelegate {
         executor.taskEnded()
         keepsFeedback = keepFeedback
         executor.isPaused = false
+        currentTaskInstructions = []
         phase = .idle
         ui.agentActivity(nil)
         perf.finishAgent(.done)
@@ -1625,6 +1670,7 @@ public final class AgentController: ActionExecutorDelegate {
             (text: $0, connection: taskConnection, isProven: session.isRunning, mayReturn: true)
         }
         unsentTaskInstruction = nil
+        currentTaskInstructions = []
         returnableInstruction = nil
         taskAwaitsCLI = false
         phaseBeforeConfirm = nil

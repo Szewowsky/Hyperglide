@@ -66,7 +66,7 @@ enum APIKeyChange: Equatable {
 /// saved for another one is never handed out, from the cache or the Keychain.
 @MainActor
 final class APIKeyStore: ObservableObject {
-    static let shared = APIKeyStore(legacyDefaults: .standard, address: { AppSettings.shared.keyAddress(for: $0) })
+    static let shared = APIKeyStore(legacyDefaults: TrackedSettingsDefaults.live, address: { AppSettings.shared.keyAddress(for: $0) })
 
     /// Bumped on every change, and when the Keychain starts or stops refusing, so views and the app can react.
     @Published private(set) var revision = 0
@@ -364,7 +364,7 @@ final class APIKeyStore: ObservableObject {
 
     // MARK: Keys from 0.5.1
 
-    private static let legacyBindingsKey = "apiKeyLegacyAddresses"
+    nonisolated static let legacyBindingsKey = "apiKeyLegacyAddresses"
 
     /// Writes down, once, the address each provider had when keys didn't carry one yet. Call it at launch,
     /// after `LegacyDataMigration` and before anything can be edited. Later launches keep the first answer, so

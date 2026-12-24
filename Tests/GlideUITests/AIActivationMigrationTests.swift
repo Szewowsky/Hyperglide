@@ -137,8 +137,8 @@ final class AIActivationMigrationTests: XCTestCase {
         XCTAssertTrue(restarted.isAISkipped)
         XCTAssertFalse(restarted.needsSetup(missingRequiredPermissions: false))
 
-        // Revoked macOS permissions reopen onboarding for permissions only without resetting skip/AI state.
-        XCTAssertTrue(restarted.needsSetup(missingRequiredPermissions: true))
+        // Revoked macOS permissions never auto-reopen finished onboarding, and skip/AI state stays untouched.
+        XCTAssertFalse(restarted.needsSetup(missingRequiredPermissions: true))
         XCTAssertTrue(restarted.onboardingReturnsForPermissionsOnly(missingRequiredPermissions: true))
         XCTAssertEqual(restarted.aiActivationState, .skipped)
     }
@@ -357,7 +357,7 @@ final class AIActivationMigrationTests: XCTestCase {
 
             let window = controller.windowForTesting
             let flow = controller.flowForTesting
-            controller.pagerForTesting.skip()
+            controller.pagerForTesting.go(to: .ai)
             XCTAssertEqual(window.frame.width, 560, accuracy: 1)
 
             // Clean profile does not run Claude status check in background on prepare/appear.
@@ -377,7 +377,7 @@ final class AIActivationMigrationTests: XCTestCase {
             let texts = AccessibleTexts.all(in: window)
             let expectedSkipTitle = L10n.tr("onboarding.ai.skip", language: lang.resolved())
             XCTAssertTrue(texts.contains(expectedSkipTitle), "Expected skip button '\(expectedSkipTitle)' in \(texts)")
-            XCTAssertTrue(texts.contains { $0.contains(L10n.tr("onboarding.ai.choose_placeholder", language: lang.resolved())) })
+            XCTAssertTrue(texts.contains(L10n.tr("onboarding.ai.step.title", language: lang.resolved())))
 
             // Codex without confirmed ChatGPT session is never ready even though apiSetupProblem == nil.
             flow.selectProvider("codex")
@@ -583,7 +583,7 @@ final class AIActivationMigrationTests: XCTestCase {
             makeProviderState: { self.makeStubProviderState() }
         )
         controller.onFinish = { finishedCount.value += 1 }
-        controller.pagerForTesting.skip()
+        controller.pagerForTesting.go(to: .ai)
         let window = controller.windowForTesting
         let flow = controller.flowForTesting
         flow.onAppear()
@@ -597,30 +597,13 @@ final class AIActivationMigrationTests: XCTestCase {
         _ = AccessibleTexts.all(in: window)
         try? await Task.sleep(for: .milliseconds(30))
         let texts = AccessibleTexts.all(in: window)
-        XCTAssertTrue(texts.contains("Continue anyway"), "Expected Continue anyway button in \(texts)")
-        XCTAssertTrue(texts.contains("Skip for now"), "Expected Skip button in \(texts)")
-        XCTAssertTrue(texts.contains("Start"), "Expected Start button in \(texts)")
+        XCTAssertTrue(texts.contains("Skip setup"), "Expected Skip setup button in \(texts)")
+        XCTAssertTrue(texts.contains("Skip for now"), "Expected Skip for now button in \(texts)")
+        XCTAssertTrue(texts.contains("Connect"), "Expected Connect button in \(texts)")
 
-        // While Screen Recording is missing, neither Continue anyway nor Start may complete onboarding.
-        XCTAssertFalse(flow.canContinueAnyway)
-        XCTAssertFalse(flow.canStart)
-        flow.continueAnyway()
-        flow.start()
-        XCTAssertEqual(finishedCount.value, 0)
-        XCTAssertFalse(settings.hasCompletedOnboarding)
-        XCTAssertEqual(settings.aiActivationState, .unconfigured)
-
-        // Skipping AI still keeps Start disabled while Screen Recording is denied.
+        // Skipping AI on step 3 sets skipped state and advances; finishing on step 7 works even without Screen Recording.
         flow.skipAI()
         XCTAssertTrue(settings.isAISkipped)
-        XCTAssertFalse(flow.canStart)
-        flow.start()
-        XCTAssertEqual(finishedCount.value, 0)
-        XCTAssertFalse(settings.hasCompletedOnboarding)
-
-        // Once required permissions are granted, Start succeeds with AI still skipped.
-        perms.states[.screenRecording] = .granted
-        controller.refreshPermissionsForTesting()
         XCTAssertTrue(flow.canStart)
         flow.start()
 
@@ -697,7 +680,7 @@ final class AIActivationMigrationTests: XCTestCase {
                 makeProviderState: { self.makeStubProviderState() }
             )
             controller.onFinish = { finishedCount.value += 1 }
-            controller.pagerForTesting.skip()
+            controller.pagerForTesting.go(to: .ai)
 
             let draft = controller.draftSettingsForTesting
             let flow = controller.flowForTesting
@@ -724,8 +707,8 @@ final class AIActivationMigrationTests: XCTestCase {
             _ = AccessibleTexts.all(in: window)
             try? await Task.sleep(for: .milliseconds(30))
             let initialTexts = AccessibleTexts.all(in: window)
-            let startTitle = L10n.tr("onboarding.footer.start", language: lang.resolved())
-            XCTAssertTrue(initialTexts.contains(startTitle), "Missing '\(startTitle)' in \(initialTexts)")
+            let connectTitle = L10n.tr("onboarding.ai.connect", language: lang.resolved())
+            XCTAssertTrue(initialTexts.contains(connectTitle), "Missing '\(connectTitle)' in \(initialTexts)")
             XCTAssertTrue(flow.canStart)
 
             flow.start()
@@ -865,29 +848,35 @@ final class AIActivationMigrationTests: XCTestCase {
         XCTAssertTrue(controller.windowShouldClose(window))
         XCTAssertNil(flow.pendingDiscardAction)
 
+        // Non-key edits (like base URL on Ollama) do NOT prompt "Discard changes?" in Preview 9.
         XCTAssertTrue(draft.setBaseURL("http://192.168.1.60:11434", for: .ollama))
         XCTAssertTrue(flow.hasUnsavedChanges)
-        // Another server: nothing to use until its current list has the model.
+        XCTAssertFalse(flow.hasUnsavedTypedAPIKey)
         XCTAssertFalse(flow.offersUseModel)
         flow.providerState.refreshDraftModels(for: .ollama, settings: draft, keys: keys)
         await waitUntilTrue { flow.providerState.listServer != nil && !flow.providerState.refreshing }
         XCTAssertTrue(flow.offersUseModel)
-        // Picking the service already selected keeps the edit.
-        flow.selectProvider(ModelPreset.ollama.id)
+        XCTAssertTrue(controller.windowShouldClose(window))
         XCTAssertNil(flow.pendingDiscardAction)
-        XCTAssertEqual(draft.providerBaseURLs["ollama"], "http://192.168.1.60:11434")
 
-        // The close button and ⌘W, Esc or code, another service, Skip, Continue anyway: each asks first, and
-        // "Keep editing" keeps the draft.
+        // Typing an unsaved API key DOES prompt on close, Esc, another service, Skip, and Continue anyway.
+        flow.selectProvider(ModelPreset.openai.id)
+        flow.providerState.keyDraft = "sk-unsaved-draft"
+        XCTAssertTrue(flow.hasUnsavedTypedAPIKey)
+        // Picking the service already selected keeps the typed key.
+        flow.selectProvider(ModelPreset.openai.id)
+        XCTAssertNil(flow.pendingDiscardAction)
+        XCTAssertEqual(flow.providerState.keyDraft, "sk-unsaved-draft")
+
         XCTAssertFalse(controller.windowShouldClose(window))
         XCTAssertEqual(flow.pendingDiscardAction, .closeWindow)
         flow.cancelDiscard()
         XCTAssertFalse(controller.requestClose())
         XCTAssertEqual(flow.pendingDiscardAction, .closeWindow)
         flow.cancelDiscard()
-        flow.selectProvider(ModelPreset.openai.id)
-        XCTAssertEqual(flow.pendingDiscardAction, .selectProvider(ModelPreset.openai.id))
-        XCTAssertEqual(flow.selectedProviderTag, ModelPreset.ollama.id)
+        flow.selectProvider(ModelPreset.ollama.id)
+        XCTAssertEqual(flow.pendingDiscardAction, .selectProvider(ModelPreset.ollama.id))
+        XCTAssertEqual(flow.selectedProviderTag, ModelPreset.openai.id)
         flow.cancelDiscard()
         flow.skipAI()
         XCTAssertEqual(flow.pendingDiscardAction, .skipAI)
@@ -897,25 +886,21 @@ final class AIActivationMigrationTests: XCTestCase {
         flow.cancelDiscard()
         XCTAssertNil(flow.pendingDiscardAction)
         XCTAssertTrue(settings.isAIActivated)
-        XCTAssertEqual(draft.providerBaseURLs["ollama"], "http://192.168.1.60:11434")
-        XCTAssertEqual(flow.providerState.baseURLDraft, "http://192.168.1.60:11434")
+        XCTAssertEqual(flow.providerState.keyDraft, "sk-unsaved-draft")
 
-        // The view appearing again without a close keeps the draft.
+        // The view appearing again without a close keeps the typed key.
         flow.onAppear()
-        XCTAssertTrue(flow.hasUnsavedChanges)
+        XCTAssertTrue(flow.hasUnsavedTypedAPIKey)
 
-        // Discarding for another service: nothing written, and the abandoned address isn't back on return.
-        flow.selectProvider(ModelPreset.openai.id)
+        // Discarding for another service: nothing written, key dropped.
+        flow.selectProvider(ModelPreset.ollama.id)
         flow.confirmDiscard()
         XCTAssertNil(flow.pendingDiscardAction)
-        XCTAssertEqual(flow.selectedProviderTag, ModelPreset.openai.id)
+        XCTAssertEqual(flow.selectedProviderTag, ModelPreset.ollama.id)
+        XCTAssertEqual(flow.providerState.keyDraft, "")
         XCTAssertEqual(settings.providerBaseURLs["ollama"], "http://192.168.1.50:11434")
         XCTAssertEqual(settings.model, "ollama/llama3")
         XCTAssertEqual(draft.providerModels, settings.providerModels)
-        flow.selectProvider(ModelPreset.ollama.id)
-        XCTAssertFalse(flow.hasUnsavedChanges)
-        XCTAssertEqual(draft.providerBaseURLs["ollama"], "http://192.168.1.50:11434")
-        XCTAssertEqual(flow.providerState.baseURLDraft, "http://192.168.1.50:11434")
         window.close()
     }
 
@@ -1576,10 +1561,9 @@ final class AIActivationMigrationTests: XCTestCase {
         XCTAssertEqual(draft.model, "codex/gpt-6.3-astra")
         settings.interfaceLanguage = .english
 
-        // Discarded: the draft starts from account B, and the same choice now starts on the account there is now.
-        XCTAssertFalse(flow.requestClose())
-        XCTAssertEqual(flow.pendingDiscardAction, .closeWindow)
-        flow.confirmDiscard()
+        // Closed without an API key: closes cleanly without prompting, resets draft to account B, and then commits.
+        XCTAssertTrue(flow.requestClose())
+        XCTAssertNil(flow.pendingDiscardAction)
         XCTAssertEqual(draft.model, "codex/gpt-6.2-sol")
         draft.model = "codex/gpt-6.3-astra"
         XCTAssertTrue(flow.commitDraftAndActivateAI())

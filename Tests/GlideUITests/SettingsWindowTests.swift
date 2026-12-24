@@ -496,4 +496,65 @@ final class SettingsWindowTests: XCTestCase {
         visit(content)
         return matches
     }
+
+    func testPermissionsSidebarShowsNoAccessLabelAndAccessibilityValueInNormalAndCompact() async throws {
+        APIKeyStore.shared.usesKeychain = false
+        let cases: [(lang: InterfaceLanguage, permissions: String, noAccess: String)] = [
+            (.polish, "Uprawnienia", "Brak dostępu"),
+            (.english, "Permissions", "No access"),
+        ]
+        for c in cases {
+            for compact in [false, true] {
+                let settings = AppSettings(defaults: makeDefaults(), preferredLanguages: ["en-US"])
+                settings.interfaceLanguage = c.lang
+                let navigation = SettingsNavigationModel(initialSection: .astraClips)
+                let mockPerms = MockSettingsPermissions()
+                mockPerms.states[.accessibility] = .denied
+                let permissions = UIPermissionMonitor(permissions: mockPerms)
+                let shortcuts = ShortcutCenter(settings: settings, registrar: MockSettingsRegistrar())
+
+                let sidebar = SettingsSidebarView(
+                    navigation: navigation,
+                    settings: settings,
+                    permissions: permissions,
+                    shortcuts: shortcuts,
+                    compact: compact
+                )
+                .environment(\.colorScheme, .dark)
+
+                let width = SettingsSidebarView.width(compact: compact)
+                let host = NSHostingView(rootView: sidebar)
+                let window = NSWindow(
+                    contentRect: NSRect(x: 0, y: 0, width: width, height: 520),
+                    styleMask: [.titled],
+                    backing: .buffered,
+                    defer: false
+                )
+                window.isReleasedWhenClosed = false
+                window.appearance = NSAppearance(named: .darkAqua)
+                window.contentView = host
+                window.alphaValue = 0
+                window.ignoresMouseEvents = true
+                defer {
+                    window.close()
+                    AccessibleTexts.enable(false)
+                }
+
+                host.frame = NSRect(x: 0, y: 0, width: width, height: 520)
+                host.layoutSubtreeIfNeeded()
+                XCTAssertLessThanOrEqual(host.fittingSize.width, width + 1,
+                                         "Sidebar overflowed at compact=\(compact) lang=\(c.lang)")
+
+                AccessibleTexts.enable(true)
+                let (_, sidebarTexts) = try await settledTexts(in: window, sidebarWidth: width)
+                XCTAssertTrue(sidebarTexts.contains(c.permissions), "Missing '\(c.permissions)' in \(sidebarTexts)")
+                XCTAssertTrue(sidebarTexts.contains(c.noAccess), "Missing '\(c.noAccess)' for VoiceOver in \(sidebarTexts)")
+
+                let permButtons = findAccessibilityButtons(titled: c.permissions, in: window)
+                XCTAssertEqual(permButtons.count, 1)
+                let axValue = permButtons.first?.value(forKey: "accessibilityValue") as? String
+                XCTAssertEqual(axValue, c.noAccess, "VoiceOver value must include '\(c.noAccess)'")
+            }
+        }
+    }
 }

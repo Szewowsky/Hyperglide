@@ -478,7 +478,7 @@ final class AgentControllerTests: XCTestCase {
     }
 
     func testWithoutScreenRecordingTheSettledScreenIsNotReadAgain() async {
-        settings.screenshotPolicy = .always
+        settings.screenshotPolicy = .auto
         perception.screenRecordingAvailable = false
         controller.settleCap = .milliseconds(1000) // The screen changes; room so a slow machine still sees it before the cap.
         perception.windowTitleForCall = { $0 >= 3 ? "Sheet" : "Compose" }
@@ -486,7 +486,7 @@ final class AgentControllerTests: XCTestCase {
         session.reply("click #3\n")
         await waitUntil("second message") { session.sent.count == 2 }
         XCTAssertTrue(session.sentTexts[1].contains("Sheet"))
-        XCTAssertEqual(perception.calls, [true, true, false, false], "no extra pass for a screenshot that can't be taken")
+        XCTAssertEqual(perception.calls, [false, false, false, false], "no extra pass for a screenshot that can't be taken")
     }
 
     func testASteerWhileLookingAgainDropsTheOldContinuation() async {
@@ -680,6 +680,14 @@ final class AgentControllerTests: XCTestCase {
         await waitUntil { session.sent.count == 2 }
         XCTAssertTrue(executor.performed.contains(click(9)))
         XCTAssertEqual(controller.phase, .thinking)
+    }
+
+    func testTheAnswerAllowedForAQuestionReachesTheUser() async {
+        ui.confirmAnswer = false
+        await startTask("clean up")
+        let approved = await controller.executorNeedsConfirmation("Delete it?", answer: .trash)
+        XCTAssertFalse(approved)
+        XCTAssertEqual(ui.answers, [.trash])
     }
 
     func testRiskyClickWithoutConfirmAsksFirst() async {

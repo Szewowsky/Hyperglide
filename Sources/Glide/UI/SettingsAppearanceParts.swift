@@ -314,7 +314,7 @@ struct AppearanceSwatch: View {
                     if let symbol {
                         Image(systemName: symbol)
                             .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(Color(PaletteColors.ink(on: colors.main)))
+                            .foregroundStyle(Color(colors.ink(on: colors.main)))
                     }
                 }
                 .frame(width: size, height: size)

@@ -42,7 +42,8 @@ final class OnboardingLookTests: XCTestCase {
     }
 
     private func makeOnboarding(_ settings: AppSettings, permissions: Permissions? = nil,
-                                claude: ClaudeStatus = ClaudeStatus()) -> OnboardingWindowController {
+                                claude: ClaudeStatus = ClaudeStatus(),
+                                yieldToPreviousApp: @escaping @MainActor () -> Void = {}) -> OnboardingWindowController {
         let keys = APIKeyStore(allowsEnvironment: false, environment: { [:] }, address: { [weak settings] in settings?.keyAddress(for: $0) })
         keys.usesKeychain = false
         let controller = OnboardingWindowController(
@@ -51,7 +52,8 @@ final class OnboardingLookTests: XCTestCase {
             makeProviderState: {
                 UIProviderSetupState(testConnection: { _ in ModelConnectionTest(ok: false, firstTokenMs: 0, totalMs: 0, message: "stub") },
                                      listProviderModels: { _, _ in [] }, openCodeSignIn: { .absent })
-            })
+            },
+            yieldToPreviousApp: yieldToPreviousApp)
         controller.windowForTesting.alphaValue = 0
         controller.windowForTesting.ignoresMouseEvents = true
         return controller
@@ -91,39 +93,43 @@ final class OnboardingLookTests: XCTestCase {
 
     // MARK: The pages
 
-    func testTheFirstRunGoesThroughThreePagesAndBack() async throws {
+    func testTheFirstRunGoesThroughSevenStepsAndBack() async throws {
         let settings = makeSettings()
         let controller = makeOnboarding(settings)
         let window = controller.windowForTesting, pager = controller.pagerForTesting
+        var clock: TimeInterval = 100
+        pager.now = { clock }
         defer { window.close() }
         try await settle(window)
 
         XCTAssertEqual(pager.page, .climate)
         var shown = try await texts(in: window)
         XCTAssertTrue(shown.contains("Jaki klimat?"), "\(shown)")
-        XCTAssertTrue(shown.contains("1 z 3"))
+        XCTAssertTrue(shown.contains("1 z 7"))
         XCTAssertFalse(shown.contains("Wstecz"))
-        XCTAssertFalse(shown.contains("Start"), "the other pages are out of VoiceOver's reach")
+        XCTAssertFalse(shown.contains("Zaczynamy"), "the other pages are out of VoiceOver's reach")
         XCTAssertFalse(shown.contains("Nagrywanie ekranu"))
 
+        clock += 0.5
         try await press("Dalej", in: window)
         XCTAssertEqual(pager.page, .presence)
         shown = try await texts(in: window)
         XCTAssertTrue(shown.contains("Jak mam być na ekranie?"), "\(shown)")
-        XCTAssertTrue(shown.contains("2 z 3"))
+        XCTAssertTrue(shown.contains("2 z 7"))
 
+        clock += 0.5
         try await press("Dalej", in: window)
-        XCTAssertEqual(pager.page, .setup)
+        XCTAssertEqual(pager.page, .ai)
         shown = try await texts(in: window)
-        for text in ["3 z 3", "Witaj w Hyperglide", "Nagrywanie ekranu", "Start", "Kontynuuj mimo to"] { XCTAssertTrue(shown.contains(text), text) }
-        XCTAssertFalse(shown.contains("Dalej"))
-        XCTAssertFalse(shown.contains("Pomiń"))
+        for text in ["3 z 7", "Z jakim AI mam pracować?", "Pomiń na razie", "Pomiń konfigurację"] {
+            XCTAssertTrue(shown.contains(text), "\(text) missing in \(shown)")
+        }
 
         try await press("Wstecz", in: window)
         try await press("Wstecz", in: window)
         XCTAssertEqual(pager.page, .climate)
         try await press("Pomiń", in: window)
-        XCTAssertEqual(pager.page, .setup, "straight to the setup")
+        XCTAssertEqual(pager.page, .presence, "Skip skips one step at a time")
         XCTAssertFalse(settings.hasCompletedOnboarding)
         XCTAssertEqual(settings.aiActivationState, .unconfigured, "skipping the look skips no AI")
     }
@@ -135,6 +141,8 @@ final class OnboardingLookTests: XCTestCase {
         var finished = 0
         controller.onFinish = { finished += 1 }
         let window = controller.windowForTesting, pager = controller.pagerForTesting
+        var clock: TimeInterval = 100
+        pager.now = { clock }
         defer { window.close() }
         try await settle(window)
         func pressReturn() async throws {
@@ -143,16 +151,26 @@ final class OnboardingLookTests: XCTestCase {
             _ = window.performKeyEquivalent(with: event)
             try await settle(window, milliseconds: 80)
         }
+        clock += 0.5
         try await pressReturn()
         XCTAssertEqual(pager.page, .presence)
+        clock += 0.5
         try await pressReturn()
-        XCTAssertEqual(pager.page, .setup)
+        XCTAssertEqual(pager.page, .ai)
+        pager.go(to: .trial)
+        try await settle(window)
         XCTAssertTrue(controller.flowForTesting.canStart)
+        clock += 0.5
         try await pressReturn()
         XCTAssertEqual(finished, 0)
         XCTAssertFalse(settings.hasCompletedOnboarding)
+        controller.trialStateForTesting.submit("Pokaż komendy")
+        try await settle(window)
+        try await pressReturn()
+        XCTAssertEqual(finished, 0, "Return never finishes even after the trial command succeeds")
+        XCTAssertFalse(settings.hasCompletedOnboarding)
 
-        // The second click of a double click on Next lands on Start, which stands in its place. Everything else counts at once.
+        // The second click of a double click on Next lands on Finish, which stands in its place; the 0.4 s settle window also guards accidental follow-up presses.
         func click(_ count: Int) -> NSEvent? {
             NSEvent.mouseEvent(with: .leftMouseUp, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
                                context: nil, eventNumber: 0, clickCount: count, pressure: 0)
@@ -160,27 +178,28 @@ final class OnboardingLookTests: XCTestCase {
         pager.back()
         pager.next()
         XCTAssertFalse(pager.acceptsFinish(click(2)))
+        XCTAssertFalse(pager.acceptsFinish(click(1)), "primary actions settle for 0.4 s right after changing step")
+        clock += 0.45
         XCTAssertTrue(pager.acceptsFinish(click(1)))
         XCTAssertTrue(pager.acceptsFinish(nil))
-        try await press("Start", in: window)
+        try await press("Zaczynamy", in: window)
         XCTAssertEqual(finished, 1)
     }
 
-    func testComingBackLandsOnTheSetupWithTheLookOneStepAway() async throws {
+    func testComingBackLandsOnTheAIStepWithTheLookOneStepAway() async throws {
         let missing = Permissions()
         missing.states[.screenRecording] = .denied
         for permissions in [missing, Permissions()] {
             let settings = makeSettings()
             settings.activateAI(model: "sonnet")
-            settings.hasCompletedOnboarding = true
+            settings.markOnboardingCompleted()
             let controller = makeOnboarding(settings, permissions: permissions)
             let window = controller.windowForTesting
             defer { window.close() }
             try await settle(window)
-            XCTAssertEqual(controller.pagerForTesting.page, .setup)
+            XCTAssertEqual(controller.pagerForTesting.page, .ai)
             XCTAssertEqual(controller.flowForTesting.isPermissionsOnlyReturn, permissions === missing)
             if permissions === missing {
-                // Granted: the window is still about the permission, so Start needs nothing else.
                 missing.states[.screenRecording] = .granted
                 controller.refreshPermissionsForTesting()
                 XCTAssertTrue(controller.flowForTesting.isPermissionsOnlyReturn)
@@ -209,21 +228,21 @@ final class OnboardingLookTests: XCTestCase {
         let controller = makeOnboarding(settings)
         let window = controller.windowForTesting, pager = controller.pagerForTesting, flow = controller.flowForTesting
         defer { window.close() }
-        pager.skip()
+        pager.go(to: .ai)
         try await settle(window)
         flow.selectProvider(ModelPreset.openai.id)
-        flow.providerState.customModel = "my-model"
-        XCTAssertTrue(flow.hasUnsavedChanges)
+        flow.providerState.keyDraft = "sk-unsaved-key"
+        XCTAssertTrue(flow.hasUnsavedTypedAPIKey)
 
         pager.go(to: .climate)
         try await settle(window)
-        XCTAssertTrue(flow.hasUnsavedChanges)
+        XCTAssertTrue(flow.hasUnsavedTypedAPIKey)
         XCTAssertFalse(controller.requestClose(), "Esc on the first page asks too")
         XCTAssertEqual(flow.pendingDiscardAction, .closeWindow)
         flow.cancelDiscard()
-        pager.skip()
+        pager.go(to: .ai)
         try await settle(window)
-        XCTAssertEqual(flow.providerState.customModel, "my-model")
+        XCTAssertEqual(flow.providerState.keyDraft, "sk-unsaved-key")
         XCTAssertEqual(flow.selectedProviderTag, ModelPreset.openai.id)
         XCTAssertNil(flow.pendingDiscardAction)
     }
@@ -263,7 +282,7 @@ final class OnboardingLookTests: XCTestCase {
         let controller = makeOnboarding(makeSettings(), permissions: permissions)
         let window = controller.windowForTesting
         defer { window.close() }
-        controller.pagerForTesting.skip()
+        controller.pagerForTesting.go(to: .screen)
         try await settle(window, milliseconds: 500)
 
         let before = OnboardingRedraws.total
@@ -452,6 +471,25 @@ final class OnboardingLookTests: XCTestCase {
         try await settle(window)
         try await press("Wygląd kulki…", in: window)
         XCTAssertEqual(controller.selectedSection, .appearance)
+    }
+
+    func testClosingYieldsToPreviousAppOnlyWhenNotFinishing() {
+        let settings = makeSettings()
+        var yields = 0
+        var finished = 0
+
+        // Normal close yields focus back to the previous app.
+        let dismissed = makeOnboarding(settings, yieldToPreviousApp: { yields += 1 })
+        dismissed.windowForTesting.close()
+        XCTAssertEqual(yields, 1, "closing onboarding without finishing yields focus")
+
+        // Completing onboarding opens the bar with keyboard focus, so it must not yield.
+        let completed = makeOnboarding(settings, yieldToPreviousApp: { yields += 1 })
+        completed.onFinish = { finished += 1 }
+        completed.flowForTesting.onFinish?()
+        XCTAssertEqual(finished, 1)
+        XCTAssertEqual(yields, 1, "finishing onboarding must not yield focus away from the bar")
+        XCTAssertTrue(settings.hasCompletedOnboarding)
     }
 
     // MARK: Pictures

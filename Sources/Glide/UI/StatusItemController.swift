@@ -7,11 +7,17 @@ import GlideCore
 final class StatusItemController: NSObject, NSMenuDelegate {
     private static let brandTitle = Brand.name
 
+    private let settings: AppSettings
     private let statusItem: NSStatusItem
     /// Where the update is; hidden without one.
     private let updateItem: StatusMenuItem
     private let updateSeparator = NSMenuItem.separator()
     private var update: UpdateState = .none
+    /// Shown when settings failed to save or privacy markers were damaged; hidden otherwise.
+    private let settingsSaveItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let settingsSaveAdviceItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let settingsSaveSeparator = NSMenuItem.separator()
+    private let saveStatus: SettingsSaveStatus
     private let openItem: StatusMenuItem
     private let notesItem: StatusMenuItem
     private let stopItem: StatusMenuItem
@@ -52,12 +58,18 @@ final class StatusItemController: NSObject, NSMenuDelegate {
          studioMode: GlideStudioMode,
          loginItem: LoginItemController? = nil,
          onLoginItemNeedsAttention: @escaping () -> Void = {},
-         onShowUpdate: @escaping () -> Void = {}) {
+         onShowUpdate: @escaping () -> Void = {},
+         saveStatus: SettingsSaveStatus? = nil) {
         let activeLoginItem = loginItem ?? LoginItemController(service: InertLoginItemService())
+        self.settings = settings
         self.loginItem = activeLoginItem
+        self.saveStatus = saveStatus ?? .clean
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         updateItem = StatusMenuItem(title: "", handler: onShowUpdate)
         updateItem.image = NSImage(systemSymbolName: "arrow.down.circle", accessibilityDescription: nil)
+        settingsSaveItem.isEnabled = false
+        settingsSaveItem.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: nil)
+        settingsSaveAdviceItem.isEnabled = false
         openItem = StatusMenuItem(title: L10n.tr("menu.open"), handler: onShowPanel)
         notesItem = StatusMenuItem(title: L10n.tr("menu.notes"), handler: onShowNotes)
         stopItem = StatusMenuItem(title: L10n.tr("menu.stop_task"), handler: onStopTask)
@@ -99,6 +111,9 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         menu.addItem(NSMenuItem.sectionHeader(title: Self.brandTitle))
         menu.addItem(updateItem)
         menu.addItem(updateSeparator)
+        menu.addItem(settingsSaveItem)
+        menu.addItem(settingsSaveAdviceItem)
+        menu.addItem(settingsSaveSeparator)
         menu.addItem(openItem)
         menu.addItem(notesItem)
         menu.addItem(stopItem)
@@ -119,6 +134,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         menu.addItem(quitItem)
         super.init()
         menu.delegate = self
+        CaptureMenuVisibility.shared.alwaysShow(menu)
         statusItem.menu = menu
 
         settings.$hybridBar.removeDuplicates().sink { [weak self] enabled in
@@ -130,6 +146,18 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             self?.isOrbShown = shown
             self?.applyOrbTitle()
         }.store(in: &cancellables)
+
+        Publishers.Merge4(
+            settings.$hasCompletedOnboarding.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            settings.$onboardingOutcome.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            settings.$onboardingStep.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            settings.$onboardingUpdatedIncomplete.dropFirst().map { _ in () }.eraseToAnyPublisher()
+        )
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] _ in
+            self?.applySetupTitle()
+        }
+        .store(in: &cancellables)
 
         updateHotKeyName(hotKeyName)
         applyPresentationState(active: studioMode.isActive)
@@ -159,6 +187,13 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         AppLocalization.shared.$revision
             .sink { [weak self] _ in
                 self?.refreshLocalizedStrings()
+            }
+            .store(in: &cancellables)
+
+        self.saveStatus.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.applySaveStatus()
             }
             .store(in: &cancellables)
 
@@ -203,6 +238,16 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         updateSeparator.isHidden = title == nil
     }
 
+    private func applySaveStatus() {
+        let title = saveStatus.title
+        let advice = saveStatus.advice
+        settingsSaveItem.title = title ?? ""
+        settingsSaveItem.isHidden = title == nil
+        settingsSaveAdviceItem.title = advice ?? ""
+        settingsSaveAdviceItem.isHidden = title == nil || advice == nil || advice?.isEmpty == true
+        settingsSaveSeparator.isHidden = title == nil
+    }
+
     private func applyMicrophone() {
         microphoneItem.title = L10n.tr(isListening ? "orb.menu.mic_on" : "orb.menu.mic_off")
         microphoneItem.image = NSImage(systemSymbolName: isListening ? "mic.fill" : "mic.slash", accessibilityDescription: nil)
@@ -211,15 +256,33 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     private func applyOrbTitle() { orbItem.title = L10n.tr(isOrbShown ? "orb.menu.hide" : "orb.menu.show") }
 
+    private func applySetupTitle() {
+        switch OnboardingLaunchPolicy.menuAction(for: settings).label {
+        case .setup:
+            setupItem.title = L10n.tr("menu.setup")
+        case .finishStep(let step, let total):
+            setupItem.title = L10n.format("menu.setup.finish_step", String(step), String(total))
+        case .finish:
+            setupItem.title = L10n.tr("menu.setup.finish")
+        }
+    }
+
     func refreshLocalizedStrings() {
+        applySaveStatus()
         applyUpdate()
         applyMicrophone()
         applyOrbTitle()
+        applySetupTitle()
         notesItem.title = L10n.tr("menu.notes")
         stopItem.title = L10n.tr("menu.stop_task")
         newConversationItem.title = L10n.tr("menu.new_thread")
         newConversationItem.toolTip = L10n.tr(isBusy ? "menu.new_thread.busy_tooltip" : "menu.new_thread.tooltip")
-        presentationItem.title = L10n.tr("menu.presentation_mode")
+        if #available(macOS 14.4, *) {
+            presentationItem.title = L10n.tr("menu.presentation_mode")
+            presentationItem.subtitle = L10n.tr("menu.presentation_mode.until_quit")
+        } else {
+            presentationItem.title = "\(L10n.tr("menu.presentation_mode")) (\(L10n.tr("menu.presentation_mode.until_quit")))"
+        }
         presentationItem.toolTip = L10n.tr("menu.presentation_mode.tooltip")
         soundsItem.title = L10n.tr("menu.ptt_sounds")
         soundsItem.toolTip = L10n.tr("menu.ptt_sounds.tooltip")
@@ -233,7 +296,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         launchAtLoginItem.title = L10n.tr("menu.launch_at_login")
         launchAtLoginItem.toolTip = L10n.tr("menu.launch_at_login.tooltip")
         settingsItem.title = L10n.tr("menu.settings")
-        setupItem.title = L10n.tr("menu.setup")
+        applySetupTitle()
         licensesItem.title = L10n.tr("menu.licenses")
         quitItem.title = L10n.tr("menu.quit")
         updateHotKeyName(currentHotKeyName)

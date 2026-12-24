@@ -25,6 +25,9 @@ struct ConsentCaptureRequest: @unchecked Sendable {
     var notes: [String]
     /// `typedText` replaces what is in the field, so the field's own text is not part of the message.
     var replacesFieldText: Bool
+    /// Whether to tell if the target is in a dialog (`ConsentSnapshot.isInDialog`). Off for the check right before the action,
+    /// which has to be quick.
+    var looksForDialog = true
     /// Live handle kept only for the duration of a single action (never stored across actions).
     var axElement: AXUIElement?
 
@@ -169,46 +172,64 @@ struct ActuationConsentEnvironment {
     var bundleID: @MainActor (_ pid: pid_t) -> String? = { $0 > 0 ? NSRunningApplication(processIdentifier: $0)?.bundleIdentifier : nil }
     /// Cheap enough for the very last moment before a key.
     var clipboardChangeCount: @MainActor () -> Int = { NSPasteboard.general.changeCount }
+    /// macOS version used to decide whether per-app Accessibility denial exists (only macOS 27.3+).
+    var osVersion: @MainActor () -> PermissionOSVersion = { .current }
+    /// Whether macOS Accessibility permission is granted. Defaults to `true` in synthetic test environments;
+    /// `.live` reads `AXIsProcessTrusted()`.
+    var isAccessibilityTrusted: @MainActor () -> Bool = { true }
+    /// Whether macOS explicitly denied AX control of `pid` (`AXError.apiDisabled`) on macOS 27.3+ despite overall
+    /// Accessibility trust. Runs off the main thread in `.live` so a hung app never stalls the UI.
+    var isAppControlDenied: @MainActor (_ pid: pid_t) async -> Bool = { _ in false }
 
     /// The app in front with its real process, also when macOS reports -1 for it.
     static func frontApp(_ probe: FrontAppProbe = FrontAppProbe()) -> (pid: Int32, name: String, bundleID: String?)? {
         FrontApp.known(probe).map { (pid: $0.pid, name: $0.name ?? L10n.tr("risk.app_fallback"), bundleID: $0.bundleID) }
     }
 
-    static let live = ActuationConsentEnvironment(
-        frontmostApp: { ActuationConsentEnvironment.frontApp() },
-        ownPID: { ProcessInfo.processInfo.processIdentifier },
-        uptime: { ProcessInfo.processInfo.systemUptime },
-        captureSnapshot: { request in
-            await ActuationAX.captureConsentSnapshot(
-                operation: request.operation,
-                operationDetail: request.operationDetail,
-                rawOperationPayload: request.rawOperationPayload,
-                isRisky: request.isRisky,
-                salt: request.salt,
-                elementID: request.elementID,
-                axElement: request.axElement,
-                point: request.point,
-                typedText: request.typedText,
-                typedTextIsSensitive: request.typedTextIsSensitive,
-                expectedApp: request.expectedApp,
-                isKeyAction: request.isKeyAction,
-                keyName: request.keyName,
-                allowMissingWindow: request.allowMissingWindow,
-                isBrowserChatSend: request.isBrowserChatSend,
-                replacesFieldText: request.replacesFieldText,
-                leavesWindowUnread: request.leavesWindowUnread,
-                notes: request.notes
-            )
-        },
-        hitElement: { point in await ActuationAX.hitElement(at: point) },
-        focusedField: { await ActuationAX.focusedField() },
-        keyTarget: { key in await ActuationAX.keyTarget(for: key) },
-        elementIdentity: { element in ActuationAX.identity(of: element) },
-        dialogText: { element in await ActuationAX.dialogText(of: element) },
-        coverage: { point, element, pid in ActuationAX.coverage(at: point, of: element, pid: pid) },
-        waitForSettle: { duration in try? await Task.sleep(for: duration) }
-    )
+    static let live: ActuationConsentEnvironment = live(permissions: nil)
+
+    static func live(permissions: PermissionsProviding?) -> ActuationConsentEnvironment {
+        ActuationConsentEnvironment(
+            frontmostApp: { ActuationConsentEnvironment.frontApp() },
+            ownPID: { ProcessInfo.processInfo.processIdentifier },
+            uptime: { ProcessInfo.processInfo.systemUptime },
+            captureSnapshot: { request in
+                await ActuationAX.captureConsentSnapshot(
+                    operation: request.operation,
+                    operationDetail: request.operationDetail,
+                    rawOperationPayload: request.rawOperationPayload,
+                    isRisky: request.isRisky,
+                    salt: request.salt,
+                    elementID: request.elementID,
+                    axElement: request.axElement,
+                    point: request.point,
+                    typedText: request.typedText,
+                    typedTextIsSensitive: request.typedTextIsSensitive,
+                    expectedApp: request.expectedApp,
+                    isKeyAction: request.isKeyAction,
+                    keyName: request.keyName,
+                    allowMissingWindow: request.allowMissingWindow,
+                    isBrowserChatSend: request.isBrowserChatSend,
+                    replacesFieldText: request.replacesFieldText,
+                    leavesWindowUnread: request.leavesWindowUnread,
+                    notes: request.notes,
+                    looksForDialog: request.looksForDialog
+                )
+            },
+            hitElement: { point in await ActuationAX.hitElement(at: point) },
+            focusedField: { await ActuationAX.focusedField() },
+            keyTarget: { key in await ActuationAX.keyTarget(for: key) },
+            elementIdentity: { element in ActuationAX.identity(of: element) },
+            dialogText: { element in await ActuationAX.dialogText(of: element) },
+            coverage: { point, element, pid in ActuationAX.coverage(at: point, of: element, pid: pid) },
+            waitForSettle: { duration in try? await Task.sleep(for: duration) },
+            osVersion: { permissions?.osVersion ?? .current },
+            isAccessibilityTrusted: { permissions?.accessStatus(.accessibility).isGranted ?? AXIsProcessTrusted() },
+            isAppControlDenied: { pid in
+                await ActuationAX.appControlDeniedAsync(pid: pid, osVersion: permissions?.osVersion ?? .current)
+            }
+        )
+    }
 }
 
 /// Optional input/launcher seams used only in synthetic tests so no real CGEvent or NSWorkspace call fires.

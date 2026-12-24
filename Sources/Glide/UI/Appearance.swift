@@ -60,7 +60,7 @@ private enum LookColor: ShapeStyle, Hashable {
         let accent = colors.accent(dark: environment.colorScheme == .dark)
         let color: HexColor = switch self {
         case .accent: accent
-        case .onAccent: PaletteColors.ink(on: accent)
+        case .onAccent: colors.ink(on: accent)
         case .light: colors.light
         case .soft: colors.soft
         case .deep: colors.deep
@@ -112,6 +112,20 @@ extension EnvironmentValues {
 extension View {
     /// For the root view of a window: the look in use, and every later change of it.
     func followsLook() -> some View { modifier(FollowsLook()) }
+    /// A prominent accent-filled button whose label explicitly uses `Color.uiOnAccent` when enabled.
+    func prominentAccentButton() -> some View { modifier(ProminentAccentButton()) }
+}
+
+private struct ProminentAccentButton: ViewModifier {
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.controlActiveState) private var controlActiveState
+
+    func body(content: Content) -> some View {
+        content
+            .buttonStyle(.borderedProminent)
+            .tint(Color.uiAccent)
+            .foregroundStyle(isEnabled ? (controlActiveState == .inactive ? Color.primary : Color.uiOnAccent) : Color.secondary)
+    }
 }
 
 private struct FollowsLook: ViewModifier {

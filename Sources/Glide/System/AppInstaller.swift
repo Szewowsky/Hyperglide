@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import GlideCore
 
@@ -118,6 +119,20 @@ struct AppInstaller: Sendable {
 
 /// Opens the app again after this process has quit, from a small shell that outlives it.
 enum AppRelauncher {
+    /// Returns true when macOS would refuse `NSApp.terminate` because a modal window or an attached sheet
+    /// (for example a Shelf caption editor, settings sheet, or alert) is open.
+    /// Single shared check used by both `UpdateQuiet` and `PermissionsManager`.
+    @MainActor
+    static func hasOpenModalOrSheet(
+        modalWindow: NSWindow? = nil,
+        useLiveModalWindow: Bool = true,
+        windows: [NSWindow]? = nil
+    ) -> Bool {
+        let activeModal = useLiveModalWindow ? (modalWindow ?? NSApp?.modalWindow) : modalWindow
+        let activeWindows = windows ?? NSApp?.windows ?? []
+        return activeModal != nil || activeWindows.contains(where: { $0.attachedSheet != nil })
+    }
+
     /// Process id, app and opener are arguments, so no path is ever read as shell code.
     static let script = """
         i=0
@@ -136,7 +151,8 @@ enum AppRelauncher {
     }
 
     /// Throws when the shell doesn't start; the app then has to keep running.
-    static func start(_ app: URL) throws {
+    @discardableResult
+    static func start(_ app: URL) throws -> Process {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         process.arguments = arguments(waitingFor: getpid(), app: app)
@@ -144,5 +160,6 @@ enum AppRelauncher {
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         try process.run()
+        return process
     }
 }

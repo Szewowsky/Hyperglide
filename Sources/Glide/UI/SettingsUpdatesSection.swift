@@ -12,7 +12,7 @@ struct SettingsUpdatesSection: View {
             LabeledContent {
                 HStack(spacing: 10) {
                     if updates.check == .checking { ProgressView().controlSize(.small).accessibilityHidden(true) }
-                    if updates.state != .none { Button(l10n.tr("update.settings.show"), action: updates.onShowWindow).buttonStyle(.borderedProminent).tint(Color.uiAccent) }
+                    if updates.state != .none { Button(l10n.tr("update.settings.show"), action: updates.onShowWindow).prominentAccentButton() }
                     Button(l10n.tr("update.settings.check"), action: updates.onCheck).disabled(updates.check == .checking)
                 }
             } label: {

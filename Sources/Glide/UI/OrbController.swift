@@ -10,6 +10,7 @@ import GlideCore
 final class OrbController: NSObject {
     private let bar: CommandPanelController
     private let settings: AppSettings
+    private let studioMode: GlideStudioMode
     private let defaults: UserDefaults?
     private let screens: @MainActor () -> [OrbScreen]
     /// What the main shortcut does.
@@ -53,9 +54,12 @@ final class OrbController: NSObject {
     init(bar: CommandPanelController, settings: AppSettings, defaults: UserDefaults? = .standard, offscreen: Bool = false,
          screens: @escaping @MainActor () -> [OrbScreen] = OrbScreen.connected,
          recents: RecentModelPairs? = nil,
+         studioMode: GlideStudioMode? = nil,
          toggleBar: @escaping @MainActor () -> Void, openAppearance: @escaping @MainActor () -> Void) {
         self.bar = bar
         self.settings = settings
+        let resolvedStudio = studioMode ?? .shared
+        self.studioMode = resolvedStudio
         self.defaults = defaults
         self.offscreen = offscreen
         self.screens = screens
@@ -80,6 +84,34 @@ final class OrbController: NSObject {
         bubbleSurface.panel.onEvent = { [weak self] event in self?.bubblePressed(event); return false }
         bubbleSurface.panel.afterEvent = { [weak self] event in self?.bubbleReleased(event) }
         wireViews()
+        applyOrbCaptureVisibility(allowed: resolvedStudio.showOrbInCapture)
+        applyBubbleCaptureVisibility(allowed: resolvedStudio.showBubbleInCapture)
+        resolvedStudio.$showOrbInCapture
+            .removeDuplicates()
+            .sink { [weak self] allowed in
+                self?.applyOrbCaptureVisibility(allowed: allowed)
+            }
+            .store(in: &subscriptions)
+        resolvedStudio.$showBubbleInCapture
+            .removeDuplicates()
+            .sink { [weak self] allowed in
+                self?.applyBubbleCaptureVisibility(allowed: allowed)
+            }
+            .store(in: &subscriptions)
+    }
+
+    private func applyOrbCaptureVisibility(allowed: Bool) {
+        let target: NSWindow.SharingType = allowed ? .readOnly : .none
+        if orbSurface.panel.sharingType != target {
+            orbSurface.panel.sharingType = target
+        }
+    }
+
+    private func applyBubbleCaptureVisibility(allowed: Bool) {
+        let target: NSWindow.SharingType = allowed ? .readOnly : .none
+        if bubbleSurface.panel.sharingType != target {
+            bubbleSurface.panel.sharingType = target
+        }
     }
 
     private func wireViews() {
@@ -313,7 +345,7 @@ final class OrbController: NSObject {
     func makeMenu() -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
-        menu.delegate = self
+        CaptureMenuVisibility.shared.alwaysHide(menu)
         let model = StatusMenuItem(title: L10n.tr("orb.menu.model")) { [weak self] in self?.openCard() }
         model.isEnabled = canOpenCard
         menu.addItem(model)
@@ -447,7 +479,9 @@ final class OrbController: NSObject {
         if event.type == .leftMouseDown || event.type == .rightMouseDown, !openerFrame.contains(mouse) { closeCard() }
         switch event.type {
         case .rightMouseDown where isOnOrb(mouse), .leftMouseDown where isOnOrb(mouse) && event.modifierFlags.contains(.control):
-            if !offscreen, let view = orbSurface.panel.contentView { NSMenu.popUpContextMenu(makeMenu(), with: event, for: view) }
+            if !offscreen, let view = orbSurface.panel.contentView {
+                NSMenu.popUpContextMenu(makeMenu(), with: event, for: view)
+            }
             return true
         case .leftMouseDown where isOnOrb(mouse):
             stopMoving()
@@ -614,7 +648,9 @@ final class OrbController: NSObject {
         let margin = OrbModelCard.shadowMargin, size = Self.cardWindowSize
         cardSurface.setFrame(NSRect(x: place.topLeft.x - margin, y: place.topLeft.y + margin - size.height, width: size.width, height: size.height))
         // A new identity each time: the card opens and reads the pairs anew.
-        cardHost.rootView = AnyView(card.id(cardOpenings).padding(margin).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top))
+        cardHost.rootView = AnyView(card.id(cardOpenings).padding(margin).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top).inWindowHintHost())
+        // Model card always stays hidden from capture, regardless of orb or bubble capture toggles.
+        cardSurface.panel.sharingType = .none
         let takesKeyboard = !OrbModelCard.isLocked(bar.model)
         cardSurface.panel.takesKeyboard = takesKeyboard
         cardSurface.show(fade: 0)
@@ -946,22 +982,5 @@ final class OrbController: NSObject {
         [("ending", endingTask != nil), ("reading", readingTask != nil), ("move", displayLink != nil), ("level", levelSubscription != nil),
          ("click-through", orbSurface.hasPendingWork || bubbleSurface.hasPendingWork), ("refresh", refreshScheduled), ("clicks", !clickMonitors.isEmpty)]
             .filter(\.1).map(\.0)
-    }
-}
-
-// MARK: - The orb's menu
-
-extension OrbController: NSMenuDelegate {
-    /// A menu is a window of its own, so it doesn't inherit that the orb is left out of recordings.
-    nonisolated func menuWillOpen(_ menu: NSMenu) {
-        MainActor.assumeIsolated {
-            Self.hideMenusFromCapture()
-            // The window may come only with the first turn of the menu's own loop.
-            RunLoop.main.perform(inModes: [.eventTracking, .common]) { MainActor.assumeIsolated { Self.hideMenusFromCapture() } }
-        }
-    }
-
-    private static func hideMenusFromCapture() {
-        for window in NSApp.windows where window.level == .popUpMenu && window.sharingType != .none { window.sharingType = .none }
     }
 }

@@ -518,7 +518,7 @@ public enum AppNotes {
         "com.google.Chrome": "⌘L focuses the address bar; ⌘T opens a tab; type a URL then Return to load it",
         "company.thebrowser.Browser": "⌘L opens the command bar for URLs and search; ⌘T opens a new tab",
         "org.mozilla.firefox": "⌘L focuses the address bar; ⌘T opens a tab",
-        "com.apple.finder": "⇧⌘G opens Go to Folder (type a path); ⌘⌫ moves the selection to the Trash (destructive); Return renames",
+        "com.apple.finder": "⇧⌘G opens Go to Folder (type a path); to delete, select the files and press ⌘⌫ (destructive), never through a menu, which gets refused; Return renames",
         "com.apple.mail": "⌘N starts a message; ⇧⌘D sends it (needs confirmation); the To field takes Return between addresses",
         "com.apple.MobileSMS": "Return sends a message; ⌘N starts a new conversation",
         "com.tinyspeck.slackmacgap": "⌘K jumps to a channel or person; Return sends a message; ⇧Return adds a line break",

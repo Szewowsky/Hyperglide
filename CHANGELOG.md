@@ -6,6 +6,46 @@ All notable changes to Hyperglide, and to Glide before the fork took its own nam
 
 This version is being delivered as a series of Preview builds for testing.
 
+### Preview 9 - 2026-12-24 (build 37)
+
+If you finished or skipped setup before, it won't open again after this update.
+
+#### Added
+
+- **Setup, one decision at a time:** The first launch now has seven short steps: look, bar and orb, AI, screen, clicking, microphone and a first command. **Skip** passes one step and **Skip setup** ends it. If you close the window, **Finish setup** in the menu brings you back to the same step. Once finished or skipped, setup never opens by itself.
+- **Choose how you talk:** The microphone step offers **Model on this Mac** (a download of about 640 MB; your voice stays on your Mac while you hold the shortcut), **Apple Speech** (asks for your consent first) or **I'll type**.
+- **Try it before you start:** In the last step you can say or type **Show commands** and see the real list. It doesn't use AI.
+- **Help with macOS permissions:** When you turn on Screen Recording or Accessibility, a small card next to System Settings shows what to do. It fits your macOS version, and tells you if Hyperglide has to be moved to Applications first.
+- **Which permission is missing:** When a command needs a permission you haven't given, your words stay in the field and the bar says what is missing, with **Turn on** and **Not now**. After **Not now**, the reminder waits until the next day.
+- **The orb in recordings:** Two new switches in **Settings → Behavior → Recording & streaming** show the orb, or its answer bubble, to your viewers. Both turn off when you quit Hyperglide.
+- **Approval questions in recordings:** A separate switch in **Settings → Behavior → Recording & streaming** (**Show approval questions in recordings & streams**) lets you show action confirmation cards and the Apple Speech consent card independently of the bar toggle. The card appears to viewers after about a second. While the bar is hidden, an action question is hidden too as long as its field has text or you dictate. It is off by default and turns off when you quit Hyperglide.
+- **A warning when settings aren't saved:** If macOS doesn't save a change, Settings, the menu and setup now say **Couldn't save settings**, and quitting asks first. Before, **Autosave** was shown even when nothing had been saved.
+- **Settings that can't be read are left alone:** If your settings are damaged, or macOS doesn't return them at launch, Hyperglide changes nothing, keeps a copy and tells you what to do. Before, it could start from scratch.
+
+#### Changed
+
+- **The button says what will happen:** A confirmation now ends with **Send**, **Publish**, **Delete**, **Pay**, **Open**, **Paste** or **Record**. Where Hyperglide can't tell for sure, it stays **Continue**.
+- **Return doesn't approve risky actions:** Deleting, paying, signing out, answering a system warning, and running or pasting something in a terminal now need a click, or Space on the button. Return still approves the rest.
+- **Calmer confirmation cards:** Warnings and the target stay in view while you scroll a long message, and the app, the site and the window each have their own line. Every card has the same even spacing and one column of labels. When files are about to go to the Trash, the title says which one or how many, and the list shows their names, with the folder once above them.
+- **Privacy choices stick:** When you choose something stricter, such as no screenshots or no Apple Speech, it stays that way after a restart, even if macOS didn't save your settings.
+- **Easier to read:** Text on buttons has enough contrast in every built-in color, and with your own color Hyperglide picks black or white. A missing permission is now marked **No access** in the Settings sidebar instead of an orange dot.
+- **Presentation Mode** now says that it lasts **Until you quit the app**.
+
+#### Fixed
+
+- **Deleting files in Finder:** With your OK, Hyperglide can now move the selected files to the Trash with ⌘⌫, and the question lists and counts them (at most 120 items per approval). When some of them are off screen, or there are more than 20, Hyperglide asks Finder for the full list, and macOS asks you once to allow that. In the Trash, and for ⌥⌘⌫, which skips the Trash, it still stops. Before, it stopped in almost every Finder window, because it tried to read the whole window first.
+- **Ask before every external change:** With this setting on, Hyperglide stopped at almost every click and key in a big window, such as Finder or a browser, even after your OK. An ordinary step now needs only the window, its title and the thing it acts on to stay the same. Buttons recognized as sending, paying or deleting (except one labelled only “Trash” or “Kosz”), deleting in Finder, and dialogs are checked as strictly as before. Steps in the menu bar work too, and a question about dragging names what is dragged.
+- **Hints and menus in recordings:** Hints, menus and dialogs of a hidden window could still show up in a recording. Hyperglide now asks macOS to leave them out too.
+- **Asking the AI about the Shelf:** When you ask where the Shelf or the command list is, the AI tells you to say **Show the Shelf** or **Show commands**. Before, it could look for a button on the screen.
+- **Hidden characters in a confirmation:** Invisible characters that make text look different from what it is are removed from the preview, and the card warns you about them.
+- **What macOS says about your voice:** The microphone and speech questions from macOS no longer promise that your speech always stays on your Mac. Apple Speech may send it to Apple.
+- **Voice trial in setup:** Speaking right as the microphone opened in the last setup step could pass for room noise and show **I didn't hear any speech**. The setup trial now uses the same starting noise limit as the bar.
+
+#### Known limits
+
+- **macOS 27.3:** Not tested yet when you let Hyperglide control only chosen apps.
+- **Recordings:** Hyperglide can only ask macOS to hide its windows. Check your recorder's preview before you record or stream.
+
 ### Preview 8.1 - 2026-12-23 (build 34)
 
 #### Fixed

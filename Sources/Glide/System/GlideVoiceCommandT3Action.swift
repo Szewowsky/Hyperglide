@@ -339,11 +339,20 @@ struct T3ManualAXPreparation {
 /// can be verified cleanly in unit tests without touching the live T3 Code app.
 @MainActor
 protocol T3VoiceEnvironment {
+    var osVersion: PermissionOSVersion { get }
+    var hasAccessibilityPermission: Bool { get }
+    func isAppControlDenied(pid: pid_t) async -> Bool
     func openOrActivateT3() async throws -> (pid: pid_t, isFrontmost: Bool)
     func waitUntilFrontmost(pid: pid_t, timeout: TimeInterval) async -> Bool
     func inspectFocusedField(pid: pid_t) async -> T3FocusedFieldMetadata?
     func pasteIntoConfirmedEmptyPrompt(_ draft: String, pid: pid_t) async -> Bool
     func copyToClipboard(_ text: String) -> Bool
+}
+
+extension T3VoiceEnvironment {
+    var osVersion: PermissionOSVersion { .current }
+    var hasAccessibilityPermission: Bool { true }
+    func isAppControlDenied(pid: pid_t) async -> Bool { false }
 }
 
 /// Snapshot of the active T3 Code recipient used to verify that app, focus, draft/document,
@@ -558,6 +567,13 @@ enum T3VoiceAction {
                            approveInsertion: (@MainActor () async throws -> Void)? = nil) async throws -> String {
         let environment = supplied ?? LiveT3VoiceEnvironment.shared
         try Task.checkCancellation()
+        guard environment.hasAccessibilityPermission else {
+            throw PermissionMissingError(.accessibility(appName: nil))
+        }
+        if let initialRecipient, environment.osVersion.hasPerAppAccessibilityScope,
+           await environment.isAppControlDenied(pid: initialRecipient.pid) {
+            throw PermissionMissingError(.accessibility(appName: "T3 Code"))
+        }
         if newThread && initialRecipient != nil { throw T3VoiceActionError.shelfFieldUnavailable }
         // The user had seconds to open another window while the model answered (`NoteShelf.preparePaste`).
         if pinsWindow, initialRecipient?.windowNumber == nil { throw T3VoiceActionError.shelfFieldUnavailable }
@@ -590,6 +606,10 @@ enum T3VoiceAction {
         } else {
             let launch = try await environment.openOrActivateT3()
             try Task.checkCancellation()
+            if environment.osVersion.hasPerAppAccessibilityScope,
+               await environment.isAppControlDenied(pid: launch.pid) {
+                throw PermissionMissingError(.accessibility(appName: "T3 Code"))
+            }
             if !launch.isFrontmost {
                 guard await environment.waitUntilFrontmost(pid: launch.pid, timeout: frontmostTimeout) else {
                     throw T3VoiceActionError.shelfFieldUnavailable
@@ -762,6 +782,9 @@ enum T3VoiceAction {
         try Task.checkCancellation()
         let rawDraft = draft?.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanedDraft = (rawDraft?.isEmpty == false) ? rawDraft : nil
+        if cleanedDraft != nil, !environment.hasAccessibilityPermission {
+            throw PermissionMissingError(.accessibility(appName: nil))
+        }
         let approvedShelfEnvironment: T3ShelfEnvironment?
         if approveInsertion != nil, cleanedDraft != nil {
             guard let shelf = environment as? T3ShelfEnvironment else {
@@ -786,6 +809,11 @@ enum T3VoiceAction {
             return isFrontmost
                 ? L10n.tr("t3.msg.activated")
                 : L10n.tr("t3.msg.launched")
+        }
+
+        if environment.osVersion.hasPerAppAccessibilityScope,
+           await environment.isAppControlDenied(pid: launch.pid) {
+            throw PermissionMissingError(.accessibility(appName: "T3 Code"))
         }
 
         if let approveInsertion, let shelfEnvironment = approvedShelfEnvironment {
@@ -929,6 +957,12 @@ enum T3DraftClipboard {
 @MainActor
 private final class LiveT3VoiceEnvironment: T3ShelfEnvironment {
     static let shared = LiveT3VoiceEnvironment()
+
+    var osVersion: PermissionOSVersion { .current }
+    var hasAccessibilityPermission: Bool { AXIsProcessTrusted() }
+    func isAppControlDenied(pid: pid_t) async -> Bool {
+        await ActuationAX.appControlDeniedAsync(pid: pid, osVersion: osVersion)
+    }
 
     private nonisolated static let queryTimeout: Float = 0.3
     private static let manualAXSettle: Duration = .milliseconds(60)

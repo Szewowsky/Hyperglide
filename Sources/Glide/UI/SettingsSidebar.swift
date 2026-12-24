@@ -15,6 +15,7 @@ struct SettingsSidebarView: View {
     @ObservedObject var settings: AppSettings
     @ObservedObject var permissions: UIPermissionMonitor
     @ObservedObject var shortcuts: ShortcutCenter
+    @ObservedObject var saveStatus: SettingsSaveStatus = .clean
     var compact: Bool = false
     var saveMode: SettingsSidebarSaveMode = .autosave
     var onSelectSection: ((SettingsSection) -> Void)? = nil
@@ -46,6 +47,7 @@ struct SettingsSidebarView: View {
                         isSelected: navigation.selectedSection == section,
                         isHovered: hovered == section,
                         statusDot: statusDotColor(for: section),
+                        statusNotice: statusNoticeText(for: section),
                         compact: compact,
                         pills: pills,
                         onHover: { inside in
@@ -134,9 +136,24 @@ struct SettingsSidebarView: View {
 
             licensesRow
 
-            ViewThatFits(in: .horizontal) {
-                singleRowStatusAndDone
-                stackedStatusAndDone
+            if saveStatus.issue != nil {
+                VStack(alignment: .leading, spacing: 6) {
+                    SettingsSaveStatusView(status: saveStatus, compact: true)
+                        .padding(.leading, 6)
+                        .padding(.trailing, 8)
+                        .padding(.top, 4)
+                    if saveMode == .unsavedChanges {
+                        saveStatusLabel(fontSize: 11.5, fixedWidth: false)
+                            .padding(.leading, 6)
+                            .padding(.trailing, 10)
+                    }
+                    doneButton(fullWidth: true)
+                }
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    singleRowStatusAndDone
+                    stackedStatusAndDone
+                }
             }
         }
         .padding(.horizontal, rowHorizontalInset)
@@ -183,7 +200,7 @@ struct SettingsSidebarView: View {
 
     private var singleRowStatusAndDone: some View {
         HStack(alignment: .center, spacing: 0) {
-            saveStatus(fontSize: 11.5, fixedWidth: true)
+            saveStatusLabel(fontSize: 11.5, fixedWidth: true)
                 .padding(.leading, 6)
 
             Spacer(minLength: 8)
@@ -197,7 +214,7 @@ struct SettingsSidebarView: View {
     private var stackedStatusAndDone: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 0) {
-                saveStatus(fontSize: 12, fixedWidth: false)
+                saveStatusLabel(fontSize: 12, fixedWidth: false)
                 Spacer(minLength: 4)
             }
             .padding(.leading, 6)
@@ -229,7 +246,7 @@ struct SettingsSidebarView: View {
         saveMode == .unsavedChanges ? Color.uiNotice : SettingsTheme.inkSecondary
     }
 
-    private func saveStatus(fontSize: CGFloat, fixedWidth: Bool) -> some View {
+    private func saveStatusLabel(fontSize: CGFloat, fixedWidth: Bool) -> some View {
         HStack(spacing: rowIconSpacing) {
             Image(systemName: saveStatusIconName)
                 .font(.system(size: saveMode == .autosave ? 11 : 13, weight: saveMode == .autosave ? .semibold : .regular))
@@ -311,14 +328,17 @@ struct SettingsSidebarView: View {
             case .needsSwitchToAstra, .blocked: return .uiNotice
             case .off: return nil
             }
-        case .permissions:
-            let missingRequired = PermissionKind.allCases.contains {
-                $0.isRequired && permissions.state($0) != .granted
-            }
-            return missingRequired ? .orange : nil
-        case .appearance, .ai, .voice, .shortcuts, .commands, .behavior:
+        case .permissions, .appearance, .ai, .voice, .shortcuts, .commands, .behavior:
             return nil
         }
+    }
+
+    private func statusNoticeText(for section: SettingsSection) -> String? {
+        guard section == .permissions else { return nil }
+        let missingRequired = PermissionKind.allCases.contains {
+            $0.isRequired && permissions.state($0) != .granted
+        }
+        return missingRequired ? l10n.tr("settings.sidebar.permissions.no_access") : nil
     }
 }
 
@@ -339,6 +359,7 @@ private struct SettingsSidebarRow: View {
     let isSelected: Bool
     let isHovered: Bool
     let statusDot: Color?
+    let statusNotice: String?
     let compact: Bool
     let pills: Namespace.ID
     let onHover: (Bool) -> Void
@@ -348,25 +369,34 @@ private struct SettingsSidebarRow: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: compact ? 9 : 11) {
+            HStack(alignment: statusNotice != nil && compact ? .top : .center, spacing: compact ? 9 : 11) {
                 Image(systemName: section.systemImage)
                     .font(.system(size: 14))
                     .foregroundStyle(isSelected ? SettingsTheme.ink : SettingsTheme.inkSecondary)
                     .frame(width: 24, height: 24)
 
-                Text(section.title)
-                    .font(.system(size: 13, weight: isSelected ? .medium : .regular))
-                    .foregroundStyle(isSelected ? SettingsTheme.ink : SettingsTheme.inkSecondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-
-                Spacer(minLength: 4)
-
-                if let statusDot {
-                    Circle()
-                        .fill(statusDot)
-                        .frame(width: 6, height: 6)
-                        .shadow(color: statusDot.opacity(0.6), radius: 3)
+                if let statusNotice {
+                    if compact {
+                        stackedTitleAndNotice(statusNotice)
+                    } else {
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 4) {
+                                sectionTitleText.fixedSize(horizontal: true, vertical: false)
+                                Spacer(minLength: 4)
+                                noticeBadge(statusNotice).fixedSize(horizontal: true, vertical: false)
+                            }
+                            stackedTitleAndNotice(statusNotice)
+                        }
+                    }
+                } else {
+                    sectionTitleText
+                    Spacer(minLength: 4)
+                    if let statusDot {
+                        Circle()
+                            .fill(statusDot)
+                            .frame(width: 6, height: 6)
+                            .shadow(color: statusDot.opacity(0.6), radius: 3)
+                    }
                 }
             }
             .padding(.leading, 6)
@@ -380,8 +410,38 @@ private struct SettingsSidebarRow: View {
         .keyboardShortcut(KeyEquivalent(Character("\(section.shortcutNumber)")), modifiers: .command)
         .onHover(perform: onHover)
         .accessibilityLabel(section.title)
+        .accessibilityValue(statusNotice ?? "")
         .accessibilityHint(L10n.format("settings.sidebar.shortcut_hint", section.subtitle, String(section.shortcutNumber)))
         .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private var sectionTitleText: some View {
+        Text(section.title)
+            .font(.system(size: 13, weight: isSelected ? .medium : .regular))
+            .foregroundStyle(isSelected ? SettingsTheme.ink : SettingsTheme.inkSecondary)
+            .lineLimit(1)
+            .truncationMode(.tail)
+    }
+
+    private func noticeBadge(_ text: String) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: "exclamationmark.circle.fill")
+                .font(.system(size: 12))
+                .foregroundStyle(Color.uiNotice)
+                .accessibilityHidden(true)
+            Text(text)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(SettingsTheme.ink)
+                .lineLimit(1)
+        }
+    }
+
+    private func stackedTitleAndNotice(_ text: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            sectionTitleText
+            noticeBadge(text)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     @ViewBuilder

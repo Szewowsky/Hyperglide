@@ -304,13 +304,19 @@ public struct ConsentSnapshot: Sendable, Equatable, CustomStringConvertible, Cus
     /// terminal (its scrollback is never read), or a Return in a browser that reports no focused element. The app, the window,
     /// the focused element (or that there is none) and what Hyperglide itself typed are compared.
     public var leavesWindowUnread: Bool
+    /// Goes with `leavesWindowUnread`: the window title, less an unread count, has to stay too.
+    public var comparesTitle: Bool
     /// Finished lines for the question about what is known or wasn't checked. Only shown, never compared.
     public var notes: [String]
+    /// The target is in a sheet, a dialog, an alert or a popover. Only for how the question is answered (`ConsentAnswer`),
+    /// never compared, and not read again for the check after the yes.
+    public var isInDialog: Bool
 
     public init(operation: ConsentOperation, operationDetail: String? = nil, rawOperationPayload: String = "",
                 target: ConsentTargetIdentity, fields: [ConsentField] = [], dialogWarning: String? = nil,
                 rawDialogWarning: String? = nil, salt: Data, isComplete: Bool = true, isRisky: Bool = true,
-                chatPage: ConsentChatPage? = nil, leavesWindowUnread: Bool = false, notes: [String] = []) {
+                chatPage: ConsentChatPage? = nil, leavesWindowUnread: Bool = false, comparesTitle: Bool = false,
+                notes: [String] = [], isInDialog: Bool = false) {
         self.operation = operation
         self.operationDetail = operationDetail.map { ObservationFormatter.clean($0, max: 120) }
         self.operationDigest = ConsentGuard.digest("\(operation.rawValue)|\(rawOperationPayload)", salt: salt)
@@ -329,7 +335,9 @@ public struct ConsentSnapshot: Sendable, Equatable, CustomStringConvertible, Cus
         self.isRisky = isRisky
         self.chatPage = chatPage
         self.leavesWindowUnread = leavesWindowUnread
+        self.comparesTitle = comparesTitle
         self.notes = notes
+        self.isInDialog = isInDialog
     }
 
     private var isChatMessage: Bool { chatPage?.isMessageField == true && operation == .send }
@@ -398,7 +406,9 @@ public struct ConsentSnapshot: Sendable, Equatable, CustomStringConvertible, Cus
     }
 
     private func matchesUnreadWindow(_ other: ConsentSnapshot) -> Bool {
-        leavesWindowUnread == other.leavesWindowUnread && hasSameTarget(as: other) && fields.count == other.fields.count
+        func title(_ snapshot: ConsentSnapshot) -> String { ConsentChatPage.withoutCounts(snapshot.target.fullWindowTitle ?? "") }
+        guard comparesTitle == other.comparesTitle, !comparesTitle || title(self) == title(other) else { return false }
+        return leavesWindowUnread == other.leavesWindowUnread && hasSameTarget(as: other) && fields.count == other.fields.count
             && zip(fields, other.fields).allSatisfy { $0.matches($1) }
     }
 
@@ -414,6 +424,8 @@ public enum ConsentStopReason: String, Sendable, Equatable, CaseIterable {
     case changed
     case unverifiable
     case expired
+    /// macOS doesn't let Hyperglide ask Finder which files are selected.
+    case finder
     /// The text would have gone into a password field: no approval allows that.
     case password
 
@@ -825,47 +837,565 @@ public enum ConsentGuard {
 
     // MARK: - Formatting
 
+    /// Invisible non-Cf scalars that can carry hidden payloads or blank spoofing.
+    private static let invisibleNonFormatScalars: Set<UInt32> = [
+        0x034F, // Combining Grapheme Joiner
+        0x115F, 0x1160, 0x3164, 0xFFA0, // Hangul / halfwidth fillers
+        0x180B, 0x180C, 0x180D, 0x180E, 0x180F, // Mongolian variation selectors / vowel separator
+        0x2800, // Braille Pattern Blank
+    ]
+
+    /// Invisible scalars stripped silently when appearing singly (and outside a run of 3+ invisibles).
+    private static let silentStripScalars: Set<UInt32> = [
+        0x00AD, // Soft hyphen
+        0x200B, // Zero-width space
+        0x2060, // Word joiner
+        0xFEFF, // BOM / ZWNBSP
+        0x200E, // LRM
+        0x200F, // RLM
+        0x061C, // Arabic Letter Mark
+    ]
+
+    /// Non-ASCII emoji scalar that can host a variation selector or participate in an emoji ZWJ sequence.
+    private static func isEmojiHostScalar(_ s: Unicode.Scalar) -> Bool {
+        s.properties.isEmoji && s.value >= 0x00A9
+    }
+
+    private static func isASCIIKeycapBase(_ s: Unicode.Scalar) -> Bool {
+        (0x0030...0x0039).contains(s.value) || s.value == 0x0023 || s.value == 0x002A
+    }
+
+    /// Letters and combining marks of Arabic, Syriac, and Indic joining scripts that legitimately use ZWNJ/ZWJ.
+    private static func isArabicOrIndicScriptScalar(_ s: Unicode.Scalar) -> Bool {
+        let v = s.value
+        let inScriptBlock = (0x0600...0x06FF).contains(v) && v != 0x061C
+            || (0x0700...0x077F).contains(v)
+            || (0x08A0...0x08FF).contains(v)
+            || (0x0900...0x0DFF).contains(v) // Devanagari..Sinhala
+            || (0x1000...0x109F).contains(v) // Myanmar
+            || (0x1780...0x17FF).contains(v) // Khmer
+            || (0xA8E0...0xA8FF).contains(v)
+            || (0xFB50...0xFDFF).contains(v)
+            || (0xFE70...0xFEFE).contains(v)
+        guard inScriptBlock else { return false }
+        switch s.properties.generalCategory {
+        case .lowercaseLetter, .uppercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter,
+             .nonspacingMark, .spacingMark, .enclosingMark:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Returns total scalar count of a valid UTS #51 emoji subdivision flag starting at `index`
+    /// (`U+1F3F4` + 2..6 lowercase ASCII tag chars `[0-9a-z]` + `U+E007F`), or `nil`.
+    private static func validSubdivisionFlagLength(in scalars: [Unicode.Scalar], from index: Int) -> Int? {
+        guard scalars[index].value == 0x1F3F4 else { return nil }
+        var j = index + 1
+        var tagCount = 0
+        while j < scalars.count, tagCount < 6 {
+            let v = scalars[j].value
+            if (0xE0030...0xE0039).contains(v) || (0xE0061...0xE007A).contains(v) {
+                tagCount += 1
+                j += 1
+            } else {
+                break
+            }
+        }
+        guard tagCount >= 2, j < scalars.count, scalars[j].value == 0xE007F else { return nil }
+        return (j - index) + 1
+    }
+
+    /// Sanitizes display text with explicit, testable Unicode rules so legitimate emoji and scripts stay intact
+    /// while bidi spoofing, variation-selector/tag smuggling, and runs of invisible characters are stripped and warned:
+    /// - (a) Kept untouched without warning: U+200D and U+FE0F/U+FE0E in valid emoji sequences, valid emoji subdivision
+    ///       flag tag sequences, and U+200C/U+200D between Arabic/Indic script letters or combining marks.
+    /// - (b) Stripped silently without warning: single soft hyphen (U+00AD), U+200B, U+2060, U+FEFF, U+200E, U+200F, U+061C.
+    /// - (c) Stripped WITH warning: bidi controls (U+202A–202E, U+2066–2069), tag chars (U+E0000–E007F) outside a valid
+    ///       flag, variation selectors (U+E0100–E01EF or misplaced U+FE00–FE0F), U+034F/U+180B–180F/U+2800/fillers,
+    ///       other Cf/control chars, repeated soft hyphens, and any run of 3 or more consecutive invisible chars.
+    /// Verification digests still hash the raw value.
+    public static func sanitizeDisplay(_ text: String, preserveNewlines: Bool) -> (text: String, removedHidden: Bool) {
+        var out = String.UnicodeScalarView()
+        out.reserveCapacity(text.unicodeScalars.count)
+        var warn = false
+        let scalars = Array(text.unicodeScalars)
+        var i = 0
+        var consecutiveInvisible = 0
+        var lastEmittedWasEmoji = false
+        var lastEmittedWasVS = false
+        var lastInvisibleWasSoftHyphen = false
+
+        while i < scalars.count {
+            let s = scalars[i]
+            let v = s.value
+
+            // (a) Valid emoji subdivision flag sequence (e.g. 🏴󠁧󠁢󠁥󠁮󠁧󠁿)
+            if let flagLen = validSubdivisionFlagLength(in: scalars, from: i) {
+                for k in 0..<flagLen { out.append(scalars[i + k]) }
+                consecutiveInvisible = 0
+                lastEmittedWasEmoji = true
+                lastEmittedWasVS = false
+                lastInvisibleWasSoftHyphen = false
+                i += flagLen
+                continue
+            }
+
+            // Standard line breaks and tabs
+            if v == 0x0D { // \r or \r\n
+                if i + 1 < scalars.count && scalars[i + 1].value == 0x0A { i += 1 }
+                out.append(preserveNewlines ? Unicode.Scalar(0x0A)! : Unicode.Scalar(0x20)!)
+                consecutiveInvisible = 0
+                lastEmittedWasEmoji = false
+                lastEmittedWasVS = false
+                lastInvisibleWasSoftHyphen = false
+                i += 1
+                continue
+            }
+            if v == 0x0A || v == 0x09 {
+                out.append(preserveNewlines ? s : Unicode.Scalar(0x20)!)
+                consecutiveInvisible = 0
+                lastEmittedWasEmoji = false
+                lastEmittedWasVS = false
+                lastInvisibleWasSoftHyphen = false
+                i += 1
+                continue
+            }
+            // Control/Unicode line separators become whitespace (never glue adjacent words together) and warn.
+            if v == 0x0B || v == 0x0C || v == 0x85 || v == 0x2028 || v == 0x2029 {
+                warn = true
+                out.append(preserveNewlines ? Unicode.Scalar(0x0A)! : Unicode.Scalar(0x20)!)
+                consecutiveInvisible = 0
+                lastEmittedWasEmoji = false
+                lastEmittedWasVS = false
+                lastInvisibleWasSoftHyphen = false
+                i += 1
+                continue
+            }
+
+            let prevEmitted = consecutiveInvisible == 0 ? out.last : nil
+            let nextScalar = (i + 1 < scalars.count) ? scalars[i + 1] : nil
+
+            // (a) Single U+FE0F / U+FE0E after a valid emoji scalar or keycap sequence
+            if (v == 0xFE0F || v == 0xFE0E), consecutiveInvisible == 0, !lastEmittedWasVS {
+                let validEmojiVS = lastEmittedWasEmoji
+                let validKeycapVS = prevEmitted.map(isASCIIKeycapBase) == true && nextScalar?.value == 0x20E3
+                if validEmojiVS || validKeycapVS {
+                    out.append(s)
+                    lastEmittedWasVS = true
+                    lastInvisibleWasSoftHyphen = false
+                    i += 1
+                    continue
+                }
+            }
+
+            // (a) U+200D (ZWJ) in valid emoji ZWJ sequence or between Arabic/Indic script scalars
+            if v == 0x200D, consecutiveInvisible == 0, let next = nextScalar {
+                let validEmojiZWJ = lastEmittedWasEmoji && isEmojiHostScalar(next)
+                let validScriptZWJ = prevEmitted.map(isArabicOrIndicScriptScalar) == true && isArabicOrIndicScriptScalar(next)
+                if validEmojiZWJ || validScriptZWJ {
+                    out.append(s)
+                    lastEmittedWasVS = false
+                    lastInvisibleWasSoftHyphen = false
+                    i += 1
+                    continue
+                }
+            }
+
+            // (a) U+200C (ZWNJ) between Arabic/Indic script scalars
+            if v == 0x200C, consecutiveInvisible == 0,
+               let prev = prevEmitted, let next = nextScalar,
+               isArabicOrIndicScriptScalar(prev), isArabicOrIndicScriptScalar(next) {
+                out.append(s)
+                lastEmittedWasVS = false
+                lastInvisibleWasSoftHyphen = false
+                i += 1
+                continue
+            }
+
+            // (b) Silently stripped invisibles (unless repeated soft hyphen or run of 3+ invisibles)
+            if silentStripScalars.contains(v) {
+                consecutiveInvisible += 1
+                if (v == 0x00AD && lastInvisibleWasSoftHyphen) || consecutiveInvisible >= 3 {
+                    warn = true
+                }
+                lastInvisibleWasSoftHyphen = (v == 0x00AD)
+                i += 1
+                continue
+            }
+
+            // (c) Suspicious invisibles, bidi overrides/isolates, stray tags/variation selectors, other Cf/control
+            let isBidiControl = (0x202A...0x202E).contains(v) || (0x2066...0x2069).contains(v)
+            let isTagScalar = (0xE0000...0xE007F).contains(v)
+            let isVariationSelector = (0xFE00...0xFE0F).contains(v) || (0xE0100...0xE01EF).contains(v)
+            let cat = s.properties.generalCategory
+            if isBidiControl || isTagScalar || isVariationSelector || invisibleNonFormatScalars.contains(v)
+                || cat == .format || cat == .control {
+                consecutiveInvisible += 1
+                warn = true
+                lastInvisibleWasSoftHyphen = false
+                i += 1
+                continue
+            }
+
+            // Normal visible scalar
+            out.append(s)
+            consecutiveInvisible = 0
+            lastEmittedWasEmoji = isEmojiHostScalar(s)
+            lastEmittedWasVS = false
+            lastInvisibleWasSoftHyphen = false
+            i += 1
+        }
+        return (String(out), warn)
+    }
+
+    private static func strippingSelectedCount(_ detail: String, count: Int) -> String {
+        for language in [ResolvedInterfaceLanguage.polish, .english] {
+            let suffix = L10n.format("risk.consent.selected_items", language: language, "", String(count))
+            if !suffix.isEmpty, detail.hasSuffix(suffix) {
+                return String(detail.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
+            }
+        }
+        return detail
+    }
+
+    /// Builds a safe, structured confirmation prompt directly from `snapshot` (never parsed from text).
+    /// Sensitive values are masked, hidden/bidi characters are stripped from display values (with a warning),
+    /// and no snapshot, salt, or verification digest is carried into UI.
+    public static func prompt(for snapshot: ConsentSnapshot) -> ConsentPrompt {
+        let isChatMessageSend = snapshot.operation == .send && snapshot.chatPage?.isMessageField == true
+        let fileFields = snapshot.fields.filter { $0.kind == .file }
+        let isFileDeletion = snapshot.operation == .delete && !fileFields.isEmpty
+        let contentIsAction: Bool = switch snapshot.operation {
+        case .send, .type, .set, .publish: true
+        case .click, .drag, .scroll, .key, .open, .pay, .delete, .submit, .password, .shortcut: false
+        }
+        var hadHidden = false
+        func clean(_ raw: String, preserveNewlines: Bool = false) -> String {
+            let result = sanitizeDisplay(raw, preserveNewlines: preserveNewlines)
+            if result.removedHidden { hadHidden = true }
+            return result.text
+        }
+
+        let title: String
+        if isChatMessageSend {
+            title = L10n.tr("risk.consent.header.send_message")
+        } else if isFileDeletion {
+            if fileFields.count == 1, let shown = fileFields[0].displayValue, !fileFields[0].isSensitive {
+                let split = ConsentFileDisplay.split(clean(shown))
+                title = split.name.isEmpty
+                    ? L10n.plural("risk.consent.header.trash_many", fileFields.count)
+                    : L10n.format("risk.consent.header.trash_one", split.name)
+            } else {
+                title = L10n.plural("risk.consent.header.trash_many", fileFields.count)
+            }
+        } else {
+            title = L10n.format("risk.consent.header", snapshot.operation.localizedTitle)
+        }
+        var items: [ConsentPrompt.Item] = []
+        let cleanedDetail: String? = snapshot.operationDetail.flatMap { rawDetail in
+            guard !rawDetail.isEmpty else { return nil }
+            let base = isFileDeletion ? strippingSelectedCount(rawDetail, count: fileFields.count) : rawDetail
+            let detail = clean(base)
+            return detail.isEmpty ? nil : detail
+        }
+        if let detail = cleanedDetail {
+            items.append(ConsentPrompt.Item(
+                role: .detail,
+                label: L10n.tr("risk.consent.label.detail"),
+                value: detail,
+                flatLine: L10n.format("risk.consent.line.detail", detail)
+            ))
+        }
+        let appName = clean(snapshot.target.appName)
+        items.append(ConsentPrompt.Item(
+            role: .app,
+            label: L10n.tr("risk.consent.label.app"),
+            value: appName,
+            flatLine: L10n.format("risk.consent.line.app", appName)
+        ))
+        if let chatPage = snapshot.chatPage {
+            let host = clean(chatPage.host)
+            items.append(ConsentPrompt.Item(
+                role: .site,
+                label: L10n.tr("risk.consent.label.site"),
+                value: host,
+                flatLine: L10n.format("risk.consent.line.site", host)
+            ))
+            if let rawConversation = chatPage.conversation {
+                let conversation = clean(rawConversation)
+                let quoted = L10n.format("risk.consent.quoted", conversation)
+                items.append(ConsentPrompt.Item(
+                    role: .conversation,
+                    label: L10n.tr("risk.consent.label.conversation"),
+                    value: quoted,
+                    flatLine: L10n.format("risk.consent.line.conversation", conversation)
+                ))
+            } else {
+                let unknown = L10n.tr("risk.consent.line.conversation_unknown")
+                items.append(ConsentPrompt.Item(
+                    role: .conversationUnknown,
+                    label: "",
+                    value: unknown,
+                    flatLine: unknown
+                ))
+            }
+        }
+        let windowName = snapshot.target.windowTitle.flatMap { $0.isEmpty ? nil : $0 }
+        if let rawWindow = windowName {
+            let cleanedWindow = clean(rawWindow)
+            let quoted = L10n.format("risk.consent.quoted", cleanedWindow)
+            items.append(ConsentPrompt.Item(
+                role: .window,
+                label: L10n.tr("risk.consent.label.window"),
+                value: quoted,
+                flatLine: L10n.format("risk.consent.line.window", cleanedWindow)
+            ))
+        } else if snapshot.target.windowIdentity != nil {
+            let unnamed = L10n.tr("risk.consent.unnamed_window")
+            items.append(ConsentPrompt.Item(
+                role: .window,
+                label: L10n.tr("risk.consent.label.window"),
+                value: unnamed,
+                flatLine: L10n.format("risk.consent.line.window", unnamed)
+            ))
+        }
+        let hasConversation = snapshot.chatPage?.conversation.map { !$0.isEmpty } ?? false
+        let hasIdentifyingField = snapshot.fields.contains {
+            $0.kind != .other && !$0.isSensitive && ($0.displayValue?.isEmpty == false)
+        }
+        let hasContextBesidesElement = cleanedDetail != nil || hasConversation || hasIdentifyingField
+        if let rawLabel = snapshot.target.elementLabel, !rawLabel.isEmpty {
+            let label = clean(rawLabel)
+            let quoted = L10n.format("risk.consent.quoted", label)
+            items.append(ConsentPrompt.Item(
+                role: .element,
+                label: L10n.tr("risk.consent.label.element"),
+                value: quoted,
+                flatLine: L10n.format("risk.consent.line.element", quoted)
+            ))
+        } else if snapshot.target.elementRole != nil, !hasContextBesidesElement {
+            let unnamed = L10n.tr("risk.consent.unnamed_element")
+            items.append(ConsentPrompt.Item(
+                role: .element,
+                label: L10n.tr("risk.consent.label.element"),
+                value: unnamed,
+                flatLine: L10n.format("risk.consent.line.element", unnamed)
+            ))
+        }
+        for field in snapshot.fields {
+            let rawValueText: String
+            if field.isSensitive {
+                rawValueText = L10n.tr("risk.consent.redacted")
+            } else if let shown = field.displayValue {
+                rawValueText = clean(shown, preserveNewlines: field.kind == .content)
+            } else {
+                rawValueText = L10n.tr("risk.consent.redacted")
+            }
+            let cleanedSublabel = field.label.isEmpty ? nil : clean(field.label)
+            let flatLine: String
+            if let cleanedSublabel, !cleanedSublabel.isEmpty {
+                flatLine = L10n.format("risk.consent.line.field_labeled", field.kind.localizedLabel, cleanedSublabel, rawValueText)
+            } else {
+                flatLine = L10n.format("risk.consent.line.field", field.kind.localizedLabel, rawValueText)
+            }
+            items.append(ConsentPrompt.Item(
+                role: .field(field.kind),
+                label: field.kind.localizedLabel,
+                sublabel: cleanedSublabel,
+                value: rawValueText,
+                flatLine: flatLine
+            ))
+        }
+        if let rawWarning = snapshot.dialogWarning, !rawWarning.isEmpty {
+            let warning = clean(rawWarning)
+            let flat = L10n.format("risk.consent.line.warning", warning)
+            items.append(ConsentPrompt.Item(
+                role: .dialogWarning,
+                label: "",
+                value: flat,
+                flatLine: flat
+            ))
+        }
+        if snapshot.chatPage != nil, !snapshot.isComplete {
+            let text = L10n.tr("risk.consent.line.incomplete")
+            items.append(ConsentPrompt.Item(
+                role: .incompleteWarning,
+                label: "",
+                value: text,
+                flatLine: text
+            ))
+        }
+        if hadHidden {
+            let text = L10n.tr("risk.consent.line.hidden_chars")
+            items.append(ConsentPrompt.Item(
+                role: .hiddenCharsWarning,
+                label: "",
+                value: text,
+                flatLine: text
+            ))
+        }
+        for rawNote in snapshot.notes {
+            let note = clean(rawNote)
+            items.append(ConsentPrompt.Item(
+                role: .note,
+                label: "",
+                value: note,
+                flatLine: note
+            ))
+        }
+        return ConsentPrompt(
+            title: title,
+            items: items,
+            isChatMessageSend: isChatMessageSend,
+            contentIsAction: contentIsAction,
+            isFileDeletion: isFileDeletion
+        )
+    }
+
     /// Builds a structured PL/EN confirmation prompt for the user showing operation, app/window/element
     /// identity, warning text, and significant fields (with sensitive values redacted).
     public static func formatPrompt(for snapshot: ConsentSnapshot) -> String {
-        var lines: [String] = []
-        lines.append(L10n.format("risk.consent.header", snapshot.operation.localizedTitle))
-        if let detail = snapshot.operationDetail, !detail.isEmpty {
-            lines.append(L10n.format("risk.consent.line.detail", detail))
+        prompt(for: snapshot).flatText
+    }
+}
+
+/// Who wrote a confirmation question shown in the command bar.
+/// `.model` is used exclusively for model-initiated `confirm` actions; app-verified prompts and local commands use `.app`.
+public enum ConsentSource: Sendable, Equatable {
+    case app
+    case model
+}
+
+/// Safe, structured display data built directly from a `ConsentSnapshot` (never parsed from text).
+/// Carries only localized labels and masked display values — never raw secrets, salts, or verification digests.
+public struct ConsentPrompt: Sendable, Equatable, CustomStringConvertible, CustomDebugStringConvertible {
+    public enum Role: Sendable, Equatable {
+        case conversation
+        case conversationUnknown
+        case site
+        case app
+        case detail
+        case element
+        case window
+        case field(ConsentFieldKind)
+        case dialogWarning
+        case incompleteWarning
+        case hiddenCharsWarning
+        case note
+    }
+
+    public struct Item: Sendable, Equatable, CustomStringConvertible, CustomDebugStringConvertible {
+        public var role: Role
+        public var label: String
+        public var sublabel: String?
+        public var value: String
+        public var flatLine: String
+
+        public init(role: Role, label: String, sublabel: String? = nil, value: String, flatLine: String) {
+            self.role = role
+            self.label = label
+            self.sublabel = sublabel
+            self.value = value
+            self.flatLine = flatLine
         }
-        lines.append(L10n.format("risk.consent.line.app", snapshot.target.appName))
-        if let chatPage = snapshot.chatPage {
-            lines.append(L10n.format("risk.consent.line.site", chatPage.host))
-            lines.append(chatPage.conversation.map { L10n.format("risk.consent.line.conversation", $0) }
-                         ?? L10n.tr("risk.consent.line.conversation_unknown"))
+
+        /// Display label combining `label` and optional `sublabel` (e.g. "Treść (już w polu)").
+        public var displayLabel: String {
+            guard let sublabel, !sublabel.isEmpty else { return label }
+            return "\(label) (\(sublabel))"
         }
-        let windowName = snapshot.target.windowTitle.flatMap { $0.isEmpty ? nil : $0 }
-        if let windowName {
-            lines.append(L10n.format("risk.consent.line.window", windowName))
-        } else if snapshot.target.windowIdentity != nil {
-            lines.append(L10n.format("risk.consent.line.window", L10n.tr("risk.consent.unnamed_window")))
+
+        public var description: String { "ConsentPrompt.Item(role: \(role))" }
+        public var debugDescription: String { description }
+    }
+
+    public var title: String
+    public var items: [Item]
+    /// True only when sending a message in a known web chat message field (where technical detail is "Shortcut return").
+    public var isChatMessageSend: Bool
+    /// True when the field content itself is what is being typed, set, sent, or published.
+    public var contentIsAction: Bool
+    /// True when deleting one or more named files (e.g. moving selected Finder items to Trash).
+    public var isFileDeletion: Bool
+
+    public init(
+        title: String,
+        items: [Item],
+        isChatMessageSend: Bool = false,
+        contentIsAction: Bool = false,
+        isFileDeletion: Bool = false
+    ) {
+        self.title = title
+        self.items = items
+        self.isChatMessageSend = isChatMessageSend
+        self.contentIsAction = contentIsAction
+        self.isFileDeletion = isFileDeletion
+    }
+
+    /// Flat multi-line prompt built strictly from `title` and `items` so structured and flat views never diverge.
+    public var flatText: String {
+        ([title] + items.map(\.flatLine)).joined(separator: "\n")
+    }
+
+    public var description: String {
+        "ConsentPrompt(items: \(items.count), chatMessage: \(isChatMessageSend), contentIsAction: \(contentIsAction), fileDeletion: \(isFileDeletion))"
+    }
+
+    public var debugDescription: String { description }
+}
+
+/// Display-only split of a sanitized file path for confirmation cards.
+/// Never alters the full path stored in `ConsentPrompt.Item.value` or `flatText`.
+public struct ConsentFileDisplay: Sendable, Equatable {
+    public let fullPath: String
+    public let name: String
+    public let folder: String?
+
+    public init(fullPath: String, name: String, folder: String?) {
+        self.fullPath = fullPath
+        self.name = name
+        self.folder = folder
+    }
+
+    /// Splits a file path into its display name and optional shortened parent folder (`~` for home).
+    public static func split(_ path: String, homeDirectory: String = NSHomeDirectory()) -> ConsentFileDisplay {
+        var normalized = path
+        while normalized.count > 1 && normalized.hasSuffix("/") {
+            normalized.removeLast()
         }
-        if let label = snapshot.target.elementLabel, !label.isEmpty {
-            lines.append(L10n.format("risk.consent.line.element", "“\(label)”"))
-        } else if snapshot.target.elementRole != nil {
-            lines.append(L10n.format("risk.consent.line.element", L10n.tr("risk.consent.unnamed_element")))
+        guard normalized.contains("/") else {
+            return ConsentFileDisplay(fullPath: path, name: normalized, folder: nil)
         }
-        for field in snapshot.fields {
-            let valueText = field.isSensitive
-                ? L10n.tr("risk.consent.redacted")
-                : (field.displayValue ?? L10n.tr("risk.consent.redacted"))
-            if field.label.isEmpty {
-                lines.append(L10n.format("risk.consent.line.field", field.kind.localizedLabel, valueText))
-            } else {
-                lines.append(L10n.format("risk.consent.line.field_labeled", field.kind.localizedLabel, field.label, valueText))
-            }
+        let ns = normalized as NSString
+        let name = ns.lastPathComponent
+        let parent = ns.deletingLastPathComponent
+        let shortenedParent = shortenHome(parent, homeDirectory: homeDirectory)
+        return ConsentFileDisplay(
+            fullPath: path,
+            name: name.isEmpty ? normalized : name,
+            folder: shortenedParent.isEmpty ? nil : shortenedParent
+        )
+    }
+
+    /// Replaces `homeDirectory` prefix with `~` only on a path boundary.
+    public static func shortenHome(_ path: String, homeDirectory: String = NSHomeDirectory()) -> String {
+        var home = homeDirectory
+        while home.count > 1 && home.hasSuffix("/") {
+            home.removeLast()
         }
-        if let warning = snapshot.dialogWarning, !warning.isEmpty {
-            lines.append(L10n.format("risk.consent.line.warning", warning))
+        guard home.count > 1 else { return path }
+        if path == home { return "~" }
+        if path.hasPrefix(home + "/") {
+            return "~" + path.dropFirst(home.count)
         }
-        if snapshot.chatPage != nil, !snapshot.isComplete { lines.append(L10n.tr("risk.consent.line.incomplete")) }
-        lines.append(contentsOf: snapshot.notes)
-        return lines.joined(separator: "\n")
+        return path
+    }
+
+    /// Returns the shared shortened folder when every item has the exact same non-empty folder.
+    public static func commonFolder(for items: [ConsentFileDisplay]) -> String? {
+        guard let first = items.first?.folder, !first.isEmpty else { return nil }
+        return items.allSatisfy { $0.folder == first } ? first : nil
     }
 }
 

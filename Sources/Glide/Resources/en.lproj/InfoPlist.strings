@@ -1,3 +1,4 @@
-"NSMicrophoneUsageDescription" = "Hyperglide listens to your voice instructions when you turn on the microphone.";
+"NSMicrophoneUsageDescription" = "Hyperglide uses the microphone when you talk to it. A model on this Mac or Apple turns your speech into text, depending on your choice.";
 "NSAudioCaptureUsageDescription" = "When you hold the Astra clip shortcut, Hyperglide captures up to 10 seconds of Mac audio with screen frames for analysis by OpenAI.";
-"NSSpeechRecognitionUsageDescription" = "Hyperglide turns your speech into text on your Mac.";
+"NSSpeechRecognitionUsageDescription" = "Apple turns your speech into text. Audio may be sent to Apple's servers. Hyperglide uses this only with your consent.";
+"NSAppleEventsUsageDescription" = "Before Hyperglide deletes files at your request, it asks Finder which ones are selected, to show you the full list.";

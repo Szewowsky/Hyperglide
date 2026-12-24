@@ -23,6 +23,9 @@ final class PerceptionEngine: Perceiving, ElementResolving {
     private let axWorker = PerceptionAXWorker()
     let capture: PerceptionScreenCapture
     private let ownPID = ProcessInfo.processInfo.processIdentifier
+    private let hasAccessibilityPermission: @MainActor () -> Bool
+    private let hasScreenRecordingPermission: @MainActor () -> Bool
+    private let osVersionProvider: @MainActor () -> PermissionOSVersion
 
     /// The most recently activated app that isn't Glide (the target while Glide is frontmost).
     private var lastExternalApp: NSRunningApplication?
@@ -42,9 +45,20 @@ final class PerceptionEngine: Perceiving, ElementResolving {
         UserDefaults.standard.object(forKey: "cropScreenshotsToWindow") as? Bool ?? true
     }
 
-    init(settings: AppSettings, capture: PerceptionScreenCapture? = nil) {
+    init(settings: AppSettings,
+         capture: PerceptionScreenCapture? = nil,
+         permissions: PermissionsProviding? = nil) {
         self.settings = settings
         self.capture = capture ?? PerceptionScreenCapture()
+        if let permissions {
+            self.hasAccessibilityPermission = { permissions.accessStatus(.accessibility).isGranted }
+            self.hasScreenRecordingPermission = { permissions.accessStatus(.screenRecording).isGranted }
+            self.osVersionProvider = { permissions.osVersion }
+        } else {
+            self.hasAccessibilityPermission = { AXIsProcessTrusted() }
+            self.hasScreenRecordingPermission = { CGPreflightScreenCaptureAccess() }
+            self.osVersionProvider = { .current }
+        }
     }
 
     // MARK: - Lifecycle
@@ -151,14 +165,19 @@ final class PerceptionEngine: Perceiving, ElementResolving {
         let screens = NSScreen.screens
         let screenFrames = screens.map(ScreenGeometry.quartzFrame(of:))
         let cursor = CGEvent(source: nil)?.location ?? ScreenGeometry.quartzPoint(fromCocoa: NSEvent.mouseLocation)
-        let accessibilityAvailable = AXIsProcessTrusted()
-        let screenRecordingAvailable = CGPreflightScreenCaptureAccess()
+        let accessibilityAvailable = hasAccessibilityPermission()
+        let screenRecordingAvailable = hasScreenRecordingPermission()
 
+        let osVersion = osVersionProvider()
         var appState: PerceptionAXAppState?
         if accessibilityAvailable, let app {
             configureMessagingTimeout()
             let read = PerfTrace.begin(.perceptionAxRead)
-            appState = await axWorker.readApp(pid: pid, bundleID: app.bundleIdentifier)
+            appState = await axWorker.readApp(
+                pid: pid,
+                bundleID: app.bundleIdentifier,
+                detectWindowAPIDisabled: osVersion.hasPerAppAccessibilityScope
+            )
             PerfTrace.end(read)
         }
 
@@ -174,7 +193,7 @@ final class PerceptionEngine: Perceiving, ElementResolving {
         let appName = app.flatMap { $0.localizedName ?? $0.bundleIdentifier } ?? "Unknown"
         // A screenshot wanted up front is captured and encoded while the element tree is walked. One that
         // depends on the tree is decided after the walk (below), unless the tree is sure to be empty.
-        let treeWillBeEmpty = appState.map { !$0.responsive } ?? true
+        let treeWillBeEmpty = appState.map { !$0.responsive || $0.apiDisabled } ?? true
         let captureAlongside = decision.captureAlongsideWalk(
             treeWillBeEmpty: treeWillBeEmpty, recordingAllowed: screenRecordingAvailable,
             emptyScreen: ScreenObservation(appName: appName, bundleID: app?.bundleIdentifier, canvas: canvas,
@@ -183,7 +202,7 @@ final class PerceptionEngine: Perceiving, ElementResolving {
         async let screenshot = screenshotJPEG(wanted: captureAlongside, displayID: display.id, display: displayCanvas,
                                               canvas: firstCanvas, notBefore: startNanos)
         var result = PerceptionAXResult()
-        if let appState {
+        if let appState, !appState.apiDisabled {
             if appState.responsive {
                 let walk = PerfTrace.begin(.perceptionAxWalk)
                 result = await axWorker.traverse(appState, display: display.frame, screens: screenFrames,
@@ -206,6 +225,14 @@ final class PerceptionEngine: Perceiving, ElementResolving {
             }
         }
 
+        let deniedAppName = Self.resolvePerAppAccessibilityDenial(
+            accessibilityAvailable: accessibilityAvailable,
+            apiDisabled: appState?.apiDisabled == true,
+            osVersion: osVersion,
+            appName: appName,
+            appBundleExists: { app?.bundleURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? true }
+        )
+
         var observation = ScreenObservation(
             appName: appName,
             bundleID: app?.bundleIdentifier,
@@ -219,6 +246,7 @@ final class PerceptionEngine: Perceiving, ElementResolving {
             truncated: result.truncated,
             accessibilityAvailable: accessibilityAvailable,
             screenRecordingAvailable: screenRecordingAvailable,
+            accessibilityDeniedForApp: deniedAppName,
             captureMilliseconds: 0,
             timestamp: Date()
         )
@@ -359,6 +387,30 @@ final class PerceptionEngine: Perceiving, ElementResolving {
         if lastExternalApp?.processIdentifier == app.processIdentifier {
             lastExternalApp = nil
         }
+    }
+
+    /// Pure decision for per-app Accessibility denial (`AXError.apiDisabled` on macOS 27.3+ only).
+    /// Never calls `appBundleExists` on macOS 27.0-27.2 or when `apiDisabled` is false.
+    nonisolated static func resolvePerAppAccessibilityDenial(
+        accessibilityAvailable: Bool,
+        apiDisabled: Bool,
+        osVersion: PermissionOSVersion,
+        appName: String,
+        appBundleExists: () -> Bool
+    ) -> String? {
+        guard accessibilityAvailable,
+              apiDisabled,
+              osVersion.hasPerAppAccessibilityScope else {
+            return nil
+        }
+        guard ActuationAX.isAppControlDeniedError(
+            .apiDisabled,
+            osVersion: osVersion,
+            appBundleExists: appBundleExists()
+        ) else {
+            return nil
+        }
+        return appName
     }
 }
 

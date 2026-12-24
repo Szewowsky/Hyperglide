@@ -699,7 +699,8 @@ enum OverlayDrawing {
         pill.cornerRadius = size.height / 2
         pill.shadowPath = CGPath(roundedRect: CGRect(origin: .zero, size: size),
                                  cornerWidth: size.height / 2, cornerHeight: size.height / 2, transform: nil)
-        let label = textLayer(text, font: font, color: NSColor(PaletteColors.ink(on: AppearanceStore.current.colors.accent)),
+        let colors = AppearanceStore.current.colors
+        let label = textLayer(text, font: font, color: NSColor(colors.ink(on: colors.accent)),
                                              wrapped: false, scale: scale)
         label.alignmentMode = .center
         label.frame = CGRect(x: 0, y: (size.height - line) / 2, width: size.width, height: line)

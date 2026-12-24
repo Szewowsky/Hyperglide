@@ -1,10 +1,10 @@
 # Hyperglide
 
-**[Download Hyperglide 0.6.0 Preview 8.1 for Mac (DMG)](https://github.com/Szewowsky/Hyperglide/releases/download/v0.6.0-preview.8.1/Hyperglide-0.6.0-preview.8.1-arm64.dmg)**
+**[Download Hyperglide 0.6.0 Preview 9 for Mac (DMG)](https://github.com/Szewowsky/Hyperglide/releases/download/v0.6.0-preview.9/Hyperglide-0.6.0-preview.9-arm64.dmg)**
 
-Apple Silicon · macOS 14+ · Build 34 · Signed with Developer ID and notarized by Apple
+Apple Silicon · macOS 14+ · Build 37 · Signed with Developer ID and notarized by Apple
 
-This is a test build. The source on `main` matches it (0.6.0 Preview 8.1, build 34). See [what's new](CHANGELOG.md).
+This is a test build. The source on `main` matches it (0.6.0 Preview 9, build 37). See [what's new](CHANGELOG.md).
 
 [Installation and SHA-256](#install) · [Instrukcja po polsku](docs/INSTRUKCJA.md) · [Upstream Glide](https://github.com/kendrekaran/glide)
 
@@ -22,10 +22,17 @@ Glide, the project it builds on, was inspired by OpenAI's Skydive, and Hyperglid
 
 <p align="center"><img src="docs/images/orb-en.png" alt="The orb under the notch: listening, clicking, and an answer in a bubble" width="820"></p>
 
-<p align="center">
-  <img src="docs/images/bar-en.png" alt="The command bar with an answer in two steps" width="430">
-  <img src="docs/images/setup-en.png" alt="Setup: the bar layout and the orb" width="300">
-</p>
+**Setup asks one thing at a time.** Pick a look, the bar and the orb, your AI and how you talk, then try a first command. You can skip any step.
+
+<p align="center"><a href="docs/images/setup-steps-en.png"><img src="docs/images/setup-steps-en.png" alt="Six of the seven setup steps: look, bar and orb, AI, clicking, microphone, and the first command that worked" width="880"></a></p>
+
+**The bar** answers above the field and takes your next message.
+
+<p align="center"><img src="docs/images/bar-en.png" alt="The command bar with an answer in two steps" width="560"></p>
+
+**You approve risky steps.** The button says what will happen, and Return can't approve deleting.
+
+<p align="center"><a href="docs/images/consent-en.png"><img src="docs/images/consent-en.png" alt="Three questions: send a message, delete a file without a Return shortcut, start a recording" width="820"></a></p>
 
 <p align="center"><sub>Rendered from the app's own interface with sample data.</sub></p>
 
@@ -59,7 +66,7 @@ While it works:
 - **Stop.** Click the red Stop button in the command bar or the Stop button next to the orb, press Escape twice, or choose Stop Task from the menu-bar icon.
 - **Take over.** Move the mouse, click or type in another app and Hyperglide pauses. Leave the mouse alone for a moment and it carries on. (You can turn this off in Settings.)
 - **Confirm.** Before anything that is hard to undo or that other people will see, such as sending a message, posting, submitting a form, buying something or deleting files, Hyperglide stops and asks you to approve the exact step.
-- **Ask "show me".** Hyperglide can point to a button, highlight a value or mark a group with labelled corners. Moving the pointer more than 6 points clears drawings, including in presentation mode. By default they also expire 8 seconds after a task ends. Two or more distinct labelled targets get numbered badges in drawing order. Enable Presentation Mode in Behavior when manually recording the display or a region in Screen Studio.
+- **Ask Hyperglide to point something out.** Hyperglide can point to a button, highlight a value or mark a group with labelled corners. Moving the pointer more than 6 points clears drawings, including in presentation mode. By default they also expire 8 seconds after a task ends. Two or more distinct labelled targets get numbered badges in drawing order. Enable Presentation Mode in Behavior when manually recording the display or a region in Screen Studio.
 
 In continuous listening mode (⌘D), each pause sends what you have said so far. Hyperglide can start on "open Mail" while you are still saying "and write to Sam". With a ready local model, 0.6 s of quiet is a pause, or 1.2 s when the sentence breaks off at a word like "i" or "ale". To go back to a fixed pause, choose **Settings → Voice → Koniec wypowiedzi (⌘D) → Stała pauza**; your saved length is still there. Listening stops when the screen locks, the display turns off, the Mac sleeps or you switch to another user; start it again when you are back.
 
@@ -83,7 +90,7 @@ The dark Hyperglide capsule opens into a composer. Pick a model, click the reaso
 - **The orb.** A small orb floats under the notch, or at the top center of a screen without one. It shows whether Hyperglide is listening, thinking, working, waiting for your OK or done, with a Stop button on its left when there is something to stop. Click it to open the bar, drag it anywhere, and double-click it to send it back. Right-click for its menu: model and effort, show the bar, back to its place, appearance, hide. Confirmations still appear only in the bar's card.
 - **Answers at the orb.** While the bar is hidden, answers appear in a bubble at the orb. Copy the answer, pin it, choose **Show all** for a long one, or click the text to open the bar. An unpinned bubble closes by itself after a while. New Conversation removes a pinned one, too.
 - **Model and effort at the orb.** Move the pointer over the orb and click **⋯**. The card has the pairs you used recently, the effort slider (for models with levels) and your models. While a task or a clip is running the card is locked. It doesn't open while Hyperglide listens or waits for an answer to a question.
-- **Confirmations.** The question appears as a card with Cancel and Continue. Hyperglide never takes the keyboard to ask, so a Return you meant for another app can't approve it. Click Continue, or focus the bar and press Return on the empty field (a Return that arrives in the first 0.4 seconds is ignored). Typing something else in the field declines and sends your words as a new instruction instead. Escape declines. Right before a click, and before each further click of a double click, Hyperglide checks again what is under the pointer and stops if a risky button has appeared there. A drop is judged by the button it lands on, and the question names that button.
+- **Confirmations.** The question appears as a card with **Cancel** and a button that names what will happen: **Send**, **Publish**, **Delete**, **Pay**, **Open**, **Paste**, **Record**, or **Continue** when in doubt (and always **Continue** for a question written by the AI, marked **Question from the AI**). Warnings and the target stay pinned above the scrollable message body, with the site, app, element and window each on its own line. Hidden direction and formatting characters are stripped from the preview with a warning. Hyperglide never takes the keyboard to ask, so a Return you meant for another app can't approve it. Return (or Enter) never approves a deletion, payment, sign-out (`⇧⌘Q`), `⌘⌫`, a system warning, running a line or pasting in a terminal, or typing a recognized dangerous command anywhere: the Return sign disappears, and only a click or Space on the button approves (Tab from an empty field moves to **Cancel**, then to the action button). On other questions, click the button, or focus the bar and press Return on the empty field (a Return or click in the first 0.4 seconds is ignored). Typing something else in the field declines and sends your words as a new instruction instead. Escape declines. Right before a click, and before each further click of a double click, Hyperglide checks again what is under the pointer and stops if a risky button has appeared there. A drop is judged by the button it lands on, and the question names that button. The card says **Asked macOS to hide**, because it is left out of screen recordings when macOS allows it.
 - **Errors.** An error that ended a task shows in full, with Try Again (which repeats your original instruction, without later steers) and Settings….
 - **Replies.** The reply stays visible while you speak again. When idle, it stays for 8 to 30 seconds based on length, with the timer paused on hover or focus. Click the copy icon to copy it. Focus the bar to review up to 200 messages in memory. New Conversation clears this history.
 - **Minimize.** Rest the pointer on the bar and an X replaces its icon. Clicking it hides the bar; a running task keeps going, and the menu-bar icon changes to a pointer with motion lines until it ends, or to a microphone while Hyperglide listens. A minimized bar comes back by itself only to ask for a confirmation or to show an error that ended the task. With the orb off, it also comes back to show the final reply; with the orb on, the reply appears in the bubble. When it came back for an error or the final reply, it hides again once that collapses, unless you use it; after a confirmation it stays.
@@ -111,7 +118,7 @@ Hyperglide runs short commands itself, without the model. Say or type the whole 
 | ⌃⌥Space (configurable) | Anywhere | Tap to focus or hide the command bar. Hold for at least 200 ms to talk, then release to send. |
 | ⌃⌥D (configurable, can be off) | Anywhere | Start or end a conversation, like ⌘D, without taking the keyboard from the app you are in. |
 | ⌃⌥V (configurable) | With Astra clips enabled | Hold to capture the display under the pointer and system audio. Release to analyze. Esc cancels during capture. |
-| Return | Command bar | Send the instruction or steer. On a confirmation card with an empty field, approve. |
+| Return | Command bar | Send the instruction or steer. On a confirmation card where Return is allowed (never deletions, payments, warnings, terminal lines or pastes, or dangerous commands), approve with an empty field. |
 | Escape, Escape | Anywhere, while a task runs | Stop the task. The first press in the bar shows "Esc again to stop"; the second must follow within a second. |
 | Escape | Command bar | Decline a confirmation; otherwise clear the field, dismiss an error, or hide an idle bar. |
 | ⌘D | Focused command bar | Same as the microphone. Each pause sends an instruction to Hyperglide. Press again to send the last words and stop listening, or press Escape to discard the current utterance. |
@@ -130,12 +137,12 @@ Hyperglide runs short commands itself, without the model. Say or type the whole 
 
 You can compare the downloaded file with this SHA-256 checksum.
 
-`45be5c57ab8d7a27e65ff7f23b21bbdf05fbbc2a35ec02c2408a4a6759340185`
+`c05a5c96e26d9e17b9ae31c44e9008aa43d451394eea90ec012e2fda2e1e4feb`
 
-1. [Download the signed Preview 8.1 DMG](https://github.com/Szewowsky/Hyperglide/releases/download/v0.6.0-preview.8.1/Hyperglide-0.6.0-preview.8.1-arm64.dmg) and quit any running copy of Hyperglide. Other versions are on the repository's [Releases](https://github.com/Szewowsky/Hyperglide/releases) page.
+1. [Download the signed Preview 9 DMG](https://github.com/Szewowsky/Hyperglide/releases/download/v0.6.0-preview.9/Hyperglide-0.6.0-preview.9-arm64.dmg) and quit any running copy of Hyperglide. Other versions are on the repository's [Releases](https://github.com/Szewowsky/Hyperglide/releases) page.
 2. Open the DMG and drag `Hyperglide.app` onto the `Applications` shortcut. If an older `Glide.app` is running, quit it first; on first launch Hyperglide migrates your settings, Keychain keys, notes, and voice models automatically without deleting the old `Glide` preferences domain.
 3. Open **Hyperglide** from Applications. Hyperglide has no Dock icon - it lives in the menu bar, and **⌃⌥Space** (Control-Option-Space) opens the command bar.
-4. On first launch, follow the setup prompt to grant **Accessibility**, **Screen Recording**, and (for voice) **Microphone** and **Speech Recognition** in **System Settings → Privacy & Security** (see [Grant permissions](#grant-permissions)). Because Hyperglide uses its own bundle identifier (`app.hyperglide.mac`), re-grant permissions and re-enable **Launch at login** if you are upgrading from `Glide.app`.
+4. On first launch, follow the seven-step setup window to pick your look, bar and orb, AI, macOS permissions (**Screen Recording**, **Accessibility**), microphone choice, and a quick command trial (see [Grant permissions](#grant-permissions)). Because Hyperglide uses its own bundle identifier (`app.hyperglide.mac`), re-grant permissions and re-enable **Launch at login** if you are upgrading from `Glide.app`.
 
 ### Build and open
 
@@ -159,14 +166,21 @@ Hyperglide has no Dock icon. It lives in the menu bar; use the shortcut or the m
 
 ### Grant permissions
 
-The first launch opens a setup window with three pages: the look, the bar and the orb, then AI and permissions. **Skip** goes straight to the last page. When you open setup again later, it starts there. macOS asks for each permission the first time Hyperglide needs it, and you can review them later in System Settings > Privacy & Security.
+The first launch opens a setup window with seven steps: look, presence (bar and orb), AI, screen, clicking, microphone, and trial. **Skip** skips one step, **Skip setup** finishes the whole wizard, and closing the window (or pressing Escape) pauses for now so **Finish setup (step X of 7)** in the menu-bar menu brings you back to that step. Once finished or skipped, setup never reopens by itself at launch or after an update. Opening **Setup & Permissions…** again from the menu starts on the AI step and keeps your current settings unless you actively change them.
 
-| Permission | Required | Why |
+In the **microphone** step you choose how push-to-talk listens: **Model on this Mac** (downloads Parakeet, about 640 MB, and keeps your voice on this Mac while you hold the shortcut; asks only for Microphone), **Apple Speech** (asks for Hyperglide's own consent first, then Microphone and Speech Recognition), or **I'll type**. Continuous listening (⌘D) and the bar microphone use Apple Speech and ask separately. In the **trial** step you can say or type **Show commands** (or **Pokaż komendy**) to see your active command list right inside the wizard with no AI calls; other recognized commands reply “This will work after you close this window.”
+
+| Permission | Works without it | Stops without it |
 | --- | --- | --- |
-| Accessibility | Yes | Read the controls of the frontmost app (buttons, fields, menus), move the pointer, click and type. Also needed to notice your key presses in other apps (double Escape, pause on typing). |
-| Screen Recording | Yes | Take a screenshot when the controls alone are not enough, for example in games, canvases or apps with poor accessibility support. |
-| Microphone | Only for voice | Hear your instructions while the microphone is on. |
-| Speech Recognition | Only for voice | Turn your speech into text. macOS does this on your Mac when the language model for your language is installed. Hyperglide's own voice model (see [Settings](#settings)) also runs on your Mac. |
+| Screen Recording | Chatting with AI, local commands, text entries on the Shelf, clicking from the element list | Screenshots on the Shelf, Astra clips, and tasks when an image is needed (the model asks for one or Screenshots is set to Always) |
+| Accessibility (clicking) | Chatting with AI (without the element list), opening apps and T3 Code, Hyperglide's own commands, the Shelf without saving selected text | Clicking and typing, pasting into another app, drafts in T3 Code, saving selected text to the Shelf, and noticing your key presses in other apps (double Escape, pause on typing) |
+| Microphone | Typing instructions and local commands | Speaking instructions |
+| Automation (Finder) | Everything else, and deleting up to 20 files from a list or from a window where all icons fit | Deleting more files at once (at most 120 per approval), or when the icons don't all fit in the window or are in groups. macOS asks the first time it is needed |
+| Speech Recognition | Typing, and push-to-talk with a ready local model | Apple Speech live words in conversation mode (⌘D) and Apple Speech push-to-talk |
+
+Global shortcuts work without Accessibility. When a required permission is missing during a task, your prompt stays in the bar with **Turn on** and **Not now**. After **Not now**, that reminder waits until the next day. A floating **Permission Card** opens beside System Settings without taking the keyboard away: through macOS 27.2 it offers dragging the icon and the “+” button; on macOS 27.3 and later it shows only “+”. If you run Hyperglide from a disk image or temporary folder, the card asks you to move it to Applications first. For Screen Recording, if macOS hasn't confirmed the switch yet, use **Reopen Hyperglide**.
+
+On macOS 27.3 and later, macOS may allow control only for chosen apps. Hyperglide shows an unknown-scope notice (“macOS may have allowed only chosen apps. If it doesn't work somewhere, you can change that here.”), and when macOS refuses control of a specific app it stops with “macOS doesn't allow controlling \<app\>.” instead of trying another route. **Preview 9 has not been tested on macOS 27.3 with permission granted only for chosen apps.**
 
 ### Pick a provider
 
@@ -274,7 +288,9 @@ Drawings accept a color name or hex value at the end: `circle #4 "here" red`.
 - **Commands** lists the [local voice commands](#local-voice-commands) in the interface language. Clicking a phrase copies it for use in the bar.
 - **Shortcuts** lets you record separate combinations for Hyperglide and Astra clips.
 - **Astra clips** is off by default. Choose **Codex (ChatGPT sign-in)** and `gpt-6.3-astra`, enable the option, then hold **⌃⌥V** during playback. Hyperglide displays a Polish description and reads it aloud if **Speak replies** is on. The clip response is displayed as text only.
-- **Behavior → Screen drawings** controls pointer dismissal and the 8-second timer independently. Disable both to keep marks until cleared or the next task starts. With pointer dismissal off, hover reveals a remove button outside presentation mode.
+- **Behavior → Screen drawings** controls pointer dismissal and the 8-second timer independently, and marks **Presentation Mode** as **Until you quit the app** (also in the menu-bar menu). Disable both timers to keep marks until cleared or the next task starts. With pointer dismissal off, hover reveals a remove button outside presentation mode.
+- **Saving settings.** Changes save by themselves, and the sidebar shows **Autosave**. Hyperglide checks on disk that macOS really saved them. If it didn't, Settings, the menu-bar menu and setup show **Couldn't save settings** with the advice to restart your Mac, quitting from the menu or with ⌘Q asks first, and an update waits. Six stricter privacy choices are also kept in a separate file, so they survive a failed save: Astra Clips turned off, Apple Speech revoked, Screenshots set to Never (for everything or for one provider), command recognition by the model turned off, **Ask before every external change** turned on, and push-to-talk without Apple.
+- **Settings that can't be read.** If the settings file is damaged, or macOS doesn't return it at launch, Hyperglide changes nothing, keeps a copy (at most three) and opens one window with **Show copy**, **Try again** and **Close**. **Start with new settings** appears right away for a damaged file; after a failed read it appears only if restarting your Mac didn't help. Your API keys and the Shelf stay, and Hyperglide asks for every consent again.
 - **Launch at login** (**Behavior → Uruchamiaj przy starcie systemu**, also in the menu-bar menu): registers Hyperglide with macOS Login Items (`SMAppService.mainApp`) so it starts quietly in the background without opening the bar or settings.
 - **Updates** (**Behavior → Updates**): your version, a switch for the daily check and **Check Now**. The window with a new version waits until Hyperglide is idle, and nothing downloads, installs or restarts without a click.
 - **Pause when I use the mouse or keyboard**: on by default.
@@ -342,7 +358,7 @@ Hyperglide has no server. What it sends, and where, depends only on the provider
 
 **API keys** are stored in the macOS login Keychain (service `app.hyperglide.mac`, one item per provider), are never synced to iCloud, and are never logged or written to disk by Hyperglide. A key is sent only in requests to its own provider: the preset's fixed host, or, for custom and local providers, the base URL the key was saved for. After you change that URL, nothing is sent until you enter a new key, remove the saved one or allow the new address. The debug modes' `--base-url` flag never uses a saved key, only one from the environment, so only use it with servers you trust.
 
-**Recordings and streams.** Hyperglide always asks macOS to leave the orb, its menu, its answer bubble and its model card out of screen capture; no setting shows them to viewers. The bar and the Shelf are left out the same way unless you turn them on in **Behavior → Recording & streaming**. macOS doesn't guarantee that a window is left out, so check your recorder's preview before you start. If viewers should see the answers, turn the bar on there and hide the orb, or keep the bar open.
+**Recordings and streams.** By default, Hyperglide asks macOS to leave the bar, the Shelf, the orb, the reply bubble, the model card, the orb menu, and approval prompts out of screen capture. In **Settings → Behavior → Recording & streaming**, five separate per-session toggles let you show the bar (**Show Hyperglide bar in recordings & streams**), the Shelf (**Show Hyperglide Shelf in recordings & streams**), the orb with its short status label and Stop button (**Show orb in recordings & streams**), the reply bubble (**Show reply bubble in recordings & streams**), or approval questions including message text, recipients, file names, and Apple Speech consent (**Show approval questions in recordings & streams**). Every toggle resets when you quit Hyperglide. The model card and the orb menu always stay hidden. Menus, sheets and alerts opened from hidden windows also ask macOS to hide them, and hidden surfaces omit system tooltips. macOS does not guarantee that a window is left out, so check your recorder's preview before you start.
 
 **On disk** Hyperglide stores its settings in UserDefaults, keys in the Keychain and the voice model's files in `~/Library/Application Support/Hyperglide/Models` (delete the folder to remove them; they download again when needed). Only an explicit note command or a manual note saves content to `~/Library/Application Support/Hyperglide/Notes`. A saved note can contain text and an image of the entire display under the pointer. The notebook and keyboard shortcut do not monitor your clipboard. Screen Studio creates its own recording projects. Usage counts toward the selected account's limits or API bill.
 
@@ -406,7 +422,9 @@ Settings > AI provider > **Test connection** shows the provider's own error. The
 - Apps with poor accessibility support (many games, canvas-based editors, some Electron and web apps) need screenshots and coordinate clicks, which are slower and less precise, and don't work with text-only models.
 - Hyperglide shows the model one display at a time, normally the one with the frontmost window.
 - A chat whose window title changes after you approve a message may stop the sending, because Hyperglide can't be sure it is still the same conversation. Repeat the request.
-- Spoken replies can be picked up by the microphone if both are on and you are not wearing headphones.
+- **macOS 27.3 per-app permission:** Preview 9 has not been tested on macOS 27.3 with permission granted only for chosen apps.
+- **Window hiding in recordings:** Asking macOS to hide a window is a request, not a guarantee. Always check your recorder preview before you record or stream.
+- **Spoken replies** can be picked up by the microphone if both are on and you are not wearing headphones.
 
 ## Project layout
 

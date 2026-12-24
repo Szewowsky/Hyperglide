@@ -206,10 +206,7 @@ struct UIShortcutRecorderRow: View {
                 }
             }
             if let problem = center.problems[role] {
-                Text(problem)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.red)
-                    .fixedSize(horizontal: false, vertical: true)
+                SettingsFieldError(problem)
             }
         }
         .background(WindowFinder(reference: windowRef))

@@ -2,38 +2,101 @@ import AppKit
 import SwiftUI
 import GlideCore
 
-/// The first-run window's pages, in order.
-enum OnboardingPage: Int, CaseIterable {
-    case climate, presence, setup
+/// The first-run window's seven steps, in order.
+enum OnboardingPage: Int, CaseIterable, Codable, Sendable {
+    case climate = 0
+    case presence = 1
+    case ai = 2
+    case screen = 3
+    case clicking = 4
+    case microphone = 5
+    case trial = 6
+
+    /// 1-based step number for the footer counter and menu item ("krok X z 7").
+    var stepNumber: Int { rawValue + 1 }
+
+    /// Stable string identifier stored in preferences (never renamed).
+    var storageKey: String {
+        switch self {
+        case .climate: return "climate"
+        case .presence: return "presence"
+        case .ai: return "ai"
+        case .screen: return "screen"
+        case .clicking: return "clicking"
+        case .microphone: return "microphone"
+        case .trial: return "trial"
+        }
+    }
+
+    init?(storageKey: String) {
+        switch storageKey {
+        case "climate": self = .climate
+        case "presence": self = .presence
+        case "ai": self = .ai
+        case "screen": self = .screen
+        case "clicking": self = .clicking
+        case "microphone": self = .microphone
+        case "trial": self = .trial
+        default: return nil
+        }
+    }
 }
 
 /// Which page is on screen and how tall each one is. The window follows it (`OnboardingWindowController.fitHeight`).
 @MainActor
 final class OnboardingPager: ObservableObject {
+    /// Minimum quiet interval after changing steps before the primary button, Return, or Space may act.
+    static let stepActionSettleDelay: TimeInterval = 0.4
+
     @Published private(set) var page: OnboardingPage
     /// The page is taller than the screen, so it scrolls.
     @Published var overflows = false
 
     private(set) var heights: [OnboardingPage: CGFloat] = [:]
-    private var changed = Date.distantPast
+    private(set) var extraHeight: CGFloat = 0
+    /// Monotonic clock for the post-step-change settle window; tests can replace it.
+    var now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    /// Live AppKit event currently being dispatched by the onboarding window, if any.
+    var currentEvent: NSEvent?
+    private var changedAt: TimeInterval = -.infinity
+    private var primaryActionChangedAt: TimeInterval = -.infinity
+    private var lastPrimaryActionRole: String?
     /// Before another page comes: what is being typed is taken over first.
     var willLeave: () -> Void = {}
     var onHeightChange: () -> Void = {}
+    /// Called immediately after `page` changes so unfinished progress is persisted at once.
+    var onPageChange: (OnboardingPage) -> Void = { _ in }
 
     init(page: OnboardingPage) { self.page = page }
 
     func go(to page: OnboardingPage) {
         guard page != self.page else { return }
         willLeave()
-        changed = Date()
+        changedAt = now()
+        lastPrimaryActionRole = nil
         self.page = page
+        onPageChange(page)
         onHeightChange()
+    }
+
+    /// Records the primary button's current meaning within the active step. Whenever its meaning changes
+    /// (for example "Send" -> "Let's go" or "Grant access" -> "Next"), the 0.4 s settle window restarts so
+    /// one double-click or held key can never confirm two different decisions.
+    func notePrimaryActionRole(_ role: String) {
+        if let previous = lastPrimaryActionRole, previous != role {
+            primaryActionChangedAt = now()
+        }
+        lastPrimaryActionRole = role
+    }
+
+    private var lastTransitionAt: TimeInterval {
+        max(changedAt, primaryActionChangedAt)
     }
 
     func next() { OnboardingPage(rawValue: page.rawValue + 1).map(go) }
     func back() { OnboardingPage(rawValue: page.rawValue - 1).map(go) }
-    /// The look can wait; the setup can't.
-    func skip() { go(to: .setup) }
+    /// "Skip" at the bottom always skips one step, never the whole wizard.
+    func skip() { next() }
 
     /// The content's own height, whatever the window has now.
     func measured(_ height: CGFloat, of page: OnboardingPage) {
@@ -42,11 +105,37 @@ final class OnboardingPager: ObservableObject {
         if page == self.page { onHeightChange() }
     }
 
-    /// Start stands where Next was: the second click of a double click on Next is not a Start.
-    /// The keyboard, VoiceOver and a click of its own always count.
-    func acceptsFinish(_ event: NSEvent?) -> Bool {
-        guard let event, [.leftMouseDown, .leftMouseUp].contains(event.type), event.clickCount > 1 else { return true }
-        return Date().timeIntervalSince(changed) > NSEvent.doubleClickInterval
+    /// Extra vertical chrome above the footer (e.g. the settings save failure banner).
+    func measuredExtraHeight(_ height: CGFloat) {
+        let clamped = max(0, height)
+        guard abs(extraHeight - clamped) > 0.5 else { return }
+        extraHeight = clamped
+        onHeightChange()
+    }
+
+    /// True during the 0.4 s cooldown right after moving to a new step or after the primary button changes meaning.
+    var isInPrimaryActionSettleWindow: Bool {
+        now() - lastTransitionAt < Self.stepActionSettleDelay
+    }
+
+    /// Guards the primary action on every step against key repeats, double-clicks, and Return/Space/clicks
+    /// landing within 0.4 s of a step change or primary-button role change, so one press can never confirm two decisions.
+    func acceptsPrimaryAction(_ event: NSEvent? = nil) -> Bool {
+        let resolved = event ?? currentEvent ?? NSApp?.currentEvent
+        if let resolved {
+            if resolved.type == .keyDown, resolved.isARepeat { return false }
+            if [.leftMouseDown, .leftMouseUp].contains(resolved.type),
+               resolved.clickCount > 1,
+               now() - lastTransitionAt <= max(Self.stepActionSettleDelay, NSEvent.doubleClickInterval) {
+                return false
+            }
+        }
+        return !isInPrimaryActionSettleWindow
+    }
+
+    /// Compatibility alias used by step 7 and tests; enforces the same 0.4 s / repeat / double-click rules.
+    func acceptsFinish(_ event: NSEvent? = nil) -> Bool {
+        acceptsPrimaryAction(event)
     }
 }
 
@@ -64,8 +153,8 @@ enum OnboardingMotion {
     }
 }
 
-/// A page in its place: the current one in the middle, the others a little to their side and out of reach.
-/// Every page stays in memory, so nothing typed on the setup page is lost by going back.
+/// A step in its place: the current one in the middle, the others a little to their side and out of reach.
+/// Every step stays in memory, so nothing typed on the AI step is lost by going back.
 struct OnboardingPageSlot<Content: View>: View {
     let page: OnboardingPage
     @ObservedObject var pager: OnboardingPager
@@ -101,13 +190,24 @@ struct OnboardingHeading: View {
     let page: OnboardingPage
     let title: String
     let detail: String
+    /// Optional substring inside `title` highlighted in `Color.uiSoft` (used by Step 7 for the sample command).
+    var highlightedSuffix: String? = nil
+
+    private var renderedTitle: AttributedString {
+        var text = AttributedString(title)
+        text.foregroundColor = SettingsTheme.ink
+        if let highlightedSuffix, !highlightedSuffix.isEmpty,
+           let range = text.range(of: highlightedSuffix) {
+            text[range].foregroundColor = Color.uiSoft
+        }
+        return text
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
-            Text(title)
+            Text(renderedTitle)
                 .font(.system(size: 21, weight: .semibold))
                 .tracking(-0.2)
-                .foregroundStyle(SettingsTheme.ink)
                 .modifier(OnboardingSpokenTitle(page: page))
             Text(detail)
                 .font(.system(size: 13))
@@ -163,9 +263,25 @@ struct OnboardingClimatePage: View {
                     }
                 }
             }
+            .onMoveCommand(perform: movePreset)
         }
         .onAppear { if isCurrent { replay += 1 } }
         .onChange(of: isCurrent) { _, current in if current { replay += 1 } }
+    }
+
+    private func movePreset(_ direction: MoveCommandDirection) {
+        let presets = AppearanceStyle.Preset.allCases
+        let current = settings.appearance.preset.flatMap { presets.firstIndex(of: $0) } ?? 0
+        let delta: Int = switch direction {
+        case .left: -1
+        case .right: 1
+        case .up: -3
+        case .down: 3
+        @unknown default: 0
+        }
+        guard delta != 0 else { return }
+        let next = (current + delta + presets.count) % presets.count
+        choose(presets[next])
     }
 
     private func choose(_ preset: AppearanceStyle.Preset) {
@@ -244,6 +360,7 @@ struct OnboardingPresencePage: View {
                     }
                 }
             }
+            .onMoveCommand(perform: moveOrb)
             Text(AppearanceCopy.detail(settings.appearance.orb))
                 .font(.system(size: 12))
                 .foregroundStyle(SettingsTheme.inkSecondary)
@@ -253,5 +370,18 @@ struct OnboardingPresencePage: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(l10n.tr("onboarding.look.orb.title"))
+    }
+
+    private func moveOrb(_ direction: MoveCommandDirection) {
+        let orbs = AppearanceStyle.Orb.allCases
+        let current = orbs.firstIndex(of: settings.appearance.orb) ?? 0
+        let delta: Int = switch direction {
+        case .left, .up: -1
+        case .right, .down: 1
+        @unknown default: 0
+        }
+        guard delta != 0 else { return }
+        let next = (current + delta + orbs.count) % orbs.count
+        withAnimation(reduceMotion ? nil : AppearanceMotion.choice) { settings.appearance.orb = orbs[next] }
     }
 }

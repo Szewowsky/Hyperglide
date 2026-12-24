@@ -377,7 +377,7 @@ struct SettingsCommandsSectionView: View {
                 }
                 Text(l10n.tr("settings.commands.footer"))
                     .font(.system(size: 11.5))
-                    .foregroundStyle(SettingsTheme.inkTertiary)
+                    .foregroundStyle(SettingsTheme.inkSecondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 4)
             }
@@ -441,7 +441,7 @@ private struct SettingsCommandGroupCard: View {
                     .font(.system(size: 10.5, weight: .semibold))
                     .tracking(0.8)
             }
-            .foregroundStyle(SettingsTheme.inkTertiary)
+            .foregroundStyle(SettingsTheme.inkSecondary)
             .padding(.horizontal, 6)
 
             VStack(spacing: 2) {
@@ -671,7 +671,7 @@ private struct SettingsCommandGroupCard: View {
     private func defaultPhraseCaption(_ entry: SettingsCommandEntry) -> some View {
         Text(l10n.format("settings.commands.default_phrase_caption", entry.phrase))
             .font(.system(size: 10.5))
-            .foregroundStyle(SettingsTheme.inkTertiary)
+            .foregroundStyle(SettingsTheme.inkSecondary)
             .fixedSize(horizontal: false, vertical: true)
     }
 
@@ -749,10 +749,7 @@ struct BuiltinCommandPhraseEditor: View {
                     .foregroundStyle(SettingsTheme.ink)
                     .fixedSize(horizontal: false, vertical: true)
             } else if let problem, !trimmed.isEmpty {
-                Text(problem)
-                    .foregroundStyle(Color.uiAccent)
-                    .font(.callout)
-                    .fixedSize(horizontal: false, vertical: true)
+                SettingsFieldError(problem)
             }
             VStack(alignment: .leading, spacing: 6) {
                 Text(l10n.format("settings.commands.builtin_editor.scope_note", entry.phrase))
@@ -843,7 +840,7 @@ struct CommandAliasEditor: View {
                 }
             }
             if let problem, !alias.phrase.isEmpty {
-                Text(problem).foregroundStyle(Color.uiNotice).font(.callout)
+                SettingsFieldError(problem)
             }
             HStack {
                 Spacer()

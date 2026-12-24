@@ -969,7 +969,7 @@ private struct OverlayDismissButton: View {
         }
         .buttonStyle(.plain)
         .frame(width: 22, height: 22)
-        .help(l10n.tr("overlay.remove_drawing"))
+        // 22x22 chip cannot hold an in-window tooltip; no system help window on a hidden panel.
         .accessibilityLabel(l10n.tr("overlay.remove_drawing"))
     }
 }

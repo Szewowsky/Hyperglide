@@ -272,6 +272,40 @@ protocol PermissionsProviding: AnyObject {
     /// Shows the system prompt where one exists; otherwise opens System Settings. Returns the new state.
     func request(_ kind: PermissionKind) async -> PermissionState
     func openSystemSettings(_ kind: PermissionKind)
+    /// macOS version used to choose drag vs `+`-only instructions and 27.3 scope semantics.
+    var osVersion: PermissionOSVersion { get }
+    /// Live macOS access status including `.grantedUnknownScope` for Accessibility on macOS 27.3+.
+    func accessStatus(_ kind: PermissionKind) -> PermissionAccessStatus
+    /// Current System Settings window frame in Cocoa global coordinates, or nil when unavailable.
+    func settingsWindowFrame() -> CGRect?
+    /// Whether the System Settings app process is currently running.
+    func isSystemSettingsRunning() -> Bool
+    /// Real `.app` bundle URL for drag-and-drop on macOS 27.0-27.2.
+    func appBundleURL() -> URL?
+    /// Whether Hyperglide is running from Applications, a read-only disk image, or macOS App Translocation.
+    func appBundleInstallState() -> PermissionBundleInstallState
+    /// Relaunches the app via `AppRelauncher` (waits for the old process to exit); throws on failure without quitting.
+    func relaunchApp() throws
+}
+
+extension PermissionsProviding {
+    var osVersion: PermissionOSVersion { .current }
+
+    func accessStatus(_ kind: PermissionKind) -> PermissionAccessStatus {
+        guard state(kind) == .granted else { return .denied }
+        if kind == .accessibility && osVersion.hasPerAppAccessibilityScope {
+            return .grantedUnknownScope
+        }
+        return .granted
+    }
+
+    func settingsWindowFrame() -> CGRect? { nil }
+    func isSystemSettingsRunning() -> Bool { true }
+    func appBundleURL() -> URL? { PermissionAppBundle.currentURL() }
+    func appBundleInstallState() -> PermissionBundleInstallState {
+        PermissionAppBundle.installState(for: appBundleURL())
+    }
+    func relaunchApp() throws { throw PermissionRelaunchError.missingBundle }
 }
 
 // MARK: - Login item
@@ -308,5 +342,13 @@ enum Brand {
         let raw = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
         let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return trimmed.isEmpty ? "dev" : trimmed
+    }
+
+    /// Version + build stamp saved after each launch so an update is recognized even across preview builds.
+    static func launchVersionStamp(in bundle: Bundle = .main) -> String {
+        let short = versionString(in: bundle)
+        let build = (bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return build.isEmpty ? short : "\(short) (\(build))"
     }
 }

@@ -19,6 +19,9 @@ struct PerceptionAXAppState: @unchecked Sendable {
     var pid: pid_t
     /// False when the app did not answer in time (hung or busy); nothing else is filled in then.
     var responsive = true
+    /// True ONLY when macOS explicitly returned `AXError.apiDisabled` (`-25211`) for this app
+    /// (e.g. per-app Accessibility denial on macOS 27.3+). Never set on transient AX errors.
+    var apiDisabled = false
     var focusedWindow: AXUIElement?
     /// The focused window's standard batch, reused as the traversal's first node.
     var focusedWindowNode: PerceptionAXNode?
@@ -73,8 +76,8 @@ final class PerceptionAXWorker: @unchecked Sendable {
         queue.async { self.preparedPIDs.remove(pid) }
     }
 
-    func readApp(pid: pid_t, bundleID: String?) async -> PerceptionAXAppState {
-        await perform { worker in worker.readAppOnQueue(pid: pid, bundleID: bundleID) }
+    func readApp(pid: pid_t, bundleID: String?, detectWindowAPIDisabled: Bool = PermissionOSVersion.current.hasPerAppAccessibilityScope) async -> PerceptionAXAppState {
+        await perform { worker in worker.readAppOnQueue(pid: pid, bundleID: bundleID, detectWindowAPIDisabled: detectWindowAPIDisabled) }
     }
 
     func traverse(_ state: PerceptionAXAppState, display: CGRect, screens: [CGRect],
@@ -109,7 +112,7 @@ final class PerceptionAXWorker: @unchecked Sendable {
         return manual == .success || enhanced == .success
     }
 
-    private func readAppOnQueue(pid: pid_t, bundleID: String?) -> PerceptionAXAppState {
+    private func readAppOnQueue(pid: pid_t, bundleID: String?, detectWindowAPIDisabled: Bool) -> PerceptionAXAppState {
         if prepareOnQueue(pid: pid, bundleID: bundleID) {
             Thread.sleep(forTimeInterval: Self.enableSettleSeconds)
         }
@@ -117,6 +120,7 @@ final class PerceptionAXWorker: @unchecked Sendable {
         let app = AXUIElementCreateApplication(pid)
         let (values, error) = PerceptionAX.copyValues(app, PerceptionAX.appAttributeNames as CFArray)
         guard error == .success else {
+            state.apiDisabled = error == .apiDisabled
             state.responsive = error != .cannotComplete
             return state
         }
@@ -133,6 +137,10 @@ final class PerceptionAXWorker: @unchecked Sendable {
             ?? firstVisibleWindow(windows)
         if let focusedWindow {
             let (node, readError) = PerceptionAX.readNode(focusedWindow, attributes: PerceptionAX.nodeAttributeNames as CFArray)
+            if Self.shouldAbortWindowReadOnAPIDisabled(readError, detectWindowAPIDisabled: detectWindowAPIDisabled) {
+                state.apiDisabled = true
+                return state
+            }
             if readError == .cannotComplete {
                 state.responsive = false
                 return state
@@ -154,6 +162,15 @@ final class PerceptionAXWorker: @unchecked Sendable {
                 && !(focusedWindow.map { CFEqual($0, child) } ?? false)
         }.prefix(4))
         return state
+    }
+
+    /// On macOS 27.0-27.2 (`detectWindowAPIDisabled == false`), a focused-window `.apiDisabled` error
+    /// never aborts reading `otherWindows`, `looseChildren`, or the menu bar.
+    nonisolated static func shouldAbortWindowReadOnAPIDisabled(
+        _ error: AXError,
+        detectWindowAPIDisabled: Bool
+    ) -> Bool {
+        detectWindowAPIDisabled && error == .apiDisabled
     }
 
     /// Fallback root when the app reports no focused or main window: its frontmost window

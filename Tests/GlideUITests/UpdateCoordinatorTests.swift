@@ -119,7 +119,7 @@ final class UpdateCoordinatorTests: XCTestCase {
             XCTAssertTrue(rig.window.isOpen, state.rawValue)
         }
         // The rest is only about a restart: a draft in the bar doesn't hide the news.
-        XCTAssertEqual(Set(UpdateBlocker.allCases).subtracting(states), [.draft, .openEditor, .voiceModelDownload])
+        XCTAssertEqual(Set(UpdateBlocker.allCases).subtracting(states), [.draft, .openEditor, .voiceModelDownload, .savingSettings, .settingsSaveFailed])
     }
 
     func testAnOpenWindowStepsAsideAndComesBackByItself() async throws {

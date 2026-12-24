@@ -13,6 +13,8 @@ final class LocalCommandRouterTests: XCTestCase {
     private var events: [String] = []
     private var feedbacks: [(text: String, isError: Bool)] = []
     private var prompts: [String] = []
+    /// How each of `prompts` could be approved.
+    private var answers: [ConsentAnswer] = []
     private var pendingAnswer: CheckedContinuation<Bool, Never>?
     private var t3Drafts: [String?] = []
     private var t3Result: Result<String, Error> = .success("Otwarto T3 Code (Beta).")
@@ -107,8 +109,9 @@ final class LocalCommandRouterTests: XCTestCase {
                              isEnabled: { false })
         let router = LocalCommandRouter(
             settings: settings,
-            confirm: { [unowned self] prompt in
+            confirmAnswer: { [unowned self] prompt, answer in
                 self.prompts.append(prompt)
+                self.answers.append(answer)
                 self.events.append("confirm")
                 return await withCheckedContinuation { self.pendingAnswer = $0 }
             },
@@ -170,6 +173,38 @@ final class LocalCommandRouterTests: XCTestCase {
     private func finish() async { await router.currentTask?.value }
 
     private var lastFeedback: (text: String, isError: Bool)? { feedbacks.last }
+
+    // MARK: The button of the question (Preview 9, part D)
+
+    func testTheQuestionsButtonSaysWhatTheCommandDoes() async {
+        settings.confirmEveryChange = true
+        let cases: [(LocalCommand, [ConsentAnswer])] = [
+            (.screenStudio(.start), [ConsentAnswer(button: .record)]),
+            (.screenStudio(.finish), [.plain]),
+            (.glide(.openT3), [.open]),
+            (.glide(.draftT3("Sprawdź testy")), [.open, .plain]),
+            (.glide(.draftT3("sudo reboot")), [.open, ConsentAnswer(allowsReturn: false)]),
+        ]
+        for (command, expected) in cases {
+            answers = []
+            let phrase: String
+            switch command {
+            case .screenStudio(.start): phrase = "Rozpocznij nagrywanie"
+            case .screenStudio: phrase = "zakończ nagrywanie"
+            case .glide(.draftT3(let text)): phrase = "Wpisz w T3 Code: \(text)"
+            default: phrase = "Otwórz T3 Code"
+            }
+            XCTAssertEqual(LocalCommand.recognize(phrase), command, phrase)
+            XCTAssertTrue(router.handle(phrase, agentBusy: false), phrase)
+            for _ in expected {
+                await waitForPrompt()
+                answer(true)
+                await Task.yield()
+            }
+            await finish()
+            XCTAssertEqual(answers, expected, phrase)
+        }
+    }
 
     // MARK: Routing
 

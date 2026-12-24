@@ -445,7 +445,7 @@ struct CodexAccountStatusView: View {
         ForEach(Array(display.actions.enumerated()), id: \.offset) { index, action in
             Group {
                 if index == 0, display.leadsToFix {
-                    button(action).buttonStyle(.borderedProminent).tint(Color.uiAccent)
+                    button(action).prominentAccentButton()
                 } else {
                     button(action).buttonStyle(.bordered)
                 }

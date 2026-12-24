@@ -227,7 +227,7 @@ final class CodexStartupCheckTests: XCTestCase {
     func testWordsSpokenDuringTheCheckWaitInTheFieldAndDoNotLeaveByThemselves() async {
         codex.script = [.silent]
         check.checkIfNeeded()
-        await wait("under way") { self.codex.open == 1 }
+        await wait("under way") { self.codex.waitsForAccount }
         XCTAssertEqual(refusal?.repair, .waitForCheck)
         XCTAssertTrue(panel.holdDraftWhileCheckingModel("otwórz Notatki"))
         XCTAssertEqual(panel.model.input, "otwórz Notatki")
@@ -248,7 +248,7 @@ final class CodexStartupCheckTests: XCTestCase {
         XCTAssertEqual(refusal?.repair, .codexAccount)
         XCTAssertTrue(check.checkIfNeeded())
         XCTAssertTrue(panel.holdDraftWhileCheckingModel("otwórz Notatki"))
-        await wait("under way") { self.codex.open == 1 }
+        await wait("under way") { self.codex.waitsForAccount }
         codex.answerAll()
         await wait("the account is read") { self.refusal == nil }
         XCTAssertEqual(panel.model.input, "otwórz Notatki")

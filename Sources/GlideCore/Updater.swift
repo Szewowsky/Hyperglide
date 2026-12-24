@@ -293,7 +293,10 @@ public final class Updater {
     /// or unsaved draft. It is asked twice, now and right before the swap, because checking and copying take seconds
     /// in which any of that can start.
     @discardableResult
-    public func install(ifIdle isIdle: @MainActor () -> Bool) async -> UpdateInstallResult {
+    public func install(
+        ifIdle isIdle: @MainActor () -> Bool,
+        prepareForReplace: (@MainActor () async -> Bool)? = nil
+    ) async -> UpdateInstallResult {
         guard case let .ready(manifest) = state, let package else { return .notReady }
         // As in `download()`: a failure after this click must not stay hidden behind an earlier "Later".
         environment.snoozedUntil = nil
@@ -306,6 +309,21 @@ public final class Updater {
         do {
             let staged = try await environment.stage(package, manifest)
             // Withdrawn. A still newer version is no reason to stop: it is offered after the restart.
+            if let announced, announced.version < manifest.version {
+                environment.discard(staged: staged)
+                settle(as: .ready(manifest))
+                return .notReady
+            }
+            guard isIdle() else {
+                environment.discard(staged: staged)
+                settle(as: .ready(manifest))
+                return .busy
+            }
+            if let prepareForReplace, !(await prepareForReplace()) {
+                environment.discard(staged: staged)
+                settle(as: .ready(manifest))
+                return .busy
+            }
             if let announced, announced.version < manifest.version {
                 environment.discard(staged: staged)
                 settle(as: .ready(manifest))

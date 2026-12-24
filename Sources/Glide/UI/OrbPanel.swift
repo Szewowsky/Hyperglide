@@ -196,9 +196,14 @@ final class OrbSurface {
         isLettingThrough = false
         let old = panel, wasVisible = old.isVisible
         let fresh = OrbPanel(frame: old.frame)
+        fresh.sharingType = old.sharingType
+        fresh.level = old.level
+        fresh.collectionBehavior = old.collectionBehavior
         fresh.hasShadow = old.hasShadow
         fresh.appearance = old.appearance
         fresh.takesKeyboard = old.takesKeyboard
+        fresh.setAccessibilitySubrole(old.accessibilitySubrole())
+        fresh.setAccessibilityTitle(old.accessibilityTitle())
         fresh.surface = self
         fresh.onEvent = old.onEvent
         fresh.afterEvent = old.afterEvent

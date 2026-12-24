@@ -34,6 +34,7 @@ final class GlideStudioModeTests: XCTestCase {
         XCTAssertFalse(mode.isManual)
         XCTAssertFalse(mode.isRecording)
         XCTAssertFalse(mode.showCommandBarInCapture)
+        XCTAssertFalse(mode.showConfirmationInCapture)
         XCTAssertTrue(mode.soundsEnabled)
         XCTAssertFalse(mode.isActive)
         XCTAssertTrue(mode.shouldPlayCues)
@@ -71,12 +72,14 @@ final class GlideStudioModeTests: XCTestCase {
         first.isManual = true
         first.isRecording = true
         first.showCommandBarInCapture = true
+        first.showConfirmationInCapture = true
         first.soundsEnabled = false
 
         let restarted = GlideStudioMode(defaults: defaults)
         XCTAssertFalse(restarted.isManual, "isManual is session-only and must reset on restart")
         XCTAssertFalse(restarted.isRecording, "isRecording is session-only and must reset on restart")
         XCTAssertFalse(restarted.showCommandBarInCapture, "showCommandBarInCapture is session-only and must reset on restart")
+        XCTAssertFalse(restarted.showConfirmationInCapture, "showConfirmationInCapture is session-only and must reset on restart")
         XCTAssertFalse(restarted.isActive)
         XCTAssertFalse(restarted.soundsEnabled, "soundsEnabled must persist across restarts")
         XCTAssertFalse(restarted.shouldPlayCues)
@@ -411,12 +414,28 @@ final class GlideStudioModeTests: XCTestCase {
         XCTAssertNil(defaults.persistentDomain(forName: suiteName))
 
         mode.showCommandBarInCapture = true
+        mode.showConfirmationInCapture = true
         XCTAssertNil(defaults.persistentDomain(forName: suiteName), "capture consent must not persist in UserDefaults")
         XCTAssertFalse(mode.isActive)
         XCTAssertTrue(mode.shouldPlayCues)
 
         let restarted = GlideStudioMode(defaults: defaults)
         XCTAssertFalse(restarted.showCommandBarInCapture)
+        XCTAssertFalse(restarted.showConfirmationInCapture)
+    }
+
+    func testPresentationModeDoesNotEnableConfirmationCaptureConsent() {
+        let mode = GlideStudioMode(defaults: defaults)
+        XCTAssertFalse(mode.showConfirmationInCapture)
+
+        mode.isManual = true
+        XCTAssertFalse(mode.showConfirmationInCapture)
+        mode.isRecording = true
+        XCTAssertFalse(mode.showConfirmationInCapture)
+        mode.isManual = false
+        XCTAssertFalse(mode.showConfirmationInCapture)
+        mode.isRecording = false
+        XCTAssertFalse(mode.showConfirmationInCapture)
     }
 
     func testBehaviorRecordingSectionAndNeutralPresentationLabelsInPolishAndEnglish() {

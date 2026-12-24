@@ -231,7 +231,8 @@ final class BuildScriptsTests: XCTestCase {
         let plist = try XCTUnwrap(
             PropertyListSerialization.propertyList(from: entitlementsData, format: nil) as? [String: Any]
         )
-        XCTAssertEqual(plist.keys.sorted(), ["com.apple.security.device.audio-input"])
+        XCTAssertEqual(plist.keys.sorted(), ["com.apple.security.automation.apple-events", "com.apple.security.device.audio-input"])
+        XCTAssertEqual(plist["com.apple.security.automation.apple-events"] as? Bool, true)
         XCTAssertEqual(plist["com.apple.security.device.audio-input"] as? Bool, true)
     }
 
@@ -379,6 +380,82 @@ final class BuildScriptsTests: XCTestCase {
         let invalidProfile = try runReleaseLib(#"validate_notary_profile "nie-ma""#, env: env)
         XCTAssertNotEqual(invalidProfile.status, 0)
         XCTAssertTrue(invalidProfile.stderr.contains("nie-ma"), invalidProfile.stderr)
+    }
+
+    func testVerifyReleaseAppSignatureRequiresAppleEventsEntitlement() throws {
+        let lib = Self.releaseLibURL.path
+        let signingLib = Self.signingLibURL.path
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("glide-codesign-stub-\(UUID().uuidString)", isDirectory: true)
+        let appDir = tempDir.appendingPathComponent("Hyperglide.app", isDirectory: true)
+        let macOSDir = appDir.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        try FileManager.default.createDirectory(at: macOSDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let executable = macOSDir.appendingPathComponent("Glide")
+        try "#!/bin/sh\nexit 0\n".write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+
+        let infoPlist = appDir.appendingPathComponent("Contents/Info.plist")
+        try """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+            <key>CFBundleIdentifier</key>
+            <string>app.hyperglide.mac</string>
+        </dict>
+        </plist>
+        """.write(to: infoPlist, atomically: true, encoding: .utf8)
+
+        let stubLipo = tempDir.appendingPathComponent("lipo")
+        try "#!/bin/sh\necho arm64\n".write(to: stubLipo, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stubLipo.path)
+
+        let stubCodesign = tempDir.appendingPathComponent("codesign")
+        try """
+        #!/bin/sh
+        if [ "$1" = "-dvv" ]; then
+          cat <<'EOF'
+        Authority=Developer ID Application: Example Corp (TEAM123)
+        flags=0x10000(runtime)
+        Timestamp=Dec 24, 2026 at 12:00:00
+        EOF
+          exit 0
+        fi
+        if [ "$1" = "--verify" ]; then
+          exit 0
+        fi
+        if [ "$1" = "-d" ] && [ "$2" = "--entitlements" ]; then
+          echo "$STUB_ENTITLEMENTS"
+          exit 0
+        fi
+        exit 1
+        """.write(to: stubCodesign, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stubCodesign.path)
+
+        func verify(entitlements: String) throws -> ProcessResult {
+            var env = ProcessInfo.processInfo.environment
+            env["PATH"] = "\(tempDir.path):\(env["PATH"] ?? "/usr/bin:/bin")"
+            env["STUB_ENTITLEMENTS"] = entitlements
+            let result = try runBash(
+                "set -euo pipefail; source \"\(signingLib)\"; source \"\(lib)\" && verify_release_app_signature \"\(appDir.path)\"",
+                environment: env
+            )
+            XCTAssertFalse(result.timedOut)
+            return result
+        }
+
+        let complete = try verify(
+            entitlements: "<key>com.apple.security.device.audio-input</key><true/><key>com.apple.security.automation.apple-events</key><true/>"
+        )
+        XCTAssertEqual(complete.status, 0, complete.stderr)
+
+        let missingAppleEvents = try verify(
+            entitlements: "<key>com.apple.security.device.audio-input</key><true/>"
+        )
+        XCTAssertNotEqual(missingAppleEvents.status, 0)
+        XCTAssertTrue(missingAppleEvents.stderr.contains("apple-events"), missingAppleEvents.stderr)
     }
 
     func testReleaseDmgScriptPreBuildGatesAndContract() throws {

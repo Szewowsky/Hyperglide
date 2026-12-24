@@ -30,6 +30,13 @@ struct ScreenPresencePicker: View {
                 card(hybrid: false)
                 card(hybrid: true)
             }
+            .onMoveCommand { direction in
+                switch direction {
+                case .left, .up: choose(hybrid: false)
+                case .right, .down: choose(hybrid: true)
+                default: break
+                }
+            }
             orbSwitch
         }
         .onChange(of: settings.appearance.orb) { _, _ in greet(after: 0) }
@@ -60,7 +67,8 @@ struct ScreenPresencePicker: View {
     }
 
     private var orbSwitch: some View {
-        let title = l10n.tr("presence.orb.title"), detail = l10n.tr("presence.orb.detail")
+        let title = l10n.tr("presence.orb.title")
+        let detail = l10n.tr(heading != nil ? "onboarding.presence.orb.detail" : "presence.orb.detail")
         return HStack(alignment: .center, spacing: 14) {
             VStack(alignment: .leading, spacing: 3) {
                 Text(title).font(.system(size: 13, weight: .semibold)).foregroundStyle(SettingsTheme.ink)
@@ -219,7 +227,7 @@ private struct OrbBirth: ViewModifier {
     }
 }
 
-private struct MenuBarSample: View {
+struct MenuBarSample: View {
     let scale: CGFloat
 
     var body: some View {

@@ -22,6 +22,8 @@ final class FieldPasteTests: XCTestCase {
     private var router: LocalCommandRouter!
     private var feedbacks: [(text: String, isError: Bool)] = []
     private var prompts: [String] = []
+    /// How each of `prompts` could be approved.
+    private var answers: [ConsentAnswer] = []
     private var onPrompt: () -> Bool = { true }
 
     /// Texts: 1 “Nowszy tekst”, 2 of two lines. Images: 1.
@@ -165,8 +167,9 @@ final class FieldPasteTests: XCTestCase {
         let shelf = self.shelf!, t3 = self.t3!, app = self.app!
         router = LocalCommandRouter(
             settings: settings,
-            confirm: { [unowned self] question in
+            confirmAnswer: { [unowned self] question, answer in
                 self.prompts.append(question)
+                self.answers.append(answer)
                 return self.onPrompt()
             },
             hideBar: {}, openSettings: {}, clearDrawings: {}, setRecording: { _ in }, setConversation: { _ in },
@@ -739,6 +742,18 @@ final class FieldPasteTests: XCTestCase {
         XCTAssertEqual(app.pasted, ["Nowszy tekst"])
         XCTAssertEqual(feedbacks.map(\.text), [LocalCommandRouter.Messages.stopped])
         XCTAssertEqual(app.board.string(forType: .string), Self.users)
+    }
+
+    func testThePasteButtonAndWhatReturnMayNotPaste() async throws {
+        settings.confirmEveryChange = true
+        onPrompt = { false }
+        await run("Wklej tekst 1", target: finished(place))
+        XCTAssertEqual(answers, [ConsentAnswer(button: .paste)])
+        try await saveText("sudo reboot", at: 9_000)
+        reset()
+        answers = []
+        await run("Wklej tekst 1", target: finished(place))
+        XCTAssertEqual(answers, [ConsentAnswer(button: .paste, allowsReturn: false)])
     }
 
     func testConfirmationAsksOnceAndThePlaceIsCheckedAgainAfterIt() async {

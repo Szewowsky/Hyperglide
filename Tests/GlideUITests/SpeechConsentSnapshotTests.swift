@@ -51,13 +51,16 @@ extension CommandBarComposerSnapshotTests {
             let allow = bar.tr("speech.consent.action.allow")
             let ready = await assertBarSettled(bar.state, in: bar.window, [
                 inside("title", bar.tr("speech.consent.title"), bar.window),
-                inside("recipient", bar.tr("speech.consent.recipient_badge"), bar.window),
+                inside("body naming recipient", bar.tr("speech.consent.body"), bar.window),
                 inside("microphone", bar.tr("speech.consent.mic_off"), bar.window),
+                inside("instruction", bar.tr("speech.consent.instruction"), bar.window),
                 inside("answer", local, bar.window),
                 inside("answer", type, bar.window),
                 inside("answer", allow, bar.window),
                 absent(bar.tr("bar.confirm.continue")),
             ])
+            XCTAssertTrue(bar.tr("speech.consent.body").contains(bar.tr("speech.consent.recipient_name")),
+                          "\(bar.state): recipient name must appear in the first sentence")
             if ready { try exportSpeechPreview(bar.state, to: previews) { panel.debugSnapshot(to: $0) } }
 
             XCTAssertEqual(model.appleSpeechRequestID, id, "\(bar.state): reading answers nothing")

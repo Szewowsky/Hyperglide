@@ -41,7 +41,7 @@ struct PendingModelPair: Equatable {
 /// waiting for its model's check is not lost when the card closes.
 @MainActor
 final class RecentModelPairs: ObservableObject {
-    static let defaultsKey = "RecentModelPairs"
+    nonisolated static let defaultsKey = "RecentModelPairs"
     static let shownLimit = 3
     /// More than shown: a model whose connection is away for now comes back with it.
     static let storedLimit = 12
@@ -68,7 +68,8 @@ final class RecentModelPairs: ObservableObject {
         let pair = ModelPair(modelID: modelID.trimmingCharacters(in: .whitespacesAndNewlines), effort: effort)
         guard !pair.modelID.isEmpty, pair.modelID != AppSettings.unselectedModelID, pairs.first != pair else { return }
         pairs = Array(([pair] + pairs.filter { $0 != pair }).prefix(Self.storedLimit))
-        defaults?.set(try? JSONEncoder().encode(pairs), forKey: Self.defaultsKey)
+        // Never nil: a checked key is never removed (`ControlledSettings`).
+        if let data = try? JSONEncoder().encode(pairs) { defaults?.set(data, forKey: Self.defaultsKey) }
     }
 
     /// The newest pairs whose model can still be picked, `current` (the one in use) before them.

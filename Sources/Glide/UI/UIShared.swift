@@ -154,7 +154,7 @@ extension NSWindow {
 }
 
 /// A standard titled window that supports editing shortcuts and ⌘W without an app menu.
-final class UIEditableWindow: NSWindow {
+class UIEditableWindow: NSWindow {
     override func sendEvent(_ event: NSEvent) {
         if UISyntheticInputFilter.isSynthetic(event) { return }
         super.sendEvent(event)
@@ -164,6 +164,10 @@ final class UIEditableWindow: NSWindow {
         if UISyntheticInputFilter.isSynthetic(event) { return true }
         if super.performKeyEquivalent(with: event) { return true }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.capsLock, .numericPad, .function])
+        if flags == .command, event.charactersIgnoringModifiers?.lowercased() == "q", let onQuit = UIQuitAction.handler {
+            if !event.isARepeat { onQuit() }
+            return true
+        }
         if flags == .command, event.charactersIgnoringModifiers?.lowercased() == "w", styleMask.contains(.closable) {
             performClose(nil)
             return true
@@ -178,9 +182,10 @@ final class UIEditableWindow: NSWindow {
 @MainActor
 final class UIPermissionMonitor: ObservableObject {
     @Published private(set) var states: [PermissionKind: PermissionState] = [:]
+    @Published private(set) var accessStatuses: [PermissionKind: PermissionAccessStatus] = [:]
     @Published private(set) var requesting: Set<PermissionKind> = []
 
-    private let permissions: PermissionsProviding
+    let permissions: PermissionsProviding
     private var pollTask: Task<Void, Never>?
 
     init(permissions: PermissionsProviding) {
@@ -188,12 +193,31 @@ final class UIPermissionMonitor: ObservableObject {
         refresh()
     }
 
+    var osVersion: PermissionOSVersion { permissions.osVersion }
+
     func state(_ kind: PermissionKind) -> PermissionState { states[kind] ?? .notDetermined }
 
+    func accessStatus(_ kind: PermissionKind) -> PermissionAccessStatus {
+        accessStatuses[kind] ?? permissions.accessStatus(kind)
+    }
+
+    func settingsWindowFrame() -> CGRect? { permissions.settingsWindowFrame() }
+    func isSystemSettingsRunning() -> Bool { permissions.isSystemSettingsRunning() }
+    func appBundleURL() -> URL? { permissions.appBundleURL() }
+    func appBundleInstallState() -> PermissionBundleInstallState { permissions.appBundleInstallState() }
+    func relaunchApp() throws { try permissions.relaunchApp() }
+
     func refresh() {
-        var next: [PermissionKind: PermissionState] = [:]
-        for kind in PermissionKind.allCases { next[kind] = permissions.state(kind) }
-        if next != states { states = next }
+        var nextStates: [PermissionKind: PermissionState] = [:]
+        var nextAccess: [PermissionKind: PermissionAccessStatus] = [:]
+        let version = permissions.osVersion
+        for kind in PermissionKind.allCases {
+            let currentState = permissions.state(kind)
+            nextStates[kind] = currentState
+            nextAccess[kind] = PermissionAccessStatus.from(kind: kind, state: currentState, osVersion: version)
+        }
+        if nextStates != states { states = nextStates }
+        if nextAccess != accessStatuses { accessStatuses = nextAccess }
     }
 
     /// Starts or stops the 1 s polling loop (call with the owning window's visibility).
@@ -431,13 +455,14 @@ struct UIPermissionRow: View {
     let detail: String
     let state: PermissionState
     let isRequesting: Bool
+    var neutralStatusText: String? = nil
     let onGrant: () -> Void
     let onOpenSettings: () -> Void
     @ObservedObject private var l10n = AppLocalization.shared
 
     var body: some View {
         HStack(alignment: .center, spacing: 10) {
-            UIStateIcon(state: state)
+            UIStateIcon(state: state, neutralLabel: neutralStatusText)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.system(size: 13, weight: .medium))
                 Text(detail).font(.system(size: 11.5)).foregroundStyle(.secondary)
@@ -468,22 +493,27 @@ struct UIPermissionRow: View {
 /// Granted (green check), denied (red), or pending (hollow circle).
 struct UIStateIcon: View {
     let state: PermissionState
+    var neutralLabel: String? = nil
     @ObservedObject private var l10n = AppLocalization.shared
 
     var body: some View {
         Group {
-            switch state {
-            case .granted:
-                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-            case .denied:
-                Image(systemName: "xmark.circle.fill").foregroundStyle(.red)
-            case .notDetermined:
-                Image(systemName: "circle").foregroundStyle(.secondary)
+            if neutralLabel != nil && state != .granted {
+                Image(systemName: "arrow.clockwise.circle").foregroundStyle(.secondary)
+            } else {
+                switch state {
+                case .granted:
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                case .denied:
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(.red)
+                case .notDetermined:
+                    Image(systemName: "circle").foregroundStyle(.secondary)
+                }
             }
         }
         .font(.system(size: 15))
         .frame(width: 18)
-        .accessibilityLabel(l10n.tr(state == .granted ? "permission.status.granted" : state == .denied ? "permission.status.denied" : "permission.status.not_determined"))
+        .accessibilityLabel(neutralLabel ?? l10n.tr(state == .granted ? "permission.status.granted" : state == .denied ? "permission.status.denied" : "permission.status.not_determined"))
     }
 }
 

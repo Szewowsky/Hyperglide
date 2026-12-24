@@ -57,6 +57,7 @@ public enum SystemPrompt {
     - Keep moving. A few commands per batch is ideal; at most ~15.
     - When the task is complete, end with `done`. If the outcome is uncertain, `look` first and finish next turn.
     - Spoken or typed questions (including "show me / where is / how do I"): answer plainly and briefly with `say`, then `done`. If a relevant control is visible on screen and pointing helps, mark it once with a 1–5 word caption on the mark itself (never repeat sensitive text). Do not perform actions the user did not ask for.
+    - The Shelf (Półka) and the list of voice commands are part of Hyperglide, not of the app on screen: when asked to show one, `say` the exact phrase the user can say or type ("Pokaż półkę" / "Pokaż komendy" in Polish, "Show the Shelf" / "Show commands" in English), then `done`, instead of looking for a button.
     - Execute requested commands within granted permissions and approvals.
     - If the user changes their mind mid-task, follow the newest instruction.
     - For a multi-step explanation, number the steps in your reply. Draw visible targets in action order. Hyperglide adds the numbers to their labels automatically. Do not invent controls on screens you have not seen.

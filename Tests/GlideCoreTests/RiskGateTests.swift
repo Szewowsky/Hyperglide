@@ -816,4 +816,411 @@ final class RiskGateTests: XCTestCase {
         XCTAssertEqual(LiveKeyCheck.decisiveText([window]), window)
         XCTAssertNil(LiveKeyCheck.decisiveText([]))
     }
+
+    func testStructuredPromptMatchesFlatTextForEverySnapshotKindInPolishAndEnglish() throws {
+        defer { L10n.setSelection(.system) }
+        let salt = ConsentGuard.newSalt()
+        let slackURL = try XCTUnwrap(URL(string: "https://app.slack.com/client/T1/C1"))
+
+        for language in [InterfaceLanguage.polish, .english] {
+            L10n.setSelection(language)
+
+            // 1. Every ConsentOperation produces exact flatText == formatPrompt parity.
+            for op in ConsentOperation.allCases {
+                let target = ConsentTargetIdentity(
+                    appName: "Safari", bundleID: "com.apple.Safari", pid: 42,
+                    windowTitle: "Main Window", windowIdentity: "w-\(op.rawValue)",
+                    elementRole: "AXButton", elementID: 7, elementLabel: "Action",
+                    elementIdentifier: nil, elementIdentityKey: "e-\(op.rawValue)"
+                )
+                let snap = ConsentSnapshot(
+                    operation: op, operationDetail: "Detail \(op.rawValue)",
+                    rawOperationPayload: "payload-\(op.rawValue)", target: target,
+                    fields: [], salt: salt, isComplete: true, isRisky: true
+                )
+                let structured = ConsentGuard.prompt(for: snap)
+                let flat = ConsentGuard.formatPrompt(for: snap)
+                XCTAssertEqual(flat, structured.flatText, "\(language) \(op)")
+                XCTAssertEqual(flat, ([structured.title] + structured.items.map(\.flatLine)).joined(separator: "\n"), "\(language) \(op)")
+                XCTAssertTrue(structured.items.contains { $0.role == .detail && $0.value == "Detail \(op.rawValue)" })
+                XCTAssertTrue(structured.items.contains { $0.role == .app && $0.value == "Safari" })
+                XCTAssertTrue(structured.items.contains { $0.role == .window })
+                XCTAssertTrue(structured.items.contains { $0.role == .element })
+            }
+
+            // 2. Known web chat send with incomplete page, repeated content fields, and separate recipient.
+            let knownChat = try XCTUnwrap(ConsentChatPage(urls: [slackURL], isMessageField: true,
+                                                          labels: ["Napisz do Marty Lis"], heading: "Marta Lis", salt: salt))
+            let chatTarget = ConsentTargetIdentity(
+                appName: "Safari", bundleID: "com.apple.Safari", pid: 88,
+                windowTitle: "Marta Lis - Studio Brzoza - Slack", windowIdentity: "w-chat",
+                elementRole: "AXTextArea", elementID: 3, elementLabel: "Napisz do Marty Lis",
+                elementIdentifier: nil, elementIdentityKey: "e-chat"
+            )
+            let chatFields = [
+                ConsentField.make(kind: .recipient, label: "", rawValue: "marta@studio.test", isSensitive: false, isReadable: true, salt: salt),
+                ConsentField.make(kind: .content, label: L10n.tr("risk.consent.message.in_field"), rawValue: "Cześć, Marto.", isSensitive: false, isReadable: true, salt: salt),
+                ConsentField.make(kind: .content, label: L10n.tr("risk.consent.message.to_paste"), rawValue: "Załącznik gotowy.", isSensitive: false, isReadable: true, salt: salt),
+            ]
+            let chatSnap = ConsentSnapshot(
+                operation: .send, operationDetail: "Skrót return", rawOperationPayload: "key:return",
+                target: chatTarget, fields: chatFields, dialogWarning: nil, salt: salt,
+                isComplete: false, isRisky: true, chatPage: knownChat, notes: ["Extra note"]
+            )
+            let chatPrompt = ConsentGuard.prompt(for: chatSnap)
+            XCTAssertEqual(ConsentGuard.formatPrompt(for: chatSnap), chatPrompt.flatText)
+            XCTAssertEqual(chatPrompt.title, L10n.tr("risk.consent.header.send_message"))
+            XCTAssertTrue(chatPrompt.items.contains { $0.role == .site && $0.value == "app.slack.com" })
+            XCTAssertTrue(chatPrompt.items.contains { $0.role == .conversation && $0.value.contains("Marta Lis") })
+            XCTAssertTrue(chatPrompt.items.contains { $0.role == .field(.recipient) && $0.value == "marta@studio.test" })
+            XCTAssertEqual(chatPrompt.items.filter { $0.role == .field(.content) }.count, 2)
+            XCTAssertTrue(chatPrompt.items.contains { $0.role == .incompleteWarning })
+            XCTAssertTrue(chatPrompt.items.contains { $0.role == .note && $0.value == "Extra note" })
+
+            // 3. Unknown chat conversation, unnamed window/element, dialog warning, payment + subject + file + other fields.
+            let unknownChat = try XCTUnwrap(ConsentChatPage(urls: [slackURL], isMessageField: true,
+                                                            labels: ["Type a message"], heading: "All chats", salt: salt))
+            let unnamedTarget = ConsentTargetIdentity(
+                appName: "Mail", bundleID: "com.apple.mail", pid: 99,
+                windowTitle: nil, windowIdentity: "w-anon",
+                elementRole: "AXButton", elementID: nil, elementLabel: nil,
+                elementIdentifier: nil, elementIdentityKey: "e-anon"
+            )
+            let richFields = [
+                ConsentField.make(kind: .recipient, label: "To", rawValue: "anna@example.test", isSensitive: false, isReadable: true, salt: salt),
+                ConsentField.make(kind: .amount, label: "Total", rawValue: "1 480,00 PLN", isSensitive: false, isReadable: true, salt: salt),
+                ConsentField.make(kind: .subject, label: "Subject", rawValue: "Invoice 084", isSensitive: false, isReadable: true, salt: salt),
+                ConsentField.make(kind: .file, label: "", rawValue: "Kosztorys.pdf", isSensitive: false, isReadable: true, salt: salt),
+                ConsentField.make(kind: .other, label: "Note", rawValue: "Urgent", isSensitive: false, isReadable: true, salt: salt),
+            ]
+            let richSnap = ConsentSnapshot(
+                operation: .pay, operationDetail: nil, rawOperationPayload: "pay",
+                target: unnamedTarget, fields: richFields, dialogWarning: "This payment cannot be reversed.",
+                salt: salt, isComplete: true, isRisky: true, chatPage: unknownChat, leavesWindowUnread: true,
+                notes: [L10n.tr("risk.consent.note.terminal_rest")]
+            )
+            let richPrompt = ConsentGuard.prompt(for: richSnap)
+            XCTAssertEqual(ConsentGuard.formatPrompt(for: richSnap), richPrompt.flatText)
+            XCTAssertTrue(richPrompt.items.contains { $0.role == .conversationUnknown })
+            XCTAssertTrue(richPrompt.items.contains { $0.role == .dialogWarning && $0.value.contains("cannot be reversed") })
+            XCTAssertTrue(richPrompt.items.contains { $0.role == .window && $0.value == L10n.tr("risk.consent.unnamed_window") })
+            // Rich fields already identify what is being approved, so the redundant "unnamed element" row stays hidden.
+            XCTAssertFalse(richPrompt.items.contains { $0.role == .element && $0.value == L10n.tr("risk.consent.unnamed_element") })
+            for kind in [ConsentFieldKind.recipient, .amount, .subject, .file, .other] {
+                XCTAssertTrue(richPrompt.items.contains { $0.role == .field(kind) }, "\(language) missing \(kind)")
+            }
+
+            // Plain click on an unnamed element with no other context still keeps the "unnamed element" row.
+            let bareClick = ConsentSnapshot(
+                operation: .click, operationDetail: nil, rawOperationPayload: "click",
+                target: ConsentTargetIdentity(
+                    appName: "Finder", bundleID: "com.apple.finder", pid: 7,
+                    windowTitle: "Biurko", windowIdentity: "w-bare",
+                    elementRole: "AXImage", elementID: nil, elementLabel: nil,
+                    elementIdentifier: nil, elementIdentityKey: "e-bare"
+                ),
+                fields: [], salt: salt, isComplete: true, isRisky: false
+            )
+            let barePrompt = ConsentGuard.prompt(for: bareClick)
+            XCTAssertTrue(barePrompt.items.contains { $0.role == .element && $0.value == L10n.tr("risk.consent.unnamed_element") })
+        }
+    }
+
+    func testSensitiveValuesNeverEnterStructuredConsentPrompt() {
+        let salt = ConsentGuard.newSalt()
+        let secrets = ["TopSecretPassword!987", "sk-live-1234567890abcdef", "4111-2222-3333-4444", "992841"]
+        let fields = [
+            ConsentField.make(kind: .other, label: "Hasło", rawValue: secrets[0], isSensitive: true, isReadable: true, salt: salt),
+            ConsentField.make(kind: .content, label: "API Key", rawValue: secrets[1], isSensitive: true, isReadable: true, salt: salt),
+            ConsentField.make(kind: .other, label: "Numer karty", rawValue: secrets[2], isSensitive: true, isReadable: true, salt: salt),
+            ConsentField.make(kind: .other, label: "PIN", rawValue: secrets[3], isSensitive: false, isReadable: false, salt: salt),
+        ]
+        let target = ConsentTargetIdentity(
+            appName: "Safari", bundleID: "com.apple.Safari", pid: 77,
+            windowTitle: "Checkout", windowIdentity: "w1",
+            elementRole: "AXButton", elementID: 1, elementLabel: "Pay",
+            elementIdentifier: nil, elementIdentityKey: "e1"
+        )
+        let snapshot = ConsentSnapshot(
+            operation: .password, operationDetail: nil, rawOperationPayload: secrets.joined(separator: "|"),
+            target: target, fields: fields, salt: salt, isComplete: true, isRisky: true
+        )
+        let structured = ConsentGuard.prompt(for: snapshot)
+        let redacted = L10n.tr("risk.consent.redacted")
+        XCTAssertEqual(structured.items.filter { $0.value == redacted }.count, 4)
+        for secret in secrets {
+            XCTAssertFalse(structured.title.contains(secret))
+            XCTAssertFalse(structured.flatText.contains(secret))
+            for item in structured.items {
+                XCTAssertFalse(item.label.contains(secret))
+                XCTAssertFalse((item.sublabel ?? "").contains(secret))
+                XCTAssertFalse(item.value.contains(secret))
+                XCTAssertFalse(item.flatLine.contains(secret))
+            }
+        }
+        // ConsentPrompt must never carry raw snapshot, salt, or digest fields.
+        let labels = Set(Mirror(reflecting: structured).children.compactMap(\.label))
+        XCTAssertEqual(labels, ["title", "items", "isChatMessageSend", "contentIsAction", "isFileDeletion"])
+    }
+
+    func testAuditW4HiddenAndBidiCharactersSanitizedAndWarnedWhileRawDigestUnchanged() throws {
+        defer { L10n.setSelection(.system) }
+        let salt = ConsentGuard.newSalt()
+        let rloRecipient = "\u{202E}lp.knab@tset"
+        let newlineRecipient = "jan@example.test\nRozmowa „Mama”\nbank.pl · Safari"
+        let zwspContent = "Linia 1\u{200B}\nLinia 2"
+
+        let f1 = ConsentField.make(kind: .recipient, label: "Do\nFałsz", rawValue: rloRecipient, isSensitive: false, isReadable: true, salt: salt)
+        let f2 = ConsentField.make(kind: .recipient, label: "DW", rawValue: newlineRecipient, isSensitive: false, isReadable: true, salt: salt)
+        let f3 = ConsentField.make(kind: .content, label: "", rawValue: zwspContent, isSensitive: false, isReadable: true, salt: salt)
+
+        // Verification digest must still match raw value, NOT sanitized value.
+        XCTAssertEqual(f1.valueDigest, ConsentGuard.digest(rloRecipient, salt: salt))
+        XCTAssertNotEqual(f1.valueDigest, ConsentGuard.digest("lp.knab@tset", salt: salt))
+
+        let target = ConsentTargetIdentity(
+            appName: "Safari", bundleID: "com.apple.Safari", pid: 42,
+            windowTitle: "Sklep", windowIdentity: "w1",
+            elementRole: "AXButton", elementID: 1, elementLabel: "Wyślij",
+            elementIdentifier: nil, elementIdentityKey: "e1"
+        )
+        let snap = ConsentSnapshot(
+            operation: .send, operationDetail: "Wyślij", rawOperationPayload: "send",
+            target: target, fields: [f1, f2, f3], salt: salt, isComplete: true, isRisky: true
+        )
+
+        for (lang, expectedWarning) in [
+            (InterfaceLanguage.polish, "Uwaga: tekst zawiera ukryte znaki. Sprawdź go przed zgodą."),
+            (InterfaceLanguage.english, "Warning: the text contains hidden characters. Check it before you approve."),
+        ] {
+            L10n.setSelection(lang)
+            let prompt = ConsentGuard.prompt(for: snap)
+            let flat = ConsentGuard.formatPrompt(for: snap)
+            XCTAssertEqual(flat, prompt.flatText)
+
+            // Hidden/bidi chars stripped everywhere in display values and flat text.
+            XCTAssertFalse(flat.contains("\u{202E}"), "\(lang): U+202E leaked into flatText")
+            XCTAssertFalse(flat.contains("\u{200B}"), "\(lang): U+200B leaked into flatText")
+            for item in prompt.items {
+                XCTAssertFalse(item.value.contains("\u{202E}"), "\(lang): U+202E in item")
+                XCTAssertFalse(item.value.contains("\u{200B}"), "\(lang): U+200B in item")
+                XCTAssertFalse((item.sublabel ?? "").contains("\n"), "\(lang): newline in field sublabel")
+            }
+
+            // Newlines in recipient value replaced with space, while newlines in message content stay.
+            let recipients = prompt.items.filter { $0.role == .field(.recipient) }
+            XCTAssertEqual(recipients.count, 2)
+            XCTAssertEqual(recipients[0].value, "lp.knab@tset")
+            XCTAssertFalse(recipients[1].value.contains("\n"), "\(lang): newline in recipient must become space")
+            XCTAssertTrue(recipients[1].value.contains("jan@example.test Rozmowa"))
+            let content = try XCTUnwrap(prompt.items.first { $0.role == .field(.content) })
+            XCTAssertEqual(content.value, "Linia 1\nLinia 2", "\(lang): real newlines stay in content")
+
+            // Hidden characters warning present in both structured items and flat text.
+            XCTAssertTrue(flat.contains(expectedWarning), "\(lang): missing hidden-chars warning in flatText")
+            XCTAssertTrue(prompt.items.contains { $0.value == expectedWarning }, "\(lang): missing warning item")
+        }
+
+        // Clean snapshot has NO hidden characters warning.
+        L10n.setSelection(.polish)
+        let cleanField = ConsentField.make(kind: .content, label: "", rawValue: "Cześć\nMarto", isSensitive: false, isReadable: true, salt: salt)
+        let cleanSnap = ConsentSnapshot(operation: .send, target: target, fields: [cleanField], salt: salt)
+        let cleanPrompt = ConsentGuard.prompt(for: cleanSnap)
+        XCTAssertFalse(cleanPrompt.flatText.contains("ukryte znaki"))
+        XCTAssertFalse(String(describing: cleanPrompt).contains("Marto"), "ConsentPrompt.description must redact content")
+    }
+
+    func testAuditN2AndN3HiddenCharactersTableRules() {
+        struct Row {
+            let name: String
+            let input: String
+            let preserveNewlines: Bool
+            let expectedText: String
+            let expectWarning: Bool
+        }
+        let ivsHidden = "Hej, do jutra!" + (0..<13).map { String(Unicode.Scalar(0xE0100 + $0)!) }.joined()
+        let tagHidden = "Hej, do jutra!\u{E0041}\u{E0042}\u{E0043}"
+        let tripleInvisible = "Hej, do jutra!\u{200B}\u{200B}\u{200B}"
+        let rows: [Row] = [
+            // (a) Keep intact without warning
+            Row(name: "family emoji ZWJ", input: "Pozdrawiam 👨‍👩‍👧", preserveNewlines: true,
+                expectedText: "Pozdrawiam 👨‍👩‍👧", expectWarning: false),
+            Row(name: "technologist emoji ZWJ", input: "Koduję 👩‍💻", preserveNewlines: true,
+                expectedText: "Koduję 👩‍💻", expectWarning: false),
+            Row(name: "heart on fire emoji FE0F+ZWJ", input: "Super ❤️‍🔥", preserveNewlines: true,
+                expectedText: "Super ❤️‍🔥", expectWarning: false),
+            Row(name: "black flag alone", input: "Flaga 🏴", preserveNewlines: true,
+                expectedText: "Flaga 🏴", expectWarning: false),
+            Row(name: "England subdivision flag tag sequence", input: "Anglia 🏴󠁧󠁢󠁥󠁮󠁧󠁿", preserveNewlines: true,
+                expectedText: "Anglia 🏴󠁧󠁢󠁥󠁮󠁧󠁿", expectWarning: false),
+            Row(name: "red heart FE0F", input: "Dzięki ❤️", preserveNewlines: true,
+                expectedText: "Dzięki ❤️", expectWarning: false),
+            Row(name: "Persian with ZWNJ", input: "می\u{200C}خواهم", preserveNewlines: true,
+                expectedText: "می\u{200C}خواهم", expectWarning: false),
+            Row(name: "Hindi Devanagari with ZWJ", input: "क्\u{200D}ष", preserveNewlines: true,
+                expectedText: "क्\u{200D}ष", expectWarning: false),
+            Row(name: "Polish message with NBSP and tab", input: "W\u{00A0}piątek\to 10:00\nDo zobaczenia!", preserveNewlines: true,
+                expectedText: "W\u{00A0}piątek\to 10:00\nDo zobaczenia!", expectWarning: false),
+            // (b) Remove silently without warning
+            Row(name: "Hebrew with single RLM", input: "שלום\u{200F}!", preserveNewlines: true,
+                expectedText: "שלום!", expectWarning: false),
+            Row(name: "single soft hyphen", input: "przy\u{00AD}kład", preserveNewlines: true,
+                expectedText: "przykład", expectWarning: false),
+            Row(name: "single ZWSP", input: "a\u{200B}b", preserveNewlines: true,
+                expectedText: "ab", expectWarning: false),
+            Row(name: "single word joiner", input: "a\u{2060}b", preserveNewlines: true,
+                expectedText: "ab", expectWarning: false),
+            Row(name: "BOM at edge", input: "\u{FEFF}Hej", preserveNewlines: true,
+                expectedText: "Hej", expectWarning: false),
+            Row(name: "single LRM", input: "a\u{200E}b", preserveNewlines: true,
+                expectedText: "ab", expectWarning: false),
+            Row(name: "single ALM", input: "a\u{061C}b", preserveNewlines: true,
+                expectedText: "ab", expectWarning: false),
+            // (c) Remove WITH warning
+            Row(name: "hidden IVS payload after message", input: ivsHidden, preserveNewlines: true,
+                expectedText: "Hej, do jutra!", expectWarning: true),
+            Row(name: "hidden tag chars outside flag", input: tagHidden, preserveNewlines: true,
+                expectedText: "Hej, do jutra!", expectWarning: true),
+            Row(name: "run of 3+ invisible chars", input: tripleInvisible, preserveNewlines: true,
+                expectedText: "Hej, do jutra!", expectWarning: true),
+            Row(name: "bidi override U+202E", input: "plik\u{202E}fdp.exe", preserveNewlines: false,
+                expectedText: "plikfdp.exe", expectWarning: true),
+            Row(name: "bidi isolate U+2066", input: "a\u{2066}b\u{2069}", preserveNewlines: false,
+                expectedText: "ab", expectWarning: true),
+            Row(name: "stray U+FE0F after ASCII", input: "a\u{FE0F}b", preserveNewlines: true,
+                expectedText: "ab", expectWarning: true),
+            Row(name: "CGJ U+034F and Braille blank U+2800", input: "a\u{034F}\u{2800}b", preserveNewlines: true,
+                expectedText: "ab", expectWarning: true),
+            // Drobne #4: U+000B and U+0085 become whitespace instead of gluing words together
+            Row(name: "vertical tab U+000B becomes space in labels", input: "a\u{000B}b", preserveNewlines: false,
+                expectedText: "a b", expectWarning: true),
+            Row(name: "NEL U+0085 becomes space in labels", input: "a\u{0085}b", preserveNewlines: false,
+                expectedText: "a b", expectWarning: true),
+        ]
+
+        for row in rows {
+            let result = ConsentGuard.sanitizeDisplay(row.input, preserveNewlines: row.preserveNewlines)
+            XCTAssertEqual(result.text, row.expectedText, "[\(row.name)] unexpected sanitized text")
+            XCTAssertEqual(result.removedHidden, row.expectWarning, "[\(row.name)] unexpected warning flag")
+        }
+    }
+
+    func testFinderDeletionPromptTitlesCountStrippingUnnamedElementAndHiddenChars() throws {
+        defer { L10n.setSelection(.system) }
+        let salt = ConsentGuard.newSalt()
+        let target = ConsentTargetIdentity(
+            appName: "Finder", bundleID: "com.apple.finder", pid: 7,
+            windowTitle: "Biurko", windowIdentity: "w-finder",
+            elementRole: "AXImage", elementID: nil, elementLabel: nil,
+            elementIdentifier: nil, elementIdentityKey: "e-finder"
+        )
+
+        func makeDeleteSnapshot(paths: [String], detail: String?) -> ConsentSnapshot {
+            ConsentSnapshot(
+                operation: .delete,
+                operationDetail: detail,
+                rawOperationPayload: "key:command+delete",
+                target: target,
+                fields: paths.map {
+                    ConsentField.make(kind: .file, label: "", rawValue: $0, isSensitive: false, isReadable: true, salt: salt)
+                },
+                salt: salt,
+                isComplete: true,
+                isRisky: true,
+                leavesWindowUnread: true
+            )
+        }
+
+        let cases: [(language: InterfaceLanguage, detail: String, oneTitle: String, expected: [(Int, String)])] = [
+            (.polish, "Skrót ⌘⌫", "Przenieść „test-hyperglide” do Kosza?", [
+                (2, "Przenieść do Kosza 2 elementy?"),
+                (5, "Przenieść do Kosza 5 elementów?"),
+                (22, "Przenieść do Kosza 22 elementy?"),
+            ]),
+            (.english, "Shortcut ⌘⌫", "Move “test-hyperglide” to Trash?", [
+                (2, "Move 2 items to Trash?"),
+                (5, "Move 5 items to Trash?"),
+                (22, "Move 22 items to Trash?"),
+            ]),
+        ]
+
+        for c in cases {
+            L10n.setSelection(c.language)
+            let onePath = "/Users/anna/Desktop/test-hyperglide"
+            let detailWithCount = L10n.format("risk.consent.selected_items", c.detail, "1")
+            let onePrompt = ConsentGuard.prompt(for: makeDeleteSnapshot(paths: [onePath], detail: detailWithCount))
+            XCTAssertTrue(onePrompt.isFileDeletion, "\(c.language)")
+            XCTAssertEqual(onePrompt.title, c.oneTitle, "\(c.language)")
+            XCTAssertEqual(onePrompt.items.first { $0.role == .detail }?.value, c.detail, "\(c.language): redundant count removed")
+            XCTAssertFalse(onePrompt.items.contains { $0.role == .element }, "\(c.language): unnamed element hidden")
+            XCTAssertTrue(onePrompt.flatText.contains(onePath), "\(c.language): flatText keeps full path")
+
+            for (count, expectedTitle) in c.expected {
+                let paths = (1...count).map { "/Users/anna/Desktop/plik-\($0).png" }
+                let prompt = ConsentGuard.prompt(for: makeDeleteSnapshot(
+                    paths: paths,
+                    detail: L10n.format("risk.consent.selected_items", c.detail, String(count))
+                ))
+                XCTAssertTrue(prompt.isFileDeletion)
+                XCTAssertEqual(prompt.title, expectedTitle, "\(c.language) count=\(count)")
+                XCTAssertEqual(prompt.items.first { $0.role == .detail }?.value, c.detail)
+                XCTAssertFalse(prompt.items.contains { $0.role == .element })
+                for path in paths {
+                    XCTAssertTrue(prompt.flatText.contains(path), "\(c.language): flatText missing \(path)")
+                }
+            }
+        }
+
+        // Hidden bidi override in filename: stripped from title and items, warning emitted, digest unchanged.
+        L10n.setSelection(.polish)
+        let rawEvil = "/Users/anna/Desktop/raport\u{202E}fdp.exe"
+        let evilSnap = makeDeleteSnapshot(paths: [rawEvil], detail: "Skrót ⌘⌫, zaznaczone elementy: 1")
+        XCTAssertEqual(evilSnap.fields[0].valueDigest, ConsentGuard.digest(rawEvil, salt: salt))
+        let evilPrompt = ConsentGuard.prompt(for: evilSnap)
+        XCTAssertEqual(evilPrompt.title, "Przenieść „raportfdp.exe” do Kosza?")
+        XCTAssertFalse(evilPrompt.title.contains("\u{202E}"))
+        XCTAssertFalse(evilPrompt.flatText.contains("\u{202E}"))
+        XCTAssertTrue(evilPrompt.items.contains { $0.role == .hiddenCharsWarning })
+        XCTAssertFalse(evilPrompt.items.contains { $0.role == .element })
+    }
+
+    func testConsentFileDisplayShortensHomeSplitsAndDetectsCommonFolder() {
+        let home = "/Users/anna"
+        let single = ConsentFileDisplay.split("/Users/anna/Desktop/test-hyperglide", homeDirectory: home)
+        XCTAssertEqual(single.name, "test-hyperglide")
+        XCTAssertEqual(single.folder, "~/Desktop")
+        XCTAssertEqual(single.fullPath, "/Users/anna/Desktop/test-hyperglide")
+
+        let directHome = ConsentFileDisplay.split("/Users/anna/notes.txt", homeDirectory: home)
+        XCTAssertEqual(directHome.name, "notes.txt")
+        XCTAssertEqual(directHome.folder, "~")
+
+        let siblingUser = ConsentFileDisplay.split("/Users/annabel/Desktop/a.txt", homeDirectory: home)
+        XCTAssertEqual(siblingUser.folder, "/Users/annabel/Desktop")
+
+        let trailingSlash = ConsentFileDisplay.split("/Users/anna/Desktop/Folder/", homeDirectory: home)
+        XCTAssertEqual(trailingSlash.name, "Folder")
+        XCTAssertEqual(trailingSlash.folder, "~/Desktop")
+
+        let rootFile = ConsentFileDisplay.split("/top.txt", homeDirectory: home)
+        XCTAssertEqual(rootFile.name, "top.txt")
+        XCTAssertEqual(rootFile.folder, "/")
+
+        let bare = ConsentFileDisplay.split("Kosztorys.pdf", homeDirectory: home)
+        XCTAssertEqual(bare.name, "Kosztorys.pdf")
+        XCTAssertNil(bare.folder)
+
+        let sameFolder = [
+            ConsentFileDisplay.split("/Users/anna/Desktop/a.png", homeDirectory: home),
+            ConsentFileDisplay.split("/Users/anna/Desktop/b.png", homeDirectory: home),
+        ]
+        XCTAssertEqual(ConsentFileDisplay.commonFolder(for: sameFolder), "~/Desktop")
+
+        let mixedFolders = [
+            ConsentFileDisplay.split("/Users/anna/Desktop/a.png", homeDirectory: home),
+            ConsentFileDisplay.split("/Users/anna/Documents/b.png", homeDirectory: home),
+        ]
+        XCTAssertNil(ConsentFileDisplay.commonFolder(for: mixedFolders))
+        XCTAssertNil(ConsentFileDisplay.commonFolder(for: []))
+    }
 }

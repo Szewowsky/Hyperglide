@@ -126,7 +126,7 @@ final class AppLauncher {
     /// awaits `approve` with a question naming it; `approve` throws to cancel the open.
     /// Throws `AppLauncherError` (with name suggestions), `CancellationError`, or what `approve` throws.
     func open(_ target: String, approve: (String) async throws -> Void) async throws -> OpenResult {
-        let query = target.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'`“”‘’")))
+        let query = Self.query(from: target)
         guard !query.isEmpty else { throw AppLauncherError.emptyTarget }
 
         if let url = Self.explicitURL(from: query) {
@@ -163,6 +163,24 @@ final class AppLauncher {
         }
         throw AppLauncherError.notFound(query, suggestions: Self.suggestions(for: key, running: running, installed: installed))
     }
+
+    private static func query(from target: String) -> String {
+        target.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'`“”‘’")))
+    }
+
+    /// Whether `open` would hand `target` to something that runs it: a script or settings file for Terminal, a workflow or a
+    /// Unix program. Only for how the question is answered; when to ask is `approvalPrompt`.
+    static func runsCode(_ target: String) -> Bool {
+        guard let url = explicitURL(from: query(from: target)), url.isFileURL else { return false }
+        // An alias or a link opens what it points to.
+        let file = ((try? URL(resolvingAliasFileAt: url, options: [.withoutUI, .withoutMounting])) ?? url).resolvingSymlinksInPath()
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: file.path, isDirectory: &isDirectory) else { return false }
+        if [url, file].contains(where: { codeExtensions.contains($0.pathExtension.lowercased()) }) { return true }
+        return !isDirectory.boolValue && FileManager.default.isExecutableFile(atPath: file.path)
+    }
+
+    private static let codeExtensions: Set<String> = ["command", "tool", "terminal", "workflow"]
 
     // MARK: - Launching
 

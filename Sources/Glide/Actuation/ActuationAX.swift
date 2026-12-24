@@ -91,6 +91,54 @@ enum ActuationAX {
     static let pressTimeout: Float = 0.1
     private static let textPoll: Duration = .milliseconds(50)
 
+    /// Returns `true` ONLY on macOS 27.3+ when the target app's bundle still exists on disk and macOS reports
+    /// `AXError.apiDisabled` (`-25211`) for `pid`. Runs the AX probe off the main thread so a hung app can never
+    /// stall the UI. On macOS 27.0-27.2 returns `false` immediately with zero AX IPC (matching pre-27.3 behavior).
+    @MainActor
+    static func appControlDeniedAsync(
+        pid: pid_t,
+        osVersion: PermissionOSVersion = .current,
+        bundleExists: @MainActor (pid_t) -> Bool = { appBundleExists(forPID: $0) },
+        probe: @escaping @Sendable (pid_t) -> Bool = { probeAppControlDeniedBlocking(pid: $0) }
+    ) async -> Bool {
+        guard osVersion.hasPerAppAccessibilityScope, pid > 0 else { return false }
+        guard bundleExists(pid) else { return false }
+        return await Task.detached(priority: .userInitiated) {
+            probe(pid)
+        }.value
+    }
+
+    /// Returns `false` if the running process has a `.app` bundle URL that no longer exists on disk
+    /// (for example a helper whose temporary bundle was deleted while running, which yields `-25211` even with full trust).
+    @MainActor
+    static func appBundleExists(forPID pid: pid_t) -> Bool {
+        guard let app = NSRunningApplication(processIdentifier: pid) else { return false }
+        guard let url = app.bundleURL else { return true }
+        return FileManager.default.fileExists(atPath: url.path)
+    }
+
+    /// Blocking AX probe; must only be called off the main thread after `osVersion.hasPerAppAccessibilityScope` is verified.
+    nonisolated static func probeAppControlDeniedBlocking(pid: pid_t) -> Bool {
+        guard pid > 0 else { return false }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, queryTimeout)
+        var value: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(app, kAXRoleAttribute as CFString, &value)
+        return status == .apiDisabled
+    }
+
+    /// Pure classification of an `AXError`: ONLY `.apiDisabled` on macOS 27.3+ for an app whose bundle still exists
+    /// means macOS denied per-app Accessibility control. On macOS 27.0-27.2 or for a deleted bundle, never a denial.
+    nonisolated static func isAppControlDeniedError(
+        _ error: AXError,
+        osVersion: PermissionOSVersion = .current,
+        appBundleExists: Bool = true
+    ) -> Bool {
+        guard osVersion.hasPerAppAccessibilityScope else { return false }
+        guard appBundleExists else { return false }
+        return error == .apiDisabled
+    }
+
     /// The element's live frame in Quartz global points (position and size read in one round trip).
     static func currentFrame(of element: AXUIElement) -> FrameReading {
         AXUIElementSetMessagingTimeout(element, queryTimeout)
@@ -1039,7 +1087,8 @@ extension ActuationAX {
         isBrowserChatSend: Bool = false,
         replacesFieldText: Bool = false,
         leavesWindowUnread: Bool = false,
-        notes: [String] = []
+        notes: [String] = [],
+        looksForDialog: Bool = true
     ) async -> ConsentReadResult {
         let context = FocusContext.current()
         let frontApp = expectedApp ?? ActuationConsentEnvironment.frontApp()
@@ -1064,7 +1113,8 @@ extension ActuationAX {
                 isBrowserChatSend: isBrowserChatSend,
                 replacesFieldText: replacesFieldText,
                 leavesWindowUnread: leavesWindowUnread,
-                notes: notes
+                notes: notes,
+                looksForDialog: looksForDialog
             )
         }.value
     }
@@ -1183,12 +1233,14 @@ extension ActuationAX {
         isBrowserChatSend: Bool,
         replacesFieldText: Bool,
         leavesWindowUnread: Bool,
-        notes: [String]
+        notes: [String],
+        looksForDialog: Bool
     ) -> ConsentReadResult {
         guard let frontApp, frontApp.pid > 0, frontApp.pid != context.ownPID else {
             return .unverifiable(.unverifiable)
         }
         let budget = ReadBudget(nanoseconds: consentBudget)
+        var operationDetail = operationDetail
         var effectiveElement = targetElement
         var effectivePID = frontApp.pid
         var effectiveAppName = frontApp.name
@@ -1218,8 +1270,8 @@ extension ActuationAX {
             case .element(let focused):
                 if let effectiveElement, !CFEqual(focused, effectiveElement) { return .unverifiable(.changed) }
                 effectiveElement = focused
-            case .nothing where leavesWindowUnread && effectiveElement == nil:
-                break // a terminal that draws its own text, or a browser without a focus: its window is all there is to bind
+            case .nothing where (leavesWindowUnread || !isRisky) && effectiveElement == nil:
+                break // a terminal that draws its own text, or an app without a focus: its window is all there is to bind
             case .nothing, .ownProcess, .timedOut, .failed:
                 return .unverifiable(.unverifiable)
             }
@@ -1256,14 +1308,18 @@ extension ActuationAX {
             guard let active = activeContainer(window, budget: budget) else { return .unverifiable(.unverifiable) }
             container = active
         }
-        let containerIsWindow = container.flatMap { stringAttribute($0, kAXRoleAttribute) } == kAXWindowRole
-        // A sheet or dialog is read whole, whatever the request says.
-        let skipsContents = leavesWindowUnread && containerIsWindow
-            && !["AXDialog", "AXSystemDialog"].contains(container.flatMap { stringAttribute($0, kAXSubroleAttribute) } ?? "")
-
-        if container == nil, !allowMissingWindow {
-            return .unverifiable(.unverifiable)
-        }
+        let containerRole = container.flatMap { stringAttribute($0, kAXRoleAttribute) }
+        let containerIsWindow = containerRole == kAXWindowRole
+        let isMenuContainer = containerRole == kAXMenuBarRole || containerRole == kAXMenuRole
+        // The menu bar has every command of the app in it, and an ordinary one is known by its own name.
+        let isPlainWindow = containerIsWindow
+            ? !["AXDialog", "AXSystemDialog"].contains(container.flatMap { stringAttribute($0, kAXSubroleAttribute) } ?? "")
+            : !isRisky && isMenuContainer
+        let deletesFiles = deletesFinderFiles(operation: operation, isKeyAction: isKeyAction, keyName: keyName, bundleID: effectiveBundleID)
+        let reading = windowReading(hasContainer: container != nil, hasElement: effectiveElement != nil, isPlainWindow: isPlainWindow,
+                                    isRisky: isRisky, deletesFiles: deletesFiles, leavesWindowUnread: leavesWindowUnread, allowMissingWindow: allowMissingWindow)
+        guard reading != .refused else { return .unverifiable(.unverifiable) }
+        let skipsContents = reading == .identityOnly && container != nil
 
         // A message in a web chat reads the page itself, not the tabs and toolbar around it. Anything else in a chat (a
         // search, a form, a dialog, a frame of another site) and a sheet over the page are read whole, like any other window.
@@ -1287,11 +1343,12 @@ extension ActuationAX {
             chatField = field
         }
 
-        let windowTitle = container.flatMap { stringAttribute($0, kAXTitleAttribute) }
-        let windowIdentity = container.map { win in
-            let id = stringAttribute(win, axIdentifierAttribute) ?? ""
-            return "\(effectivePID):\(CFHash(win)):\(id)"
+        func elementIdentity(_ element: AXUIElement) -> String {
+            let id = stringAttribute(element, axIdentifierAttribute) ?? ""
+            return "\(effectivePID):\(CFHash(element)):\(id)"
         }
+        let windowTitle = container.flatMap { stringAttribute($0, kAXTitleAttribute) }
+        let windowIdentity = container.map(elementIdentity)
         let elementIdentityKey = effectiveElement.map { el in
             let id = elementDetails?.identifier ?? ""
             return "\(effectivePID):\(CFHash(el)):\(id)"
@@ -1332,12 +1389,16 @@ extension ActuationAX {
             if !walk.isComplete { isComplete = false }
         }
 
-        if operation == .delete, isKeyAction, keyName == "delete", effectiveBundleID?.lowercased() == "com.apple.finder" {
-            // Empty Trash acts on the entire bin, so current Finder selection cannot authorize it.
-            guard !rawOperationPayload.contains("shift"), let focused = effectiveElement,
-                  let files = selectedFiles(in: focused, budget: budget) else {
-                return .unverifiable(.unverifiable)
+        if deletesFiles {
+            guard movesToTrash(payload: rawOperationPayload), let focused = effectiveElement else { return .unverifiable(.unverifiable) }
+            let files: [URL]
+            // macOS may ask about Finder only at the question, not in the check right before the key.
+            switch selectedFiles(in: focused, budget: budget, mayAskUser: looksForDialog) {
+            case .files(let selected): files = selected
+            case .notAllowed: return .unverifiable(.finder)
+            case .unreadable: return .unverifiable(.unverifiable)
             }
+            operationDetail = operationDetail.map { L10n.format("risk.consent.selected_items", $0, String(files.count)) }
             for file in files {
                 fields.append(ConsentField.make(kind: .file, label: "", rawValue: file.path,
                                                 isSensitive: false, isReadable: true, salt: salt))
@@ -1379,7 +1440,7 @@ extension ActuationAX {
         }
 
         // The line break alone says nothing about a line in a terminal.
-        if let typedText, chatArea == nil, !skipsContents || !typedText.allSatisfy(\.isNewline) {
+        if let typedText, chatArea == nil, !skipsContents || typedText.isEmpty || !typedText.allSatisfy(\.isNewline) {
             fields.append(ConsentField.make(
                 kind: .content,
                 label: "",
@@ -1394,12 +1455,31 @@ extension ActuationAX {
         let dialogRaw = chatArea != nil || skipsContents ? "" : ([windowTitle ?? ""] + staticTexts).map { "\($0.utf8.count):\($0)" }.joined()
         let dialogWarning = chatArea != nil || skipsContents ? nil
             : ElementLayers.dialogText(title: windowTitle, texts: staticTexts).flatMap { RiskGate.warning(in: $0) }
-        if budget.isSpent { isComplete = false }
+        // The files to delete are known or the read has already stopped, however long macOS waited for the user.
+        if budget.isSpent, !deletesFiles { isComplete = false }
+        // After the budget: only the question's button depends on it. A message field of a web chat is never in a dialog.
+        let isInDialog = looksForDialog && chatArea == nil && (container.map {
+            isWarningLayer(role: stringAttribute($0, kAXRoleAttribute), subrole: stringAttribute($0, kAXSubroleAttribute))
+        } == true || effectiveElement.flatMap { warningLayer(around: $0) } != nil)
+
+        // The window isn't compared for an ordinary step, so what the step acts on has to be.
+        let menuWindow: String
+        if !isRisky, isMenuContainer {
+            let focusedWindow = attributeElement(AXUIElementCreateApplication(effectivePID), kAXFocusedWindowAttribute)
+            // Keep a constant value when the app has no window so menu actions aren't refused.
+            menuWindow = "|win:" + (focusedWindow.map(elementIdentity) ?? "none")
+        } else {
+            menuWindow = ""
+        }
+        let actedOn = isRisky ? "" : (effectiveElement.map {
+            (isKeyAction && keyName != nil ? selectionIdentity(in: $0) : "")
+                + (operation == .set ? "|" + (stringAttribute($0, kAXValueAttribute) ?? "") : "")
+        } ?? "") + menuWindow
 
         let snapshot = ConsentSnapshot(
             operation: operation,
             operationDetail: operationDetail,
-            rawOperationPayload: rawOperationPayload,
+            rawOperationPayload: rawOperationPayload + actedOn,
             target: targetIdentity,
             fields: fields,
             dialogWarning: dialogWarning,
@@ -1409,31 +1489,174 @@ extension ActuationAX {
             isRisky: isRisky,
             chatPage: chatPage,
             leavesWindowUnread: skipsContents,
-            notes: notes
+            comparesTitle: comparesWindowTitle(skipsContents: skipsContents, isRisky: isRisky,
+                                               leavesWindowUnread: leavesWindowUnread, bundleID: effectiveBundleID),
+            notes: notes,
+            isInDialog: isInDialog
         )
         return .verified(snapshot)
     }
 
+    /// Tells one selection in a list from another, without reading what is selected: Delete in a mail list takes the message
+    /// that is selected then.
+    private static func selectionIdentity(in list: AXUIElement) -> String {
+        [kAXSelectedRowsAttribute, kAXSelectedChildrenAttribute].map { key in
+            var value: CFTypeRef?
+            AXUIElementSetMessagingTimeout(list, queryTimeout)
+            guard AXUIElementCopyAttributeValue(list, key as CFString, &value) == .success, let items = value as? [AXUIElement] else { return "" }
+            return "\(items.count):" + items.prefix(maxConsentVisits).map { String(CFHash($0)) }.sorted().joined(separator: ",")
+        }.joined(separator: "|")
+    }
+
+    /// How much of the window around the target the question depends on.
+    enum WindowReading: Equatable { case whole, identityOnly, refused }
+
+    /// ⌘⌫ in Finder. It deletes the selected files, whatever else the window shows.
+    nonisolated static func deletesFinderFiles(operation: ConsentOperation, isKeyAction: Bool, keyName: String?, bundleID: String?) -> Bool {
+        operation == .delete && isKeyAction && keyName == "delete" && bundleID?.lowercased() == "com.apple.finder"
+    }
+
+    /// Files to delete are read one by one and named in the question, so the sidebar and the other icons around them decide
+    /// nothing, and the desktop, which has no window, will do. The same goes for an action that is asked about only because
+    /// the user wants every change confirmed: a browser or Finder window is too big to read whole, so each would be refused.
+    /// Without a window at least the element has to be known. A sheet or dialog is read whole, whatever the request says.
+    nonisolated static func windowReading(hasContainer: Bool, hasElement: Bool, isPlainWindow: Bool, isRisky: Bool, deletesFiles: Bool,
+                                          leavesWindowUnread: Bool, allowMissingWindow: Bool) -> WindowReading {
+        let targetIsEnough = deletesFiles || !isRisky
+        guard hasContainer else { return allowMissingWindow || (targetIsEnough && hasElement) ? .identityOnly : .refused }
+        return isPlainWindow && (leavesWindowUnread || targetIsEnough) ? .identityOnly : .whole
+    }
+
+    /// Only ⌘⌫ alone moves files to the Trash. With ⌥ they skip it, and with ⇧ the whole Trash is emptied, whatever is selected.
+    nonisolated static func movesToTrash(payload: String) -> Bool { payload.hasPrefix("key:command+delete|") }
+
+    /// The file one selected Finder item stands for: a row says it itself, an icon only on its picture. Nil in any doubt,
+    /// because the question has to name exactly what goes.
+    nonisolated static func selectedFile(own: URL?, inside: () throws -> [URL]) rethrows -> URL? {
+        func isFile(_ url: URL) -> Bool { url.isFileURL && !url.path.isEmpty }
+        if let own { return isFile(own) ? own : nil }
+        let files = Set(try inside().filter(isFile).map(\.standardizedFileURL))
+        return files.count == 1 ? files.first : nil
+    }
+
+    /// Another page or folder in the same window is another target. A terminal's title only names its running command.
+    nonisolated static func comparesWindowTitle(skipsContents: Bool, isRisky: Bool, leavesWindowUnread: Bool, bundleID: String?) -> Bool {
+        skipsContents && !isRisky && !leavesWindowUnread && !RiskGate.isTerminal(bundleID: bundleID)
+    }
+
+    /// Everything the question has to name, in an order that doesn't depend on how Finder lists it. Nil when one of the
+    /// items has no known file, when there are too many, for a whole volume, and in the Trash, where ⌘⌫ puts files back.
+    nonisolated static func filesToDelete(_ selected: [URL?]) -> [URL]? {
+        let files = selected.compactMap { $0 }
+        guard !files.isEmpty, files.count == selected.count, files.count <= maxConsentVisits,
+              !files.contains(where: { url in
+                  let parts = url.standardizedFileURL.pathComponents
+                  return parts == ["/"]
+                      || (parts.count == 3 && parts[0] == "/" && parts[1] == "Volumes")
+                      || !Set(parts).isDisjoint(with: [".Trash", ".Trashes"])
+              }) else { return nil }
+        return files.sorted { $0.path < $1.path }
+    }
+
+    /// A list of icons may report only the selected ones near the visible part, while the key deletes all of them. A group of
+    /// icons may scroll on its own.
+    nonisolated static func showsAllIcons(list: CGSize?, visible: CGSize?, hasGroups: Bool?) -> Bool {
+        guard hasGroups == false, let list, let visible, list.width > 0, list.height > 0 else { return false }
+        return list.width <= visible.width + 1 && list.height <= visible.height + 1
+    }
+
+    /// Each row takes some 10 ms. Finder names a hundred files at once in 0.2 s.
+    private static let maxFilesReadOneByOne = 20
+
     /// The focused list may keep its AX identity when its selected rows change.
-    private static func selectedFiles(in focused: AXUIElement, budget: ReadBudget) -> [URL]? {
+    private static func selectedFiles(in focused: AXUIElement, budget: ReadBudget, mayAskUser: Bool) -> FinderSelection.Answer {
         for key in [kAXSelectedRowsAttribute, kAXSelectedChildrenAttribute] {
             var value: CFTypeRef?
+            AXUIElementSetMessagingTimeout(focused, queryTimeout)
             guard AXUIElementCopyAttributeValue(focused, key as CFString, &value) == .success,
                   let rows = value as? [AXUIElement], !rows.isEmpty else { continue }
-            guard rows.count <= maxConsentVisits else { return nil }
-            var urls: [URL] = []
-            for row in rows {
-                guard !budget.isSpent else { return nil }
-                AXUIElementSetMessagingTimeout(row, queryTimeout)
-                var ref: CFTypeRef?
-                guard AXUIElementCopyAttributeValue(row, kAXURLAttribute as CFString, &ref) == .success,
-                      let url = (ref as? URL) ?? (ref as? String).flatMap({ URL(string: $0) }),
-                      url.isFileURL, !url.path.isEmpty else { return nil }
-                urls.append(url)
+            guard rows.count <= maxConsentVisits else { return .unreadable }
+            var files: [URL?] = []
+            for row in rows.prefix(maxFilesReadOneByOne) {
+                guard !budget.isSpent, let file = try? selectedFile(own: address(of: row), inside: {
+                    try addresses(inside: row, budget: budget)
+                }) else { return .unreadable }
+                files.append(file)
             }
-            return urls
+            guard let seen = filesToDelete(files) else { return .unreadable }
+            let isWhole = files.count == rows.count && (key == kAXSelectedRowsAttribute
+                || showsAllIcons(list: size(of: focused), visible: scrollArea(around: focused).flatMap(size), hasGroups: hasGroups(in: focused)))
+            let answer = FinderSelection.files(seen: seen, isWhole: isWhole) { FinderSelection.read(mayAskUser: mayAskUser) }
+            guard case let .files(all) = answer else { return answer }
+            guard all.count >= rows.count else { return .unreadable }
+            return filesToDelete(all).map { .files($0) } ?? .unreadable
+        }
+        return .unreadable
+    }
+
+    /// Whether a view of icons is split into groups: more than one inner list, or one with a heading. Nil when any part
+    /// didn't answer or there is too much to look at.
+    private static func hasGroups(in list: AXUIElement) -> Bool? {
+        func parts(of element: AXUIElement) -> [(element: AXUIElement, role: String)]? {
+            var value: CFTypeRef?
+            AXUIElementSetMessagingTimeout(element, queryTimeout)
+            guard AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &value) == .success,
+                  let children = value as? [AXUIElement], children.count <= maxConsentVisits else { return nil }
+            let known = children.compactMap { child in stringAttribute(child, kAXRoleAttribute).map { (child, $0) } }
+            return known.count == children.count ? known : nil
+        }
+        guard let top = parts(of: list) else { return nil }
+        let inner = top.filter { $0.role == kAXListRole }
+        guard let only = inner.first else { return false } // a column
+        guard inner.count == 1, top.count == 1 else { return true }
+        return parts(of: only.element).map { $0.contains { $0.role != kAXGroupRole } }
+    }
+
+    private static func size(of element: AXUIElement) -> CGSize? {
+        var ref: CFTypeRef?
+        var size = CGSize.zero
+        AXUIElementSetMessagingTimeout(element, queryTimeout)
+        guard AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &ref) == .success, let ref,
+              CFGetTypeID(ref) == AXValueGetTypeID(), AXValueGetValue((ref as! AXValue), .cgSize, &size) else { return nil }
+        return size
+    }
+
+    private static func scrollArea(around element: AXUIElement) -> AXUIElement? {
+        var current = element
+        for _ in 0..<4 {
+            guard let parent = attributeElement(current, kAXParentAttribute) else { return nil }
+            if stringAttribute(parent, kAXRoleAttribute) == kAXScrollAreaRole { return parent }
+            current = parent
         }
         return nil
+    }
+
+    private struct Unreadable: Error {}
+
+    /// Nil when the element surely has no address. One that failed to answer may have another one than its neighbours.
+    private static func address(of element: AXUIElement) throws -> URL? {
+        AXUIElementSetMessagingTimeout(element, queryTimeout)
+        var ref: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(element, kAXURLAttribute as CFString, &ref)
+        guard isSettled(status) else { throw Unreadable() }
+        return (ref as? URL) ?? (ref as? String).flatMap { URL(string: $0) }
+    }
+
+    /// The addresses in what one row or icon is made of. Throws when a part doesn't answer or there is too much to look at.
+    private static func addresses(inside item: AXUIElement, budget: ReadBudget) throws -> [URL] {
+        var found: [URL] = [], level = [item], seen = 0
+        for _ in 0..<3 {
+            level = try level.flatMap { element -> [AXUIElement] in
+                var value: CFTypeRef?
+                AXUIElementSetMessagingTimeout(element, queryTimeout)
+                guard isSettled(AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &value)) else { throw Unreadable() }
+                return (value as? [AXUIElement]) ?? []
+            }
+            seen += level.count
+            guard seen <= 40, !budget.isSpent else { throw Unreadable() }
+            found += try level.compactMap(address)
+        }
+        return found
     }
 
     private struct ContainerWalk {

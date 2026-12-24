@@ -167,8 +167,7 @@ struct SettingsVoiceSectionView: View {
                         .accessibilityHint(l10n.tr("settings.voice.apple_consent.revoke_hint"))
                     case .undecided:
                         Button(l10n.tr("settings.voice.apple_consent.allow"), action: allowAppleSpeechFromButton)
-                        .buttonStyle(.borderedProminent)
-                        .tint(Color.uiAccent)
+                        .prominentAccentButton()
                         .accessibilityHint(l10n.tr("settings.voice.apple_consent.allow_hint"))
                         Button(l10n.tr("settings.voice.apple_consent.decline")) {
                             settings.setAppleSpeechConsent(.denied)

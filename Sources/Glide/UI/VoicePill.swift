@@ -49,6 +49,6 @@ struct VoicePill: View {
         .buttonStyle(.plain)
         .accessibilityLabel(l10n.tr("voice_pill.a11y_label"))
         .accessibilityHint(l10n.tr("voice_pill.a11y_hint"))
-        .help(l10n.tr("voice_pill.help"))
+        .inWindowHint(l10n.tr("voice_pill.help"))
     }
 }

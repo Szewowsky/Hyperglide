@@ -101,6 +101,9 @@ enum LegacyDataMigration {
         let supportDirectory: URL?
         let cachesDirectory: URL?
         let keychain: KeychainMigrating
+        /// The user started over with new settings (`SettingsGuard`): settings and keys of earlier names are never carried
+        /// over again. Their folders still are, because the Shelf stays.
+        var startedFresh = false
 
         static var live: Context {
             let fm = FileManager.default
@@ -127,12 +130,12 @@ enum LegacyDataMigration {
               !context.sources.contains(where: { $0.defaultsDomain == bundleID }) else { return }
 
         if !context.defaults.bool(forKey: RenameMigration.defaultsDoneKey) {
-            migrateDefaults(context: context)
+            if !context.startedFresh { migrateDefaults(context: context) }
             migrateFolders(context: context)
             context.defaults.set(true, forKey: RenameMigration.defaultsDoneKey)
         }
         if touchKeychain, !context.defaults.bool(forKey: RenameMigration.keychainDoneKey) {
-            let outcome = migrateKeychain(context: context)
+            let outcome = context.startedFresh ? .finished : migrateKeychain(context: context)
             if RenameMigration.recordsKeychainDone(outcome) {
                 context.defaults.set(true, forKey: RenameMigration.keychainDoneKey)
             }
@@ -152,6 +155,7 @@ enum LegacyDataMigration {
                 mergedNew[key] = value
             }
             copiedTotal += copy.count
+            if old[RenameMigration.legacyDefaultsDoneKey] as? Bool == true { break }
         }
         if copiedTotal > 0 {
             log.info("Copied \(copiedTotal, privacy: .public) preferences from previous domain(s)")

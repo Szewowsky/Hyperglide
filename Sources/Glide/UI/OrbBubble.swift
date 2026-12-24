@@ -83,6 +83,7 @@ struct OrbBubbleCard: View {
             .opacity(model.isOpen ? 1 : 0)
             .padding(Self.margin)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .inWindowHintHost()
             .environment(\.look, model.style)
             .environment(\.colorScheme, .dark)
     }

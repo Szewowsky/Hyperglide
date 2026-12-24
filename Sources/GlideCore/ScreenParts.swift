@@ -8,8 +8,10 @@ struct ScreenParts {
     /// The `app notes:` line, left out of change lists (the full list the change list builds on has it).
     var appNotes: String?
     var time: String
-    /// nil when Accessibility is unavailable.
+    /// nil when Accessibility is unavailable or denied for the front app.
     var section: ElementSection?
+    /// Non-nil on macOS 27.3+ when macOS explicitly refused Accessibility control for the front app.
+    var deniedAppName: String?
     var runningApps: String?
 
     struct Line: Equatable, Sendable {
@@ -43,7 +45,11 @@ struct ScreenParts {
         }
         self.head = head
 
-        if obs.accessibilityAvailable {
+        if let denied = obs.accessibilityDeniedForApp, !denied.isEmpty {
+            deniedAppName = F.clean(denied, max: 60)
+            section = nil
+        } else if obs.accessibilityAvailable {
+            deniedAppName = nil
             let menu = obs.elements.filter(\.isMenuBarItem)
             let menuItems: [String] = menu.map { "#\($0.id) \(F.clean($0.label, max: 24))" }
             let menuLine: String? = menu.isEmpty ? nil : "menu: " + menuItems.joined(separator: "  ")
@@ -54,6 +60,7 @@ struct ScreenParts {
             section = ElementSection(menuLine: menuLine, layerHeaders: F.layerHeaders(rest), lines: lines,
                                      truncated: obs.truncated && !rest.isEmpty)
         } else {
+            deniedAppName = nil
             section = nil
         }
         if obs.runningApps.isEmpty {
@@ -76,6 +83,8 @@ struct ScreenParts {
                 out.append(contentsOf: section.lines.map(\.text))
                 if section.truncated { out.append(Self.truncatedNote) }
             }
+        } else if let deniedAppName {
+            out.append("elements: unavailable (macOS denied Accessibility control for \"\(deniedAppName)\") — do not click, type, or use coordinates in this app")
         } else {
             out.append(Self.unavailableNote)
         }

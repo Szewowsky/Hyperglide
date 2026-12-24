@@ -121,7 +121,7 @@ enum SettingsBadgeTone: Equatable {
         case .neutral: return .secondary
         case .accent: return .uiAccent
         case .positive: return .green
-        case .warning: return .orange
+        case .warning: return .uiNotice
         }
     }
 
@@ -130,7 +130,7 @@ enum SettingsBadgeTone: Equatable {
         case .neutral: return Color.white.opacity(0.06)
         case .accent: return Color.uiAccent.opacity(0.13)
         case .positive: return Color.green.opacity(0.12)
-        case .warning: return Color.orange.opacity(0.13)
+        case .warning: return Color.uiNotice.opacity(0.13)
         }
     }
 }
@@ -194,8 +194,7 @@ struct SettingsStatusBanner: View {
     private func actionButton(title: String, action: @escaping () -> Void) -> some View {
         if actionProminent {
             Button(title, action: action)
-                .buttonStyle(.borderedProminent)
-                .tint(Color.uiAccent)
+                .prominentAccentButton()
                 .controlSize(.small)
         } else {
             Button(title, action: action)
@@ -247,6 +246,25 @@ struct SettingsFooterText: View {
             .fixedSize(horizontal: false, vertical: true)
             .multilineTextAlignment(.leading)
             .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// Inline validation or save error directly under a field: symbol + `.red` text, 11.5 pt.
+struct SettingsFieldError: View {
+    let text: String
+    var accessibilityText: String? = nil
+
+    init(_ text: String, accessibilityText: String? = nil) {
+        self.text = text
+        self.accessibilityText = accessibilityText
+    }
+
+    var body: some View {
+        Label(text, systemImage: "exclamationmark.triangle.fill")
+            .font(.system(size: 11.5))
+            .foregroundStyle(.red)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityLabel(accessibilityText ?? text)
     }
 }
 

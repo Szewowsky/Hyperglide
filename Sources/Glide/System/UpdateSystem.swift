@@ -70,7 +70,7 @@ final class SystemUpdateEnvironment: UpdateEnvironment {
         var isAnotherCopyRunning: () -> Bool
         /// How long a new version has to run before the old one is removed: one that quits at once can still be undone by hand.
         var keepsOldApp: Duration = .seconds(60)
-        var relaunch: (URL) throws -> Void = AppRelauncher.start
+        var relaunch: (URL) throws -> Void = { try AppRelauncher.start($0) }
         /// Has to end the process. A refused quit would leave the old version running over the new files.
         var quit: @MainActor () -> Void = { NSApp.terminate(nil) }
         var open: (URL) -> Void = { NSWorkspace.shared.open($0) }

@@ -30,6 +30,7 @@ final class NoteShelf: NSObject, ObservableObject {
     /// Where a voice command copies a note to (the system clipboard; tests pass a private one).
     private let pasteboard: NSPasteboard
     private let allowsScreenSave: @MainActor () -> Bool
+    private let permissions: PermissionsProviding?
     private var window: NSWindow?
     private var localizationCancellable: AnyCancellable?
     private var captureCancellable: AnyCancellable?
@@ -41,22 +42,35 @@ final class NoteShelf: NSObject, ObservableObject {
     convenience init(settings: AppSettings,
                      screenCapture: PerceptionScreenCapture? = nil,
                      studioMode: GlideStudioMode? = nil,
+                     permissions: PermissionsProviding? = nil,
                      offscreen: Bool = false) {
         let capture = screenCapture ?? NoteCapture.sharedScreenCapture
-        self.init(archive: NoteArchive(), studioMode: studioMode, offscreen: offscreen,
+        self.init(archive: NoteArchive(), studioMode: studioMode, permissions: permissions, offscreen: offscreen,
                   allowsScreenSave: { settings.screenshotPolicy != .never }) {
-            try await NoteCapture.read($0, settings: settings, screenCapture: capture)
+            try await NoteCapture.read(
+                $0,
+                settings: settings,
+                screenCapture: capture,
+                osVersion: { permissions?.osVersion ?? .current },
+                hasScreenPermission: { permissions?.accessStatus(.screenRecording).isGranted ?? CGPreflightScreenCaptureAccess() },
+                hasAccessibilityPermission: { permissions?.accessStatus(.accessibility).isGranted ?? AXIsProcessTrusted() },
+                isAppControlDenied: { pid in
+                    await ActuationAX.appControlDeniedAsync(pid: pid, osVersion: permissions?.osVersion ?? .current)
+                }
+            )
         }
     }
 
     init(archive: NoteArchive,
          studioMode: GlideStudioMode? = nil,
+         permissions: PermissionsProviding? = nil,
          offscreen: Bool = false,
          pasteboard: NSPasteboard = .general,
          allowsScreenSave: @escaping @MainActor () -> Bool = { true },
          read: @escaping @MainActor (ClipNote.Kind) async throws -> NoteCapture.Contents) {
         self.archive = archive
         self.studioMode = studioMode ?? .shared
+        self.permissions = permissions
         self.offscreen = offscreen
         self.pasteboard = pasteboard
         self.allowsScreenSave = allowsScreenSave
@@ -172,7 +186,10 @@ final class NoteShelf: NSObject, ObservableObject {
                       pinsWindow: Bool = false) -> LocalCommandActions.PreparedPaste {
         let submitted = T3VoiceAction.submittedLook(environment: t3)
         return { command, entry, approve in
-            let environment = field ?? FieldPasteEnvironment()
+            let environment = field ?? FieldPasteEnvironment.live(permissions: self.permissions)
+            guard environment.hasAccessibilityPermission() else {
+                throw PermissionMissingError(.accessibility(appName: nil))
+            }
             guard let place = try await target?.value(within: environment.placeLimit) else {
                 // T3 in front only chooses the hint here: without the place nothing is pasted.
                 throw submitted.read == .refused ? FieldPasteError.unknownPlace : .t3Hint(for: command)
@@ -555,11 +572,15 @@ final class NoteShelf: NSObject, ObservableObject {
 
 extension NoteShelf: NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
+        let closed = notification.object as? NSWindow ?? window
         window = nil
         notes = []
         selectedID = nil
         query = ""
         filter = .all
+        if !NSApp.windows.contains(where: { $0 !== closed && $0.isVisible && $0.styleMask.contains(.titled) }) {
+            UIActivation.yieldToPreviousApp()
+        }
     }
 }
 
@@ -567,6 +588,7 @@ struct NoteShelfView: View {
     static let minimumContentSize = CGSize(width: 656, height: 416)
 
     @ObservedObject var shelf: NoteShelf
+    var hintHost: InWindowHintHost? = nil
     @State private var editing: ClipNote?
     @State private var deleting: ClipNote?
     /// The entries the open question is about, fixed when it opened. Kept afterwards: the closing alert still shows the count.
@@ -604,6 +626,7 @@ struct NoteShelfView: View {
         .frame(minWidth: Self.minimumContentSize.width, minHeight: Self.minimumContentSize.height)
         .background(SettingsTheme.canvas)
         .foregroundStyle(.white)
+        .inWindowHintHost(host: hintHost)
         .environment(\.colorScheme, .dark)
         .followsLook()
         .sheet(item: $editing) { note in
@@ -701,7 +724,7 @@ struct NoteShelfView: View {
                     }
                     .buttonStyle(.plain)
                     .layoutPriority(1)
-                    .help(l10n.tr("notes.selection.all_help"))
+                    .inWindowHint(l10n.tr("notes.selection.all_help"), edge: .bottom)
                     .accessibilityLabel(l10n.tr("notes.selection.all"))
                 }
                 Button { editing = ClipNote(kind: .text, source: "", caption: "") } label: {
@@ -710,7 +733,7 @@ struct NoteShelfView: View {
                 }
                 .buttonStyle(.plain)
                 .keyboardShortcut("n")
-                .help(l10n.tr("notes.new.help"))
+                .inWindowHint(l10n.tr("notes.new.help"), edge: .bottom)
                 .accessibilityLabel(l10n.tr("notes.new.a11y"))
             }
             .padding(.horizontal, 8)
@@ -880,10 +903,10 @@ private struct NoteDetail: View {
                 Spacer(minLength: 8)
                 if !note.hasImage {
                     Button(action: edit) { Image(systemName: "pencil") }
-                        .help(l10n.tr("notes.detail.edit_help")).accessibilityLabel(l10n.tr("notes.detail.edit_help"))
+                        .inWindowHint(l10n.tr("notes.detail.edit_help"), edge: .bottom).accessibilityLabel(l10n.tr("notes.detail.edit_help"))
                 }
                 Button(action: remove) { Image(systemName: "trash") }
-                    .help(l10n.tr("notes.detail.delete_help")).accessibilityLabel(l10n.tr("notes.detail.delete_help"))
+                    .inWindowHint(l10n.tr("notes.detail.delete_help"), edge: .bottom).accessibilityLabel(l10n.tr("notes.detail.delete_help"))
             }
             .buttonStyle(.borderless)
             .font(.system(size: 13, weight: .medium))
@@ -911,7 +934,7 @@ private struct NoteDetail: View {
                                     }
                                     .buttonStyle(.bordered)
                                     .controlSize(.small)
-                                    .help(captionActionTitle)
+                                    .inWindowHint(captionActionTitle)
                                     .accessibilityLabel(captionActionTitle)
                                     if !hasCaption {
                                         Spacer(minLength: 0)
@@ -946,7 +969,7 @@ private struct NoteDetail: View {
                 }
                 .buttonStyle(.borderless).foregroundStyle(.secondary)
                 .accessibilityLabel(l10n.tr("notes.detail.reveal_finder"))
-                .help(l10n.tr("notes.detail.reveal_finder"))
+                .inWindowHint(l10n.tr("notes.detail.reveal_finder"))
                 Spacer()
                 if note.hasImage, let attach = shelf.onAttachToT3 {
                     Button(action: attach) {
@@ -956,7 +979,7 @@ private struct NoteDetail: View {
                         }
                     }
                     .accessibilityLabel(l10n.tr("notes.detail.to_t3"))
-                    .help(l10n.tr("notes.detail.to_t3_hint"))
+                    .inWindowHint(l10n.tr("notes.detail.to_t3_hint"))
                     .accessibilityHint(l10n.tr("notes.detail.to_t3_hint"))
                     .fixedSize()
                     .disabled(image == nil)
@@ -971,7 +994,7 @@ private struct NoteDetail: View {
                           systemImage: done ? "checkmark" : "doc.on.doc")
                         .padding(.horizontal, 8)
                 }
-                .buttonStyle(.borderedProminent).tint(.uiAccent).controlSize(.large)
+                .prominentAccentButton().controlSize(.large)
                 .fixedSize()
             }
         }
@@ -1000,7 +1023,7 @@ private struct NoteEditor: View {
             TextEditor(text: $draft.caption).focused($focused)
                 .scrollContentBackground(.hidden).padding(10).frame(height: 140)
                 .background(SettingsTheme.card, in: RoundedRectangle(cornerRadius: 12))
-            if let error { Text(error).foregroundStyle(.red) }
+            if let error { SettingsFieldError(error) }
             HStack {
                 Spacer()
                 Button(l10n.tr("notes.editor.cancel")) { dismiss() }.keyboardShortcut(.cancelAction)
@@ -1011,7 +1034,7 @@ private struct NoteEditor: View {
                     }
                 }
                 .keyboardShortcut(.defaultAction)
-                .buttonStyle(.borderedProminent).tint(.uiAccent)
+                .prominentAccentButton()
             }
         }
         .padding(22).frame(width: 430).background(SettingsTheme.canvas)

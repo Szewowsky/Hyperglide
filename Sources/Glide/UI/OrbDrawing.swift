@@ -322,7 +322,7 @@ struct OrbDrawing {
         default:
             let disc = Path(ellipseIn: CGRect(x: -r, y: -r, width: 2 * r, height: 2 * r))
             plate.stroke(disc, with: .color(edge), lineWidth: line)
-            plate.fill(disc, with: .color(Color(HexColor(sign == .question ? 0xffb224 : 0xf2f4f8))))
+            plate.fill(disc, with: .color(sign == .question ? Color.uiNotice : Color(HexColor(0xf2f4f8))))
         }
         if !keepsPlate { ink = ink.mixed(with: HexColor(0xffffff), by: inside); iconSize *= 1 + 0.12 * inside }
 

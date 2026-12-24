@@ -50,7 +50,7 @@ struct CommandBarComposerToolbar: View {
                 }
                 .buttonStyle(CommandBarPressStyle())
                 .accessibilityLabel(l10n.tr("bar.composer.notes_a11y"))
-                .help(l10n.tr("menu.notes"))
+                .inWindowHint(l10n.tr("menu.notes"))
             }
             if hybrid {
                 CommandBarDisc(symbol: listening ? "stop.fill" : "mic", size: 34,
@@ -76,7 +76,7 @@ struct CommandBarComposerToolbar: View {
                     }
                 }
                 .buttonStyle(CommandBarPressStyle())
-                .help(l10n.format("bar.composer.talk_help_simple", model.pauseText))
+                .inWindowHint(l10n.format("bar.composer.talk_help_simple", model.pauseText))
                 .accessibilityLabel(l10n.tr("bar.hybrid.disc.start_a11y"))
             }
             if !hybrid || (model.showsComposerToolbar && model.canSend) {
@@ -132,7 +132,7 @@ struct CommandBarDisc: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(CommandBarPressStyle())
-        .help(hint)
+        .inWindowHint(hint)
         .accessibilityLabel(title)
     }
 
@@ -183,8 +183,9 @@ struct CommandBarSettingsButton: View {
                 .contentShape(Circle())
         }
         .buttonStyle(CommandBarPressStyle())
-        .help(l10n.tr("bar.toolbar.settings_help"))
+        .inWindowHint(l10n.tr("bar.toolbar.settings_help"))
         .accessibilityLabel(l10n.tr("menu.settings"))
+        .accessibilityHint(l10n.tr("bar.toolbar.settings_help"))
     }
 }
 
@@ -213,8 +214,9 @@ struct CommandBarNewThreadButton: View {
             .buttonStyle(CommandBarPressStyle())
             .disabled(disabled)
         }
-        .help(l10n.tr(disabled ? "bar.toolbar.new_thread_busy_help" : "bar.toolbar.new_thread_help"))
+        .inWindowHint(l10n.tr(disabled ? "bar.toolbar.new_thread_busy_help" : "bar.toolbar.new_thread_help"))
         .accessibilityLabel(l10n.tr("bar.toolbar.new_thread_a11y"))
+        .accessibilityHint(l10n.tr(disabled ? "bar.toolbar.new_thread_busy_help" : "bar.toolbar.new_thread_help"))
     }
 }
 
@@ -333,7 +335,7 @@ struct CommandBarModelPill: View {
             .accessibilityHint(l10n.tr("bar.composer.model_hint"))
             .accessibilityIdentifier("command-bar-model")
         }
-        .help(choice.detail)
+        .inWindowHint(choice.detail)
     }
 }
 
@@ -361,7 +363,7 @@ struct CommandBarEffortPill: View {
             .accessibilityValue(ReasoningEffortLevel.label(level))
             .accessibilityHint(l10n.tr("bar.composer.effort_hint"))
         }
-        .help(l10n.format("bar.composer.effort_help", ReasoningEffortLevel.label(level), ReasoningEffortLevel.detail(level)))
+        .inWindowHint(l10n.format("bar.composer.effort_help", ReasoningEffortLevel.label(level), ReasoningEffortLevel.detail(level)))
     }
 }
 
@@ -388,7 +390,7 @@ struct CommandBarSendButton: View {
             .disabled(!enabled)
             .animation(.easeOut(duration: 0.12), value: enabled)
         }
-        .help(l10n.tr("bar.toolbar.send_help"))
+        .inWindowHint(l10n.tr("bar.toolbar.send_help"))
         .accessibilityLabel(l10n.tr("bar.composer.send_a11y"))
         .accessibilityHint(l10n.tr("bar.composer.send_hint"))
     }

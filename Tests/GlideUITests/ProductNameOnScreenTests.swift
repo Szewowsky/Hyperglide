@@ -184,12 +184,12 @@ final class ProductNameOnScreenTests: XCTestCase {
         let welcome = OnboardingWindowController(settings: settings, claudeStatus: { ClaudeStatus() },
                                                  permissions: NamePermissions(), hotKeyName: "⌥Space")
         let window = try XCTUnwrap(Mirror(reflecting: welcome).children.first { $0.label == "window" }?.value as? NSWindow)
-        XCTAssertEqual(window.title, "Welcome to Hyperglide")
+        XCTAssertEqual(window.title, "Hyperglide setup")
         window.contentView?.layoutSubtreeIfNeeded()
         _ = AccessibleTexts.all(in: window)
         try await Task.sleep(for: .milliseconds(80))
         let texts = AccessibleTexts.all(in: window)
-        XCTAssertTrue(texts.contains { $0.contains("access") || $0.contains("Welcome to Hyperglide") }, "\(texts)")
+        XCTAssertTrue(texts.contains { $0.contains("Hyperglide setup") }, "\(texts)")
         XCTAssertGreaterThan(texts.count, 10, "\(texts)")
         assertNoOldName(texts, "Welcome")
     }
@@ -321,7 +321,8 @@ final class ProductNameOnScreenTests: XCTestCase {
         XCTAssertEqual(value("CFBundleName"), "$APP_NAME")
         XCTAssertEqual(value("CFBundleDisplayName"), "$APP_NAME")
         XCTAssertEqual(value("CFBundleExecutable"), "$EXECUTABLE_NAME")
-        for key in ["NSMicrophoneUsageDescription", "NSAudioCaptureUsageDescription", "NSSpeechRecognitionUsageDescription"] {
+        for key in ["NSMicrophoneUsageDescription", "NSAudioCaptureUsageDescription", "NSSpeechRecognitionUsageDescription",
+                    "NSAppleEventsUsageDescription"] {
             let purpose = try XCTUnwrap(value(key), key)
             XCTAssertTrue(purpose.contains("Hyperglide"), purpose)
             assertNoOldName([purpose], key)

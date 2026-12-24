@@ -61,6 +61,7 @@ struct OrbStage: View {
     }
 
     @ObservedObject var model: OrbStageModel
+    var hintHost: InWindowHintHost? = nil
     @ObservedObject private var l10n = AppLocalization.shared
 
     var body: some View {
@@ -91,6 +92,7 @@ struct OrbStage: View {
         .animation(model.reduceMotion ? .easeOut(duration: 0.12) : .spring(response: 0.28, dampingFraction: 0.8), value: model.showsStop)
         .animation(.easeOut(duration: 0.12), value: model.showsOpener)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .inWindowHintHost(host: hintHost)
         .environment(\.look, model.style)
     }
 
@@ -128,8 +130,11 @@ private struct Stretched: ViewModifier {
 }
 
 extension View {
-    /// Instead of `help`: a tooltip is a window of the system, which a recording would show although the orb is left out.
-    func orbHint(_ text: String) -> some View { accessibilityHint(text) }
+    /// Instead of `help`: draws a small tooltip inside the same window and keeps the VoiceOver hint,
+    /// so no separate system tooltip window can leak onto recordings.
+    func orbHint(_ text: String, edge: InWindowHintEdge = .top) -> some View {
+        inWindowHint(text, edge: edge).accessibilityHint(text)
+    }
 }
 
 /// The dark, nearly solid material of everything around the orb: readable on any wallpaper, without live blur.

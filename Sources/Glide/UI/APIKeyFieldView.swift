@@ -267,7 +267,7 @@ struct APIKeyFieldView: View {
         ForEach(Array(display.actions.enumerated()), id: \.offset) { _, action in
             Group {
                 if action == .allowAddress || action == .tryAgain {
-                    Button(action.title) { perform(action) }.buttonStyle(.borderedProminent).tint(Color.uiAccent)
+                    Button(action.title) { perform(action) }.prominentAccentButton()
                 } else {
                     Button(action.title) { perform(action) }.buttonStyle(.bordered)
                 }

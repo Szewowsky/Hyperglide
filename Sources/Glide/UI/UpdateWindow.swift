@@ -176,6 +176,7 @@ struct UpdateWindowView: View {
         .clipShape(shape)
         .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { model.onHeight($0) }
         .frame(maxHeight: .infinity, alignment: .top)
+        .inWindowHintHost()
         .environment(\.colorScheme, .dark)
         .onChange(of: focus) { model.isFocusElsewhere = focus != nil && focus != .primary }
         .accessibilityElement(children: .contain)
@@ -392,6 +393,7 @@ private struct UpdateCloseButton: View {
         .buttonStyle(CommandBarIconButtonStyle(diameter: 26, hovered: hovered))
         .onHover { hovered = $0 }
         .frame(maxHeight: .infinity, alignment: .top)
-        .accessibilityLabel(title) // no `help`: a recording would show it (`orbHint`)
+        .inWindowHint(title, edge: .bottom)
+        .accessibilityLabel(title)
     }
 }

@@ -319,6 +319,10 @@ final class UtteranceRecorder: @unchecked Sendable {
     var utteranceSeconds: Double {
         lock.withLock { Double(ring.totalWritten - utteranceStart) / Double(Self.sampleRate) }
     }
+    /// Whether any voiced window was recorded in the current utterance.
+    var hasDetectedVoice: Bool {
+        lock.withLock { firstVoice != nil }
+    }
 
     /// Wipes the audio from memory. Buffers still under way for the erased recording are dropped.
     func erase() {

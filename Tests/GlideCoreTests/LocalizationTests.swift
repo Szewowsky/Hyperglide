@@ -114,6 +114,7 @@ final class LocalizationTests: XCTestCase {
             "NSMicrophoneUsageDescription",
             "NSAudioCaptureUsageDescription",
             "NSSpeechRecognitionUsageDescription",
+            "NSAppleEventsUsageDescription",
         ]
         var tables: [String: [String: String]] = [:]
         for lang in ["en", "pl"] {

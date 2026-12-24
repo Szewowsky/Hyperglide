@@ -43,7 +43,6 @@ struct HybridCommandBar: View {
             Text(title)
                 .lineLimit(1)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .help(title)
             CommandBarCopyReply(text: reply.text).id(reply.id)
             CommandBarNewThreadButton(disabled: model.phase.isBusy) { model.onNewConversation() }
             Button {

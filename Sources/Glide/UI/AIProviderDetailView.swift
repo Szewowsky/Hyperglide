@@ -331,8 +331,7 @@ struct AIProviderDetailView: View {
             Button(l10n.tr("provider.detail.save_and_use")) {
                 runSave { center.saveAndActivate() }
             }
-            .buttonStyle(.borderedProminent)
-            .tint(Color.uiAccent)
+            .prominentAccentButton()
             .disabled(!center.canCommitInspectedProvider || !center.hasUnsavedChanges || center.draftCommitIssue != nil)
         } else {
             Button(l10n.tr("provider.detail.save_only")) {
@@ -344,8 +343,7 @@ struct AIProviderDetailView: View {
             Button(l10n.tr("onboarding.ai.use_model")) {
                 runSave { center.saveAndActivate() }
             }
-            .buttonStyle(.borderedProminent)
-            .tint(Color.uiAccent)
+            .prominentAccentButton()
             .disabled(!center.canActivateInspectedProvider || center.draftCommitIssue(activating: true) != nil)
         }
     }

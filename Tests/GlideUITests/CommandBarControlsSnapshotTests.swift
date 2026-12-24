@@ -343,7 +343,6 @@ extension CommandBarComposerSnapshotTests {
                     hotKeyName: "⌥Space", keys: keys, codexStatusProvider: { nil },
                     codexAccount: { CodexAccountMark(revision: 0, signedIn: false) },
                     makeProviderState: providerState)
-                onboarding.pagerForTesting.skip()
                 let window = onboarding.windowForTesting
                 window.alphaValue = 0
                 window.ignoresMouseEvents = true
@@ -351,24 +350,40 @@ extension CommandBarComposerSnapshotTests {
                     window.close()
                     withExtendedLifetime(onboarding) {}
                 }
-                XCTAssertEqual(window.frame.width, 560, accuracy: 1, code)
-                window.contentView?.layoutSubtreeIfNeeded()
-                await waitForBar("\(code): onboarding renders header and start button") {
-                    let texts = AccessibleTexts.all(in: window)
-                    return texts.contains(tr("onboarding.window_title")) && texts.contains(tr("onboarding.footer.start"))
-                }
-                let onboardingTexts = AccessibleTexts.all(in: window)
-                for retired in Self.retiredModeCopy {
-                    XCTAssertFalse(onboardingTexts.contains { $0.contains(retired) },
-                                   "\(code)-onboarding: unexpected retired mode text '\(retired)'")
-                }
-                let ready = await assertBarSettled("\(code)-onboarding", in: window, [
-                    inside("title", tr("onboarding.window_title"), window),
-                    inside("step 2", tr("onboarding.step2.title"), window),
-                    inside("step 3", tr("onboarding.step3.title"), window),
-                ] + noRetiredMode)
-                if ready {
-                    try exportSnapshotPreview("bar-controls-\(code)-onboarding", to: previews) { window.uiDebugSnapshot(to: $0) }
+                let stepExpectations: [(OnboardingPage, String, String)] = [
+                    (.climate, tr("onboarding.look.climate.title"), tr("onboarding.skip_setup")),
+                    (.presence, tr("onboarding.look.presence.title"), tr("onboarding.presence.orb.detail")),
+                    (.ai, tr("onboarding.ai.step.title"), tr("onboarding.ai.skip")),
+                    (.screen, tr("onboarding.screen.title"), tr("onboarding.permission.with")),
+                    (.clicking, tr("onboarding.clicking.title"), tr("onboarding.permission.with")),
+                    (.microphone, tr("onboarding.microphone.title"), tr("onboarding.voice.choice.local.title")),
+                    (.trial, tr("onboarding.trial.title.type"), tr("onboarding.trial.send")),
+                ]
+                XCTAssertEqual(stepExpectations.count, OnboardingPage.allCases.count, code)
+                for (step, heading, marker) in stepExpectations {
+                    onboarding.pagerForTesting.go(to: step)
+                    XCTAssertEqual(window.frame.width, 560, accuracy: 1, "\(code)-\(step)")
+                    window.contentView?.layoutSubtreeIfNeeded()
+                    let counter = L10n.format("onboarding.look.step", language: language, String(step.stepNumber), String(OnboardingPage.allCases.count))
+                    await waitForBar("\(code)-\(step): onboarding renders heading and core control") {
+                        let texts = AccessibleTexts.all(in: window)
+                        return texts.contains(counter)
+                            && texts.contains(heading)
+                            && texts.contains { $0.contains(marker) }
+                    }
+                    let onboardingTexts = AccessibleTexts.all(in: window)
+                    for retired in Self.retiredModeCopy {
+                        XCTAssertFalse(onboardingTexts.contains { $0.contains(retired) },
+                                       "\(code)-\(step)-onboarding: unexpected retired mode text '\(retired)'")
+                    }
+                    let ready = await assertBarSettled("\(code)-\(step)-onboarding", in: window, [
+                        inside("counter", counter, window),
+                        inside("heading", heading, window),
+                    ] + noRetiredMode)
+                    XCTAssertTrue(ready, "\(code)-\(step)-onboarding")
+                    if step == .trial && ready {
+                        try exportSnapshotPreview("bar-controls-\(code)-onboarding", to: previews) { window.uiDebugSnapshot(to: $0) }
+                    }
                 }
                 XCTAssertFalse(settings.hasCompletedOnboarding, "\(code): reading onboarding changes nothing")
             }

@@ -679,7 +679,6 @@ private struct OrbModelList: View {
         .buttonStyle(OrbCardPress())
         .disabled(checking)
         .modifier(OrbCardSurface(marked: cursor == .model(choice.id)))
-        .orbHint(name)
         .accessibilityLabel(name)
         .accessibilityValue(note ?? "")
         .accessibilityAddTraits(current ? .isSelected : [])

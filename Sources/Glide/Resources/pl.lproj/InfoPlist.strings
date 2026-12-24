@@ -1,3 +1,4 @@
-"NSMicrophoneUsageDescription" = "Hyperglide słucha Twoich poleceń głosowych, gdy włączysz mikrofon.";
+"NSMicrophoneUsageDescription" = "Hyperglide używa mikrofonu, gdy do niego mówisz. Mowę zamienia na tekst model na tym Macu albo Apple, zależnie od Twojego wyboru.";
 "NSAudioCaptureUsageDescription" = "Gdy przytrzymasz skrót klipu Astry, Hyperglide przechwytuje do 10 sekund dźwięku z Maca wraz z klatkami ekranu do analizy przez OpenAI.";
-"NSSpeechRecognitionUsageDescription" = "Hyperglide zamienia Twoją mowę na tekst na tym Macu.";
+"NSSpeechRecognitionUsageDescription" = "Apple zamienia Twoją mowę na tekst. Dźwięk może trafić na serwery Apple. Hyperglide używa tego tylko za Twoją zgodą.";
+"NSAppleEventsUsageDescription" = "Zanim Hyperglide usunie pliki na Twoje polecenie, pyta Findera, które są zaznaczone, żeby pokazać Ci pełną listę.";

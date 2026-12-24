@@ -124,6 +124,7 @@ public struct AppearanceStyle: Codable, Equatable, Sendable {
 /// on the crossbar.
 public struct PaletteColors: Equatable, Sendable {
     public var light, soft, main, deep, violet, dark, spark: HexColor
+    private var isCustom = false
 
     public init(light: HexColor, soft: HexColor, main: HexColor, deep: HexColor, violet: HexColor, dark: HexColor, spark: HexColor) {
         self.light = light; self.soft = soft; self.main = main; self.deep = deep
@@ -147,12 +148,16 @@ public struct PaletteColors: Equatable, Sendable {
                   main: lightness > 0.45 && lightness < 0.8 ? color : stop(0.62, 0.2, 0),
                   deep: stop(0.43, 0.18, 4), violet: stop(0.52, 0.21, 14), dark: stop(0.47, 0.22, 24),
                   spark: HexColor(lightness: 0.98, chroma: 0.02, hue: hue - 20))
+        isCustom = true
     }
 
     /// For buttons, switches and selections: the main color, darkened where white text on it would be hard to read.
     public var accent: HexColor { main.oklch.lightness > 0.6 ? main.mixed(with: deep, by: 0.45) : main }
 
     /// `accent` moved toward the light or dark end of the palette until it can be read on a dark or a light window.
+    /// Factory palettes darken toward `deep` to reach 4.5:1 for white ink when the OKLab shift is at most 0.05
+    /// (never dropping below the dark-mode luminance floor of 0.17); otherwise they keep the dark ink.
+    /// Custom colors skip this extra adjustment and rely on pure black or white ink (`ink(on:)`).
     public func accent(dark: Bool) -> HexColor {
         let ends: [HexColor] = dark ? [soft, light, HexColor(0xffffff)] : [deep, self.dark, HexColor(0x000000)]
         func reads(_ color: HexColor) -> Bool { dark ? color.luminance >= 0.17 : color.luminance <= 0.24 }
@@ -160,11 +165,41 @@ public struct PaletteColors: Equatable, Sendable {
         for end in ends {
             for _ in 0..<5 where !reads(color) { color = color.mixed(with: end, by: 0.3) }
         }
+        guard !isCustom else { return color }
+        let white = HexColor(0xffffff), darkInk = HexColor(0x101318)
+        if Self.contrast(color, white) >= 4.5 { return color }
+        for step in 1...200 {
+            let candidate = color.mixed(with: deep, by: Double(step) * 0.005)
+            if dark && candidate.luminance < 0.17 { break }
+            if color.distance(to: candidate) > 0.05 { break }
+            if Self.contrast(candidate, white) >= 4.5 { return candidate }
+        }
+        if Self.contrast(color, darkInk) >= 4.5 { return color }
+        for step in 1...200 {
+            let candidate = color.mixed(with: soft, by: Double(step) * 0.005)
+            if Self.contrast(candidate, darkInk) >= 4.5 { return candidate }
+        }
         return color
     }
 
-    /// Text and icons on a surface filled with `color`: white, or near-black where white is hard to read.
-    public static func ink(on color: HexColor) -> HexColor { color.luminance > 0.3 ? HexColor(0x101318) : HexColor(0xffffff) }
+    /// WCAG contrast ratio between two sRGB colors.
+    public static func contrast(_ first: HexColor, _ second: HexColor) -> Double {
+        let (l1, l2) = (first.luminance, second.luminance)
+        return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
+    }
+
+    /// Text and icons on a surface filled with `color` using this palette's ink rule:
+    /// white or pure black for custom colors, white or near-black (`#101318`) for factory palettes.
+    public func ink(on color: HexColor) -> HexColor {
+        Self.ink(on: color, custom: isCustom)
+    }
+
+    /// Text and icons on a surface filled with `color`: white or near-black (`#101318`) for factory palettes,
+    /// or white or pure black (`#000000`) when `custom` is true, whichever has higher WCAG contrast.
+    public static func ink(on color: HexColor, custom: Bool = false) -> HexColor {
+        let white = HexColor(0xffffff), dark = HexColor(custom ? 0x000000 : 0x101318)
+        return contrast(color, dark) > contrast(color, white) ? dark : white
+    }
 }
 
 /// An sRGB color with components from 0 to 1.

@@ -9,8 +9,22 @@ import os
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let log = Logger(subsystem: "app.hyperglide", category: "app")
     private let settings = AppSettings.shared
+    private let launchPersistence: SettingsPersistenceLaunch?
+    private let saveStatus = SettingsSaveStatus()
+    private var saveMonitor: SettingsSaveMonitor?
+    private lazy var quitCoordinator = QuitConfirmationCoordinator(
+        shouldAsk: { [weak self] in self?.saveStatus.blocksUserQuit ?? false }
+    )
+
+    init(launchPersistence: SettingsPersistenceLaunch? = nil) {
+        self.launchPersistence = launchPersistence ?? SettingsPersistenceLaunch.takePendingLive()
+        super.init()
+    }
 
     private var permissions: PermissionsManager!
+    private var permissionCard: PermissionCardController!
+    private let screenRelaunchState = ScreenPermissionRelaunchState()
+    private var missingPermissionCoordinator: MissingPermissionCoordinator!
     private var perception: PerceptionEngine!
     private var overlay: OverlayController!
     private var executor: ActionExecutor!
@@ -40,7 +54,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var commandTargets: CommandTargetTracker!
     /// Stop, cancellation and Apple Speech consent (R6) where the settings, the bar, the local router and the microphone meet.
     private var speechAndStopCoordinator: SpeechAndStopCoordinator!
-    private lazy var notes = NoteShelf(settings: settings, screenCapture: perception.capture)
+    /// Single shortcut/voice entry gate for Step 7 (Trial); outside this gate, bar push-to-talk is untouched.
+    private lazy var trialGate = TrialShortcutGate(
+        onBarPress: { [weak self] in self?.hotKeyPressed() },
+        onBarRelease: { [weak self] in self?.hotKeyReleased() },
+        onCancelBarCaptureAndResetPTT: { [weak self] in
+            guard let self else { return }
+            self.speaker?.stop()
+            self.dropVoice()
+            self.handlePTTEffects(self.ptt.resetAll())
+        }
+    )
+    /// Single source of truth for whether any Hyperglide microphone (bar or setup trial) is live.
+    private let microphoneIndicator = ActiveMicrophoneIndicator()
+    private lazy var notes = NoteShelf(settings: settings, screenCapture: perception.capture, permissions: permissions)
     private let studio = GlideStudioMode.shared
     private let cue = ZergCue()
     /// Made on first use or once the launch is over: listing the audio devices alone takes about 100 ms.
@@ -52,6 +79,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         shortcuts: shortcuts,
         loginItem: loginItem,
         updates: updates?.model,
+        saveStatus: saveStatus,
+        screenRelaunchState: screenRelaunchState,
+        onOpenPermissionCard: { [weak self] kind in self?.missingPermissionCoordinator?.openSettingsWithCard(kind) },
+        onRelaunchForScreenPermission: { [weak self] in
+            self?.missingPermissionCoordinator?.relaunchAppPreservingBarDraft()
+        },
         onLicenses: { [weak self] in self?.showLicenses() })
     /// nil in a copy that wasn't started from an app bundle, and in the debug modes: those never ask GitHub.
     private var updates: UpdateCoordinator?
@@ -109,6 +142,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let arguments = CommandLine.arguments
+        if let launchPersistence {
+            let domain = launchPersistence.domain
+            let monitor = launchPersistence.makeMonitor(
+                status: saveStatus,
+                isAnotherCopyRunning: { NSRunningApplication.runningApplications(withBundleIdentifier: domain).count > 1 }
+            )
+            saveMonitor = monitor
+            settings.privacyMarkerHandler = monitor
+        }
+        UIQuitAction.handler = { [weak self] in self?.quitCoordinator.requestUserQuit() }
         AppearanceStore.shared.follow(settings)
         Self.loadAppNotes()
         // Before anything can edit an address.
@@ -146,9 +189,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if arguments.contains("--panel-snapshot") { apiKeys.usesKeychain = false }
 
         permissions = PermissionsManager()
-        perception = PerceptionEngine(settings: settings)
+        permissionCard = PermissionCardController(permissions: permissions)
+        perception = PerceptionEngine(settings: settings, permissions: permissions)
         overlay = OverlayController()
-        executor = ActionExecutor(resolver: perception, overlay: overlay, settings: settings)
+        executor = ActionExecutor(resolver: perception, overlay: overlay, settings: settings,
+                                  consentEnvironment: .live(permissions: permissions))
 
         // Debug modes that run the agent without the panel (so they never read other providers' keys).
         if arguments.contains("--dry-run") {
@@ -243,6 +288,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         agent.effectiveEffort = { settings.selectedEffort }
 
         perception.start()
+        CaptureMenuVisibility.shared.start()
 
         if arguments.contains("--dump-screen") {
             dumpScreenAndExit()
@@ -259,10 +305,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         panel.delegate = self
         panel.setModel(settings.barModelID)
+        let pendingDraftStore = PendingBarDraftStore.defaultStore()
+        _ = Self.restorePendingBarDraft(from: pendingDraftStore, into: panel)
+        missingPermissionCoordinator = MissingPermissionCoordinator(
+            permissions: permissions,
+            reminders: PermissionReminderPolicy(settings: settings),
+            panel: panel,
+            card: permissionCard,
+            screenRelaunchState: screenRelaunchState,
+            draftStore: pendingDraftStore,
+            onBeforeRelaunch: { [weak self] in self?.prepareForRelaunch() }
+        )
+        panel.onMissingPermission = { [weak self] requirement, instruction in
+            self?.missingPermissionCoordinator.handle(requirement, instruction: instruction)
+        }
+        panel.onPermissionPrimaryAction = { [weak self] notice in
+            self?.missingPermissionCoordinator.performPrimaryAction(for: notice)
+        }
+        panel.onPermissionSecondaryAction = { [weak self] notice in
+            self?.missingPermissionCoordinator.performSecondaryAction(for: notice)
+        }
+        panel.onPermissionNotNow = { [weak self] requirement in
+            self?.missingPermissionCoordinator.notNow(for: requirement)
+        }
 
         agent.onPhaseChange = { [weak self] phase in self?.agentPhaseChanged(phase) }
         uiFanout.onTaskStarted = { [weak self] in self?.taskStarted() }
         uiFanout.onNeedsAISetup = { [weak self] instruction in self?.handleAISetupRequired(for: instruction) }
+        uiFanout.onMissingPermission = { [weak self] requirement, instruction in
+            self?.missingPermissionCoordinator.handle(requirement, instruction: instruction)
+        }
         uiFanout.guardRetry { [weak self] in self?.agent.mayRepeatWhatIsShown() ?? false }
         lastSeenConnection = settings.agentSettings(keys: apiKeys).connection
         uiFanout.onConnectionChanged = { [weak self] in
@@ -279,7 +351,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setUpShortcuts()
         observeSettings()
 
-        awayObserver = AwayObserver { [weak self] in self?.resetVoiceWhenAway() }
+        awayObserver = Self.makeAwayObserver(
+            onResetVoice: { [weak self] in self?.resetVoiceWhenAway() },
+            permissionCard: permissionCard
+        )
 
         loginItem = LoginItemController(service: SystemLoginItemService())
 
@@ -290,21 +365,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             hotKeyName: settings.hotKey.displayName,
             onShowNotes: panel.model.onOpenNotes,
             onShowPanel: { [weak self] in self?.showPanel() },
-            onStopTask: { [weak self] in self?.panel.stopFromOutside() },
+            onStopTask: { [weak self] in self?.stopFromStatusMenu() },
             onNewConversation: { [weak self] in self?.newConversation() },
             onSettings: { [weak self] in self?.settingsWindow.show() },
-            onSetup: { [weak self] in self?.showOnboarding() },
+            onSetup: { [weak self] in self?.showOnboardingFromMenu() },
             onLicenses: openLicenses,
-            onQuit: { NSApp.terminate(nil) },
+            onQuit: { [weak self] in self?.quitCoordinator.requestUserQuit() },
             studioMode: .shared,
             loginItem: loginItem,
             onLoginItemNeedsAttention: { [weak self] in self?.openLoginItemSettings() },
-            onShowUpdate: { [weak self] in self?.updates?.showWindow() }
+            onShowUpdate: { [weak self] in self?.updates?.showWindow() },
+            saveStatus: saveStatus
         )
-        // Stop Task also ends a local command (or its question) running without a task, or withdraws the Apple Speech card.
+        // Stop Task also ends a local command (or its question), an Apple Speech card, or a Step 7 trial microphone.
         statusItem.hasOtherStoppableWork = { [weak self] in
             guard let self else { return false }
-            return self.speechAndStopCoordinator?.hasOtherStoppableWork ?? false || self.panel.model.clipStatus != nil
+            return (self.speechAndStopCoordinator?.hasOtherStoppableWork ?? false)
+                || self.panel.model.clipStatus != nil
+                || (self.onboarding?.isTrialVoiceActive ?? false)
         }
 
         Task { [weak self] in
@@ -313,9 +391,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             _ = self?.settingsWindow
         }
 
-        panel.model.$isListening.removeDuplicates().sink { [weak self] listening in self?.statusItem.setListening(listening) }
+        microphoneIndicator.observeBar(panel.model.$isListening.eraseToAnyPublisher())
+        microphoneIndicator.$isListening
+            .removeDuplicates()
+            .sink { [weak self] listening in self?.statusItem.setListening(listening) }
             .store(in: &cancellables)
-        orb = OrbController(bar: panel, settings: settings,
+        orb = OrbController(bar: panel, settings: settings, defaults: TrackedSettingsDefaults.live,
                             toggleBar: { [weak self] in self?.togglePanel() },
                             openAppearance: { [weak self] in
                                 self?.settingsWindow.selectSection(.appearance)
@@ -324,26 +405,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         startUpdates()
 
-        let missingRequiredPermissions = PermissionKind.allCases.contains {
-            $0.isRequired && permissions.state($0) != .granted
-        }
-        let needsSetup = settings.needsSetup(missingRequiredPermissions: missingRequiredPermissions)
-        if !needsSetup { orb.start() } // Else once setup is finished (`showOnboarding`).
+        // The orb works in every onboarding and permission state (Preview 9, section A).
+        orb.start()
         // Whatever opens below, also nothing when the app starts with the Mac: the first command finds the account read.
         codexStartupCheck = CodexStartupCheck(settings: settings, keys: apiKeys, gate: startGate,
                                               onProblem: { [weak self] in self?.showCodexAccountHint($0) })
         codexStartupCheck?.checkIfNeeded()
-        switch AppLaunchContext.initialPresentation(
-            needsSetup: needsSetup,
-            launchedAsLoginItem: AppLaunchContext.isLaunchedAsLoginItem()
-        ) {
-        case .none:
-            break
-        case .onboarding:
-            showOnboarding()
-        case .panel:
-            showPanel()
-        }
+        _ = Self.performInitialLaunch(
+            settings: settings,
+            currentVersion: Brand.launchVersionStamp(),
+            appleEvent: NSAppleEventManager.shared().currentAppleEvent,
+            openWizard: { self.showOnboarding(startingAt: $0) },
+            showBarWithoutFocus: { self.showPanelWithoutFocus() }
+        )
 
         // Spawn the Claude Code process now so the first instruction doesn't pay its startup cost
         // (or as soon as the background lookup finds the binary). Status checks run afterward so
@@ -353,13 +427,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Task { await refreshClaudeStatus() }
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // External requests (logout, shutdown, another app, relaunch after consent, updater) never prompt.
+        // User quit from the Hyperglide menu and ⌘Q go through `quitCoordinator`.
+        QuitConfirmationCoordinator.externalTerminationReply
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        TrackedSettingsDefaults.live.setWriteHandler(nil)
+        saveMonitor?.stop()
+        UIQuitAction.handler = nil
         codexStartupCheck?.stop()
         awayObserver?.stop()
         awayObserver = nil
         localCommands?.cancel()
+        if let permissions, let panel {
+            Self.savePendingBarDraftOnTerminateIfNeeded(
+                screenRelaunchState: screenRelaunchState,
+                permissions: permissions,
+                draftText: panel.model.input,
+                store: PendingBarDraftStore.defaultStore()
+            )
+        }
+        permissionCard?.close()
         FieldPaste.restorePendingClipboards()
         cue.stop()
+        trialGate.resetAll()
         handlePTTEffects(ptt.resetAll())
         cancelAstraClip(reset: true)
         voiceGate.claim()
@@ -375,8 +468,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        showPanel()
+        Self.performReopen(
+            settings: settings,
+            openWizard: { self.showOnboardingFromMenu() },
+            showBar: { self.showPanel() }
+        )
         return true
+    }
+
+    /// Executes the Preview 9 first-launch policy from the Apple Event through `OnboardingLaunchPolicy` to UI actions.
+    @discardableResult
+    static func performInitialLaunch(
+        settings: AppSettings,
+        currentVersion: String,
+        appleEvent: NSAppleEventDescriptor?,
+        openWizard: (OnboardingPage) -> Void,
+        showBarWithoutFocus: () -> Void
+    ) -> OnboardingLaunchPolicy.Resolution {
+        let launch = OnboardingLaunchPolicy.resolve(
+            isOnboardingFinished: settings.isOnboardingFinished,
+            savedStep: settings.onboardingStep,
+            isLegacyIncomplete: settings.onboardingUpdatedIncomplete,
+            lastLaunchedVersion: settings.lastLaunchedAppVersion,
+            currentVersion: currentVersion,
+            hasExistingProfile: settings.hasExistingProfileAtInit,
+            launchedAsLoginItem: AppLaunchContext.isLaunchedAsLoginItem(event: appleEvent)
+        )
+        settings.recordLaunchedVersion(
+            currentVersion,
+            markUpdatedIncomplete: launch.profile == .updatedIncomplete
+        )
+        switch launch.action {
+        case .openNothing:
+            break
+        case .openWizard(let step):
+            openWizard(step)
+        case .showBarWithoutFocus:
+            showBarWithoutFocus()
+        }
+        return launch
+    }
+
+    /// Reopening the running app (e.g. clicking it in Finder) resumes unfinished onboarding on its saved step,
+    /// and opens the bar once onboarding is finished or skipped.
+    static func performReopen(
+        settings: AppSettings,
+        openWizard: () -> Void,
+        showBar: () -> Void
+    ) {
+        if !settings.isOnboardingFinished {
+            openWizard()
+        } else {
+            showBar()
+        }
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
@@ -413,12 +557,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             otherRecording: { [weak self] in self?.isRecordingElsewhere ?? false },
             clip: { [weak self] in self?.astraClip },
             onboarding: { [weak self] in self?.onboarding },
-            settingsWindow: { [weak self] in self?.settingsWindow })
+            settingsWindow: { [weak self] in self?.settingsWindow },
+            settingsSaveFailed: { [weak self] in self?.saveStatus.blocksUpdate ?? false })
         let updates = UpdateCoordinator(updater: updater, settings: settings, window: window, model: model,
                                         blocker: quiet.blocker(for:))
         updates.onState = { [weak self] state in self?.statusItem.setUpdate(state) }
         updates.hasConversation = { [weak self] in self?.panel.model.messages.isEmpty == false }
         updates.refreshRecording = { [weak self] in await self?.refreshRecording() }
+        updates.hasPendingSettingsSave = { [weak self] in self?.saveMonitor?.hasPendingChanges ?? false }
+        updates.cancelSettingsSaveWait = { [weak self] in self?.saveMonitor?.cancelPendingWait() }
+        updates.waitForSettingsSave = { [weak self] isCancelled in
+            await self?.saveMonitor?.waitForPendingSave(isCancelled: isCancelled) ?? .saved
+        }
         self.updates = updates
         updates.start()
     }
@@ -435,6 +585,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func showPanel() {
         panel.focusInput()
+        codexStartupCheck?.checkIfNeeded()
+        prewarmAgentIfReady()
+        if modelMayStartNow { session.warmUp() }
+        refreshSetupHintIfStale()
+    }
+
+    /// Opens the bar on a manual launch after finished onboarding without stealing keyboard focus.
+    private func showPanelWithoutFocus() {
+        panel.show()
         codexStartupCheck?.checkIfNeeded()
         prewarmAgentIfReady()
         if modelMayStartNow { session.warmUp() }
@@ -495,28 +654,130 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.setLiveTranscript(nil)
     }
 
-    private func showOnboarding() {
+    private func showOnboardingFromMenu() {
+        let target = OnboardingLaunchPolicy.menuAction(for: settings).targetStep
+        showOnboarding(startingAt: target)
+    }
+
+    private func showOnboarding(startingAt page: OnboardingPage? = nil) {
         // Already open, perhaps with a key typed in: never replaced by a fresh one.
         if let onboarding, onboarding.isOpen { return onboarding.show() }
+        let target = page ?? OnboardingLaunchPolicy.menuAction(for: settings).targetStep
         let controller = OnboardingWindowController(
             settings: settings,
+            initialPage: target,
             // A choice about to be made: the path as given, confirmed by `claude auth status` only.
             claudeCheck: { path in await ClaudeCLI.status(override: path, exactPath: true) },
             permissions: permissions,
-            hotKeyName: settings.hotKey.displayName
+            hotKeyName: settings.hotKey.displayName,
+            saveStatus: saveStatus,
+            permissionCard: permissionCard,
+            screenRelaunchState: screenRelaunchState,
+            onRelaunchApp: { [weak self] in
+                guard let self else { return }
+                self.prepareForRelaunch()
+                let draftStore = PendingBarDraftStore.defaultStore()
+                let saved = draftStore?.save(self.panel.model.input) ?? false
+                do {
+                    try self.permissions.relaunchApp()
+                } catch {
+                    if saved { draftStore?.clear() }
+                    throw error
+                }
+            },
+            voiceModel: VoiceModelStore.shared,
+            trialGate: trialGate,
+            onWillBeginTrialVoice: { [weak self] in
+                guard let self, !self.isAstraClipCapturing else { return false }
+                self.speaker.stop()
+                return true
+            }
         )
         controller.onFinish = { [weak self] in
             guard let self else { return }
+            self.microphoneIndicator.observeTrial(nil)
             self.onboarding = nil
             self.orb.start()
-            // Screen Recording may have just been granted: restart capture.
-            self.perception.stop()
-            self.perception.start()
+            if !self.agent.phase.isBusy {
+                // Screen Recording may have just been granted: restart capture when no task is running.
+                self.perception.stop()
+                self.perception.start()
+                self.showPanel()
+            }
             Task { await self.refreshClaudeStatus() }
-            self.showPanel()
+        }
+        controller.onSkipSetup = { [weak self] in
+            guard let self else { return }
+            self.microphoneIndicator.observeTrial(nil)
+            self.onboarding = nil
+            self.orb.start()
+            Task { await self.refreshClaudeStatus() }
         }
         onboarding = controller
-        controller.show()
+        microphoneIndicator.observeTrial(controller.trialMicrophoneListeningPublisher)
+        controller.show(startingAt: target)
+    }
+
+    private func stopFromStatusMenu() {
+        _ = onboarding?.cancelTrialVoiceIfActive()
+        panel.stopFromOutside()
+    }
+
+    /// Closes any active microphone (bar push-to-talk, conversation, or wizard trial) and speech output
+    /// before relaunching the process so the microphone never stays open during shutdown.
+    private func prepareForRelaunch() {
+        speaker?.stop()
+        _ = onboarding?.cancelTrialVoiceIfActive()
+        trialGate.trialDidClose()
+        cancelVoice()
+        speech?.stop()
+    }
+
+    /// Restores a one-shot command bar draft saved before a Screen Recording relaunch.
+    /// Puts the text into the input field only (never submits it) and consumes the file.
+    @discardableResult
+    static func restorePendingBarDraft(
+        from store: PendingBarDraftStore?,
+        into panel: CommandPanelController
+    ) -> String? {
+        guard let restoredDraft = store?.consume() else { return nil }
+        panel.preserveDraftIfEmpty(restoredDraft)
+        return restoredDraft
+    }
+
+    /// Saves the current command bar draft on process termination (e.g. macOS "Quit & Reopen") when
+    /// Screen Recording settings were opened in this session and macOS still reports it ungranted.
+    /// Uses the same secret rejection and 10-minute TTL as `PendingBarDraftStore`.
+    @discardableResult
+    static func savePendingBarDraftOnTerminateIfNeeded(
+        screenRelaunchState: ScreenPermissionRelaunchState,
+        permissions: PermissionsProviding,
+        draftText: String,
+        store: PendingBarDraftStore?
+    ) -> Bool {
+        guard screenRelaunchState.openedSettingsWithoutGrant,
+              !permissions.accessStatus(.screenRecording).isGranted else {
+            return false
+        }
+        guard !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return false
+        }
+        return store?.save(draftText) ?? false
+    }
+
+    /// Builds the app's `AwayObserver` so screen lock, display sleep, and session switch both
+    /// reset voice state and close the floating Permission Card immediately.
+    static func makeAwayObserver(
+        workspaceCenter: NotificationCenter = NSWorkspace.shared.notificationCenter,
+        lockCenter: DistributedNotificationCenter = .default(),
+        lockEvent: Notification.Name = AwayObserver.screenLocked,
+        onResetVoice: @escaping @MainActor () -> Void,
+        permissionCard: PermissionCardController?
+    ) -> AwayObserver {
+        AwayObserver(workspaceCenter: workspaceCenter, lockCenter: lockCenter, lockEvent: lockEvent) { [weak permissionCard] in
+            onResetVoice()
+            permissionCard?.close()
+        }
     }
 
     private func showLicenses() {
@@ -828,9 +1089,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let control = ScreenStudioControl()
         control.onRecordingStatus = { [weak self] in self?.studio.isRecording = $0 }
         localCommands = LocalCommandRouter(settings: settings,
-            confirm: { [weak self] question in
+            confirmAnswer: { [weak self] question, answer in
                 guard let self else { return false }
-                return await self.panel.agentConfirm(question)
+                return await self.panel.agentConfirm(question, answer: answer, prompt: nil, source: .app)
             },
             hideBar: { [weak self] in self?.panel.hide() },
             openSettings: { [weak self] in
@@ -842,6 +1103,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             setRecording: { [weak self] in self?.studio.isRecording = $0 },
             setConversation: { [weak self] in self?.setConversation($0) },
             feedback: { [weak self] text, error in self?.panel.showLocalFeedback(text, error: error) },
+            onMissingPermission: { [weak self] requirement, instruction in
+                self?.missingPermissionCoordinator.handle(requirement, instruction: instruction)
+            },
             actions: .live(screenStudio: control, notes: notes),
             keys: apiKeys,
             // A model the one activation rule refused: handled as a refused pick from the bar.
@@ -980,7 +1244,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: Voice
 
     private var isVoiceCaptureActive: Bool {
-        speech.isListening || manualVoiceStarting || ptt.isListeningOrStarting
+        speech.isListening || manualVoiceStarting || ptt.isListeningOrStarting || (onboarding?.isTrialVoiceActive ?? false)
     }
 
     private func wireSpeech() {
@@ -1028,6 +1292,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func toggleVoice() {
+        guard !trialGate.blocksBarVoice else { return }
         if isAstraClipCapturing {
             // The panel shows the clip as listening: its mic button stops the clip.
             cancelAstraClip(reset: false)
@@ -1162,6 +1427,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // The card for Apple Speech closes unanswered and asks again at the next attempt.
         panel.cancelAppleSpeechConsent()
         cue.stop()
+        trialGate.resetAll()
         handlePTTEffects(ptt.resetAll())
         cancelAstraClip(reset: true)
         voiceGate.claim()
@@ -1182,6 +1448,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// ⌘D from any app.
     private func conversationShortcutPressed() {
+        guard !trialGate.blocksBarVoice else { return }
         // A clip is taking the screen and sound, or a hold of the main shortcut has the microphone.
         guard !isAstraClipCapturing, !ptt.isSessionActive else { return }
         // The card for Apple Speech (R6) waits: the bar takes the keyboard, the microphone stays off.
@@ -1500,6 +1767,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func astraClipFailed(_ error: Error) {
         astraClipOpenedPanel = false
         guard !astraClipWasSuperseded else { return }
+        if let captureError = error as? AstraCaptureError, captureError == .screenRecordingPermissionDenied {
+            missingPermissionCoordinator?.handle(.screenRecording, instruction: nil)
+            return
+        }
         // Refused at the press without a confirmed account, or the account changed before or while it was sent.
         if clipNeedsCodexAccount(error) {
             astraClipNeedsCodexAccount((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
@@ -1567,6 +1838,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         activity.onEscape = { [weak self] in
             guard let self else { return }
+            // When Step 7 (Trial) is open: if the wizard window has focus, OnboardingWindow handles Esc in one place;
+            // if another app has focus while holding the global shortcut, stop the trial microphone here.
+            if let onboarding = self.onboarding, onboarding.isTrialOpen {
+                if onboarding.isWindowKey { return }
+                if onboarding.cancelTrialVoiceIfActive() { return }
+            }
             // The card for Apple Speech closes unanswered: nothing is saved, nothing else ends (R6).
             if self.panel.hasPendingAppleSpeechConsent {
                 if !self.panelIsKey { self.panel.cancelAppleSpeechConsent() }
@@ -1586,11 +1863,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.cancelVoice()
         }
         activity.onDoubleEscape = { [weak self] in
+            guard let self else { return }
+            if let onboarding = self.onboarding,
+               Self.shouldIgnoreGlobalDoubleEscape(isTrialOpen: onboarding.isTrialOpen, isWindowKey: onboarding.isWindowKey) {
+                return
+            }
             // A local command running without a task is stopped too.
-            guard let self, self.agent.phase.isBusy || self.localCommands.isBusy else { return }
+            guard self.agent.phase.isBusy || self.localCommands.isBusy else { return }
             self.stopTask()
         }
         activity.start()
+    }
+
+    /// When Step 7 has keyboard focus, the wizard owns Esc (first stops trial mic, second closes the wizard),
+    /// so a double Esc must not also abort an unrelated running agent task.
+    static func shouldIgnoreGlobalDoubleEscape(isTrialOpen: Bool, isWindowKey: Bool) -> Bool {
+        isTrialOpen && isWindowKey
     }
 
     // MARK: Hotkey & settings
@@ -1598,8 +1886,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func setUpShortcuts() {
         shortcuts = ShortcutCenter(settings: settings, registrar: CarbonHotKeyRegistrar())
         shortcuts.setHandlers(for: .glide,
-                              press: { [weak self] in self?.hotKeyPressed() },
-                              release: { [weak self] in self?.hotKeyReleased() })
+                              press: { [weak self] in self?.trialGate.hotKeyPressed() },
+                              release: { [weak self] in self?.trialGate.hotKeyReleased() })
         shortcuts.setHandlers(for: .conversation,
                               press: { [weak self] in self?.conversationShortcutPressed() },
                               release: {})
@@ -1616,6 +1904,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func shortcutRegistrationChanged(_ role: ShortcutRole) {
         switch role {
         case .glide:
+            trialGate.resetAll()
             handlePTTEffects(ptt.resetAll())
             statusItem?.updateHotKeyName(settings.hotKey.displayName)
         case .conversation:
@@ -2079,6 +2368,7 @@ final class AgentUIFanout: AgentUI {
     private let isVoiceCaptureActive: @MainActor () -> Bool
     var onTaskStarted: (() -> Void)?
     var onNeedsAISetup: ((String) -> Void)?
+    var onMissingPermission: ((PermissionRequirement, String?) -> Void)?
     /// What the agent drew or is saying belongs to a conversation that ended with its connection.
     var onConnectionChanged: (() -> Void)?
 
@@ -2103,6 +2393,13 @@ final class AgentUIFanout: AgentUI {
     func agentError(_ text: String) { panel.agentError(text) }
 
     func agentConfirm(_ question: String) async -> Bool { await panel.agentConfirm(question) }
+    func agentConfirm(_ question: String, answer: ConsentAnswer) async -> Bool { await panel.agentConfirm(question, answer: answer) }
+    func agentConfirm(_ question: String, answer: ConsentAnswer, prompt: ConsentPrompt?) async -> Bool {
+        await panel.agentConfirm(question, answer: answer, prompt: prompt, source: .app)
+    }
+    func agentConfirm(_ question: String, answer: ConsentAnswer, prompt: ConsentPrompt?, source: ConsentSource) async -> Bool {
+        await panel.agentConfirm(question, answer: answer, prompt: prompt, source: source)
+    }
     func agentMetrics(_ metrics: TurnMetrics) { panel.agentMetrics(metrics) }
 
     func agentTaskStarted(_ instruction: String) {
@@ -2113,6 +2410,11 @@ final class AgentUIFanout: AgentUI {
 
     func agentNeedsAISetup(for instruction: String) {
         onNeedsAISetup?(instruction)
+    }
+
+    func agentMissingPermission(_ requirement: PermissionRequirement, instruction: String?) {
+        speaker.stop()
+        onMissingPermission?(requirement, instruction)
     }
 
     /// Asks `mayRetry` before the error card's Try Again takes the instruction from the conversation on show: that may

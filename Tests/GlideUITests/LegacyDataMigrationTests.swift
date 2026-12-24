@@ -317,6 +317,36 @@ final class LegacyDataMigrationTests: XCTestCase {
         XCTAssertEqual(bothKeychain.items["app.hyperglide.mac"]?["groq"], Data("ff-groq".utf8))
     }
 
+    func testGlideWithLegacyDefaultsDoneSkipsFreefallDefaults() throws {
+        let glide = makeDomain(label: "glide-done")
+        let freefall = makeDomain(label: "freefall-stale")
+        let hyper = makeDomain(label: "hyper-skip-ff")
+        let dirs = try makeTempRoot()
+
+        glide.defaults.set("sonnet", forKey: "model")
+        glide.defaults.set(true, forKey: RenameMigration.legacyDefaultsDoneKey)
+        freefall.defaults.set("haiku", forKey: "model")
+        freefall.defaults.set(true, forKey: "speakReplies")
+
+        LegacyDataMigration.runIfNeeded(
+            context: LegacyDataMigration.Context(
+                bundleIdentifier: "app.hyperglide.mac",
+                defaults: hyper.defaults,
+                newDefaultsDomain: hyper.name,
+                sources: makeSources(glide: (glide.name, "app.glide.mac"),
+                                     freefall: (freefall.name, "app.freefall.mac")),
+                targetKeychainService: "app.hyperglide.mac",
+                supportDirectory: dirs.support,
+                cachesDirectory: dirs.caches,
+                keychain: MockKeychainMigrator(items: [:])
+            ),
+            touchKeychain: false
+        )
+
+        XCTAssertEqual(hyper.defaults.string(forKey: "model"), "sonnet")
+        XCTAssertNil(hyper.defaults.object(forKey: "speakReplies"), "Freefall defaults must be skipped when Glide has legacyDefaultsDoneKey")
+    }
+
     func testKeychainOutcomesAndUnbundledGuard() {
         let oldDomain = makeDomain(label: "old-guard")
         let newDomain = makeDomain(label: "new-guard")

@@ -109,6 +109,10 @@ final class SpeechListener: SpeechListening {
     private(set) var isListening = false
     private var listeningMode: SpeechListeningMode = .continuous
 
+    /// A room is quieter than this (-40 dBFS): anything louder from the first buffer on is the user, who
+    /// may be talking before the microphone is up. Shared with the setup trial.
+    static let heldNoiseFloor: Float = 0.2
+
     private enum Tuning {
         static let engineRestartAttempts = 4
         static let engineRestartDelay: Duration = .milliseconds(300)
@@ -129,9 +133,6 @@ final class SpeechListener: SpeechListening {
         /// ...and at this length regardless, before the recorder drops its beginning.
         static let partLimit = 32.0
         static let partCheckInterval: Duration = .milliseconds(250)
-        /// A room is quieter than this (-40 dBFS): anything louder from the first buffer on is the user, who
-        /// may be talking before the microphone is up.
-        static let heldNoiseFloor: Float = 0.2
     }
 
     private let settings: AppSettings
@@ -294,7 +295,7 @@ final class SpeechListener: SpeechListening {
 
     private func openHeldMicrophone() -> HeldMicrophone {
         sharedRecorder.erase()
-        let sink = SpeechAudioSink(recorder: sharedRecorder, maxInitialNoiseFloor: Tuning.heldNoiseFloor, perf: perf,
+        let sink = SpeechAudioSink(recorder: sharedRecorder, maxInitialNoiseFloor: Self.heldNoiseFloor, perf: perf,
                                    now: environment.now, levelHandler: Self.levelHandler(for: self))
         return HeldMicrophone(uid: settings.voiceInputDeviceUID, sink: sink, perf: perf,
                               open: environment.openMicrophone)

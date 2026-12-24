@@ -289,7 +289,7 @@ struct EffortDial: View {
             Text(l10n.format("effort.dial.step_of", String(activeIndex + 1), String(options.count)))
                 .font(.system(size: 11, weight: .medium))
                 .monospacedDigit()
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(dark ? SettingsTheme.inkSecondary : Color.secondary)
                 .transition(.opacity)
         }
     }
@@ -454,7 +454,7 @@ struct EffortDial: View {
                     Text(l10n.tr("effort.dial.smarter"))
                 }
                 .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(dark ? SettingsTheme.inkSecondary : Color.secondary)
             }
 
             Text(ReasoningEffortLevel.detail(activeOption))

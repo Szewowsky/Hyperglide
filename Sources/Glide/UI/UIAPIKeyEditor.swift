@@ -1035,14 +1035,10 @@ struct UIProviderSetup: View {
                     .onDisappear { commitBaseURL() }
             }
             if let problem = baseURLProblem {
-                Text(problem).font(.system(size: 11)).foregroundStyle(.red)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityLabel(l10n.format("provider.a11y.repair_needed", problem))
+                SettingsFieldError(problem, accessibilityText: l10n.format("provider.a11y.repair_needed", problem))
             } else if state.addressIsLocked {
                 let inUse = l10n.tr("provider.key.in_use")
-                Text(inUse).font(.system(size: 11)).foregroundStyle(.red)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityLabel(l10n.format("provider.a11y.repair_needed", inUse))
+                SettingsFieldError(inUse, accessibilityText: l10n.format("provider.a11y.repair_needed", inUse))
             }
         }
     }
@@ -1098,7 +1094,7 @@ struct UIProviderSetup: View {
                         .fixedSize(horizontal: false, vertical: true)
                     if let url = preset.keyHelpURL {
                         Link(l10n.tr("provider.ui.get_opencode"), destination: url)
-                            .foregroundStyle(Color.accentColor)
+                            .foregroundStyle(Color.uiSoft)
                             .fixedSize()
                     }
                     Spacer(minLength: 0)
@@ -1196,21 +1192,27 @@ struct UIProviderSetup: View {
         if let listError = state.listError {
             listErrorView(listError)
         } else {
-            let (text, color, isRepair, selectable) = Self.localStatusDisplay(
-                for: preset,
-                availability: state.localModelAvailability(for: preset, settings: settings),
-                listFailure: state.listFailure,
-                fetchedModelsCount: state.fetchedModels.count
-            )
-            let label = Text(text)
-                .font(.system(size: 11))
-                .foregroundStyle(color)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityLabel(isRepair ? l10n.format("provider.a11y.repair_needed", text) : text)
-            if selectable {
-                label.textSelection(.enabled)
+            let availability = state.localModelAvailability(for: preset, settings: settings)
+            if case let .serverUnavailable(problem) = availability {
+                SettingsFieldError(problem, accessibilityText: l10n.format("provider.a11y.repair_needed", problem))
+                    .textSelection(.enabled)
             } else {
-                label
+                let (text, color, isRepair, selectable) = Self.localStatusDisplay(
+                    for: preset,
+                    availability: availability,
+                    listFailure: state.listFailure,
+                    fetchedModelsCount: state.fetchedModels.count
+                )
+                let label = Text(text)
+                    .font(.system(size: 11))
+                    .foregroundStyle(color)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityLabel(isRepair ? l10n.format("provider.a11y.repair_needed", text) : text)
+                if selectable {
+                    label.textSelection(.enabled)
+                } else {
+                    label
+                }
             }
         }
     }
@@ -1237,10 +1239,10 @@ struct UIProviderSetup: View {
             return (availability.message(presetID: preset.id) ?? L10n.format("provider.local.not_checked", preset.localizedTitle),
                     .secondary, false, false)
         case let .serverUnavailable(problem):
-            return (problem, listFailure == .accessDenied ? .red : .orange, true, true)
+            return (problem, .red, true, true)
         case .emptyList, .noModelSelected, .modelMissing:
             return (availability.message(presetID: preset.id) ?? L10n.format("provider.local.not_checked", preset.localizedTitle),
-                    .orange, true, false)
+                    .uiNotice, true, false)
         case .listed:
             if preset.backend == .openCode {
                 return (L10n.format("provider.ui.models_count", String(fetchedModelsCount), preset.localizedTitle),
@@ -1256,12 +1258,17 @@ struct UIProviderSetup: View {
     @ViewBuilder
     private func listErrorView(_ error: String) -> some View {
         let isCancelled = error == l10n.tr("provider.ui.refresh_cancelled")
-        Text(error)
-            .font(.system(size: 11))
-            .foregroundStyle(isCancelled ? Color.secondary : (state.listFailure == .accessDenied ? Color.red : Color.orange))
-            .fixedSize(horizontal: false, vertical: true)
-            .textSelection(.enabled)
-            .accessibilityLabel(isCancelled ? error : l10n.format("provider.a11y.repair_needed", error))
+        if isCancelled {
+            Text(error)
+                .font(.system(size: 11))
+                .foregroundStyle(Color.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+                .accessibilityLabel(error)
+        } else {
+            SettingsFieldError(error, accessibilityText: l10n.format("provider.a11y.repair_needed", error))
+                .textSelection(.enabled)
+        }
     }
 
     @ViewBuilder

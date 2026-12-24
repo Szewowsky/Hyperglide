@@ -622,6 +622,47 @@ final class OrbControllerTests: XCTestCase {
         XCTAssertNotNil(item("Mikrofon słucha"))
         XCTAssertEqual(item("Zatrzymaj zadanie")?.isEnabled, true)
     }
+
+    func testOrbSurfaceEndLettingThroughPreservesEveryOwnerPanelProperty() {
+        let surface = OrbSurface(content: NSView(), size: CGSize(width: 282, height: 340), offscreen: true, hasShadow: true)
+        let oldPanel = surface.panel
+        oldPanel.level = .floating
+        oldPanel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        oldPanel.sharingType = .none
+        oldPanel.appearance = nil
+        oldPanel.takesKeyboard = true
+        oldPanel.setAccessibilitySubrole(.dialog)
+        oldPanel.setAccessibilityTitle("Zezwól na nagrywanie ekranu")
+        var eventHandled = false
+        var afterCalled = false
+        oldPanel.onEvent = { _ in eventHandled = true; return true }
+        oldPanel.afterEvent = { _ in afterCalled = true }
+
+        surface.show(fade: 0)
+        surface.hold()
+        surface.release()
+
+        let fresh = surface.panel
+        XCTAssertFalse(fresh === oldPanel, "endLettingThrough must replace the panel")
+        XCTAssertEqual(fresh.level, .floating, "level must be preserved")
+        XCTAssertEqual(fresh.collectionBehavior, [.moveToActiveSpace, .fullScreenAuxiliary], "collectionBehavior must be preserved")
+        XCTAssertEqual(fresh.sharingType, .none, "sharingType must be preserved")
+        XCTAssertTrue(fresh.hasShadow, "hasShadow must be preserved")
+        XCTAssertNil(fresh.appearance, "appearance must be preserved")
+        XCTAssertTrue(fresh.takesKeyboard, "takesKeyboard must be preserved")
+        XCTAssertEqual(fresh.accessibilitySubrole(), .dialog, "accessibilitySubrole must be preserved")
+        XCTAssertEqual(fresh.accessibilityTitle(), "Zezwól na nagrywanie ekranu", "accessibilityTitle must be preserved")
+        XCTAssertNotNil(fresh.onEvent, "onEvent must be preserved")
+        XCTAssertNotNil(fresh.afterEvent, "afterEvent must be preserved")
+        if let synthetic = NSEvent.mouseEvent(with: .leftMouseDown, location: .zero, modifierFlags: [],
+                                              timestamp: 0, windowNumber: 0, context: nil, eventNumber: 0,
+                                              clickCount: 1, pressure: 1) {
+            _ = fresh.onEvent?(synthetic)
+            fresh.afterEvent?(synthetic)
+        }
+        XCTAssertTrue(eventHandled)
+        XCTAssertTrue(afterCalled)
+    }
 }
 
 /// The mapping from the bar's state, as a table.

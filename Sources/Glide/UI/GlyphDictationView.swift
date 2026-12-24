@@ -76,7 +76,7 @@ struct HybridDictation: View {
                                now: timeline.date.timeIntervalSinceReferenceDate, reduceMotion: reduceMotion,
                                hybridPrompt: l10n.format("dictation.hybrid_prompt", model.pauseText))
         }
-        .help(l10n.format("dictation.hybrid_help", model.pauseText))
+        .inWindowHint(l10n.format("dictation.hybrid_help", model.pauseText))
     }
 }
 
@@ -318,7 +318,7 @@ struct GlyphStopButton: View {
         .disabled(finishing)
         .accessibilityLabel(l10n.tr(finishing ? "dictation.a11y_finishing" : "dictation.stop_a11y"))
         .accessibilityHint(finishing ? "" : l10n.tr("dictation.stop_hint"))
-        .help(l10n.tr("dictation.stop_help"))
+        .inWindowHint(l10n.tr("dictation.stop_help"))
     }
 }
 
