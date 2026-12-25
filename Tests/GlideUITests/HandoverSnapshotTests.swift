@@ -64,7 +64,10 @@ final class HandoverSnapshotTests: XCTestCase {
     func testHandoverCardStatesAndBarAndSettingsSnapshots() async throws {
         let folder = previewFolder
         NSApplication.shared.appearance = NSAppearance(named: .darkAqua)
-        defer { AppLocalization.shared.resetToSystem() }
+        defer {
+            NSApplication.shared.appearance = nil
+            AppLocalization.shared.resetToSystem()
+        }
 
         let now = baseDate()
         let today14 = now.addingTimeInterval(4 * 3600)
@@ -283,7 +286,7 @@ final class HandoverSnapshotTests: XCTestCase {
             return url
         }
         defer {
-            NSApplication.shared.appearance = NSAppearance(named: .darkAqua)
+            NSApplication.shared.appearance = nil
             AppLocalization.shared.resetToSystem()
         }
 

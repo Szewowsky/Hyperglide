@@ -71,6 +71,7 @@ final class StandbySnapshotTests: XCTestCase {
         NSApplication.shared.appearance = NSAppearance(named: .darkAqua)
         AccessibleTexts.enable(true)
         defer {
+            NSApplication.shared.appearance = nil
             AccessibleTexts.enable(false)
             AppLocalization.shared.resetToSystem()
         }

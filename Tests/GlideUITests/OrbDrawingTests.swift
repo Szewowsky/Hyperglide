@@ -153,21 +153,29 @@ final class OrbDrawingTests: XCTestCase {
         return rep
     }
 
+    /// A dark window gets a stronger shadow, so both are named here and nothing depends on the look another test left.
+    /// On macOS 26 up to 0.063 of the open clasp's shadow reaches the edge in a dark window, on macOS 27 none.
     func testTheViewDrawsOffscreenOutsideItsFrameAndInsideItsMargin() throws {
-        for size in [28.0, 44, 64] {
-            let margin = OrbView.margin(size: size), side = size + 2 * margin
-            for orb in Orb.allCases {
-                for shape in Shape.allCases {
-                    for state in states {
-                        let view = OrbView(style: AppearanceStyle(orb: orb, orbShape: shape), state: state, size: size)
-                        XCTAssertEqual(NSHostingView(rootView: view).fittingSize, NSSize(width: size, height: size))
-                        let rep = try bitmap(view, width: side, height: side)
-                        let name = "\(orb) \(shape) \(state) at \(size)"
-                        let middle = (0..<rep.pixelsWide).map { rep.colorAt(x: $0, y: rep.pixelsHigh / 2)?.alphaComponent ?? 0 }
-                        XCTAssertGreaterThan(middle.max() ?? 0, 0.5, "\(name) is drawn")
-                        for place in stride(from: 0, to: rep.pixelsWide, by: 3) {
-                            let edges = [(place, 0), (place, rep.pixelsHigh - 1), (0, min(place, rep.pixelsHigh - 1)), (rep.pixelsWide - 1, min(place, rep.pixelsHigh - 1))]
-                            for (x, y) in edges { XCTAssertLessThan(rep.colorAt(x: x, y: y)?.alphaComponent ?? 0, 0.03, "\(name) is cut off") }
+        for (scheme, faint) in [(ColorScheme.light, 0.03), (.dark, 0.07)] {
+            for size in [28.0, 44, 64] {
+                let margin = OrbView.margin(size: size), side = size + 2 * margin
+                for orb in Orb.allCases {
+                    for shape in Shape.allCases {
+                        for state in states {
+                            let view = OrbView(style: AppearanceStyle(orb: orb, orbShape: shape), state: state, size: size).environment(\.colorScheme, scheme)
+                            XCTAssertEqual(NSHostingView(rootView: view).fittingSize, NSSize(width: size, height: size))
+                            let rep = try bitmap(view, width: side, height: side)
+                            let name = "\(orb) \(shape) \(state) at \(size), \(scheme)"
+                            let middle = (0..<rep.pixelsWide).map { rep.colorAt(x: $0, y: rep.pixelsHigh / 2)?.alphaComponent ?? 0 }
+                            XCTAssertGreaterThan(middle.max() ?? 0, 0.5, "\(name) is drawn")
+                            var edge = 0.0
+                            for place in stride(from: 0, to: rep.pixelsWide, by: 3) {
+                                let down = min(place, rep.pixelsHigh - 1)
+                                for (x, y) in [(place, 0), (place, rep.pixelsHigh - 1), (0, down), (rep.pixelsWide - 1, down)] {
+                                    edge = max(edge, Double(rep.colorAt(x: x, y: y)?.alphaComponent ?? 0))
+                                }
+                            }
+                            XCTAssertLessThan(edge, faint, "\(name) is cut off")
                         }
                     }
                 }

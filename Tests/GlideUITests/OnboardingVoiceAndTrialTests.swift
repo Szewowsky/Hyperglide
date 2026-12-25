@@ -366,7 +366,7 @@ final class OnboardingVoiceAndTrialTests: XCTestCase {
                 }
 
                 await task?.value
-                try await Task.sleep(for: .milliseconds(30))
+                try await eventually { downloadStarted.value }
 
                 XCTAssertEqual(permissions.requested, [.microphone])
                 XCTAssertTrue(downloadStarted.value)
@@ -780,9 +780,10 @@ final class OnboardingVoiceAndTrialTests: XCTestCase {
 
         // Decode #2 finishes -> delivers ONLY to Step 7 trial!
         rig.finishOldestPendingDecode(with: .text("Pokaż komendy"))
-        try await Task.sleep(for: .milliseconds(20))
+        let commands = OnboardingTrialEvaluator.activeCatalogGroups(for: settings)
+        try await eventually { session.phase == .idle && trial.outcome == .commandsList(commands) }
         XCTAssertEqual(session.phase, .idle)
-        XCTAssertEqual(trial.outcome, .commandsList(OnboardingTrialEvaluator.activeCatalogGroups(for: settings)))
+        XCTAssertEqual(trial.outcome, .commandsList(commands))
         XCTAssertTrue(barTranscripts.isEmpty, "B2: nothing ever reaches the bar")
         XCTAssertEqual(rig.appleEngineCreationCount, 0, "local model must never create Apple recognizer")
         XCTAssertEqual(rig.openCount, rig.closeCount)
@@ -1004,10 +1005,10 @@ final class OnboardingVoiceAndTrialTests: XCTestCase {
         session.onTranscript = { received.append($0) }
 
         session.press(engine: .appleSpeech)
-        try await Task.sleep(for: .milliseconds(20))
+        try await eventually { rig.activeAppleEngines.first?.onText != nil }
         XCTAssertEqual(session.phase, .recording)
         XCTAssertEqual(rig.activeAppleEngines.count, 1)
-        let appleEngine = rig.activeAppleEngines[0]
+        let appleEngine = try XCTUnwrap(rig.activeAppleEngines.first)
         appleEngine.onText?("Pokaż komendy")
         XCTAssertEqual(session.liveTranscript, "Pokaż komendy")
 
@@ -1685,7 +1686,7 @@ final class OnboardingVoiceAndTrialTests: XCTestCase {
 
             controller.trialStateForTesting.pressVoice()
             controller.trialStateForTesting.releaseVoice()
-            try await Task.sleep(for: .milliseconds(50))
+            try await eventually { controller.trialStateForTesting.voiceError != nil }
 
             let error = try XCTUnwrap(controller.trialStateForTesting.voiceError, "Minor 1: \(outcome) must not fail silently")
             XCTAssertFalse(error.contains("local decoding failed"), "Minor 1: must never leak raw English error")
@@ -1719,7 +1720,7 @@ final class OnboardingVoiceAndTrialTests: XCTestCase {
             session.onError = { errorText = $0 }
             session.press(engine: .localModel)
             session.release()
-            try await Task.sleep(for: .milliseconds(50))
+            try await eventually { errorText != nil }
             XCTAssertEqual(transcribeCalls, 0, "Minor 2: < 0.2 s unvoiced noise must never reach local decoder")
             XCTAssertNotNil(errorText)
         }
@@ -1743,7 +1744,7 @@ final class OnboardingVoiceAndTrialTests: XCTestCase {
             let rig = TrialVoiceRig()
             var session: TrialVoiceSession? = TrialVoiceSession(settings: settings, voiceModel: store, environment: rig.makeEnvironment())
             session?.press(engine: .appleSpeech)
-            try await Task.sleep(for: .milliseconds(30))
+            try await eventually { rig.activeAppleEngines.count == 1 }
             XCTAssertEqual(rig.activeAppleEngines.count, 1)
             session = nil
             XCTAssertEqual(rig.currentlyOpenMicrophones, 0)
@@ -2264,7 +2265,8 @@ final class OnboardingVoiceAndTrialTests: XCTestCase {
             XCTAssertEqual(rig.currentlyOpenMicrophones, 1)
             XCTAssertTrue(session.hasActiveMaxDurationTimerForTesting, "timer must run while recording")
 
-            try await Task.sleep(for: .milliseconds(160))
+            // The limit and the transcript come when a busy machine gets to them.
+            try await eventually { session.phase == .idle && !transcripts.isEmpty }
 
             XCTAssertEqual(rig.currentlyOpenMicrophones, 0, "local mic must close automatically at hard limit")
             XCTAssertEqual(session.phase, .idle)
@@ -2280,7 +2282,8 @@ final class OnboardingVoiceAndTrialTests: XCTestCase {
             let store = makeModelStore(installed: true, ready: true)
             let rig = TrialVoiceRig()
             var env = rig.makeEnvironment()
-            env.maxRecordingDuration = .milliseconds(80)
+            // Long enough for the text below to come first, also on a busy machine.
+            env.maxRecordingDuration = .milliseconds(400)
 
             let session = TrialVoiceSession(settings: settings, voiceModel: store, environment: env)
             var transcripts: [String] = []
@@ -2289,10 +2292,10 @@ final class OnboardingVoiceAndTrialTests: XCTestCase {
             XCTAssertFalse(session.hasActiveMaxDurationTimerForTesting, "no timer at rest")
             session.press(engine: .appleSpeech)
             XCTAssertTrue(session.hasActiveMaxDurationTimerForTesting)
-            try await Task.sleep(for: .milliseconds(25))
+            try await eventually { rig.activeAppleEngines.first?.onText != nil }
             rig.activeAppleEngines.first?.onText?("Pokaż komendy")
 
-            try await Task.sleep(for: .milliseconds(140))
+            try await eventually { session.phase == .idle && !transcripts.isEmpty }
 
             XCTAssertEqual(rig.currentlyOpenMicrophones, 0, "Apple mic must close automatically at hard limit")
             XCTAssertEqual(rig.activeAppleEngines.map(\.endCount), [1], "Apple engine must end at hard limit")
