@@ -1,22 +1,22 @@
 {
   "shortVersion": "0.6.0",
-  "build": 37,
-  "displayVersion": "0.6.0 Preview 9",
-  "url": "https://github.com/Szewowsky/Hyperglide/releases/download/v0.6.0-preview.9/Hyperglide-0.6.0-preview.9-arm64.dmg",
-  "sha256": "c05a5c96e26d9e17b9ae31c44e9008aa43d451394eea90ec012e2fda2e1e4feb",
-  "size": 12340440,
+  "build": 39,
+  "displayVersion": "0.6.0 Preview 10",
+  "url": "https://github.com/Szewowsky/Hyperglide/releases/download/v0.6.0-preview.10/Hyperglide-0.6.0-preview.10-arm64.dmg",
+  "sha256": "6c96dfd2f00a94f0f0278c13186119d027f35fb39b115a1804b5e21ecab5c0ee",
+  "size": 13251761,
   "minimumSystemVersion": "14.0",
   "notes": {
     "pl": [
-      "Pierwszy start w siedmiu krótkich krokach",
-      "Przyciski zgody mówią, co się stanie, a ryzykowne kroki wymagają kliknięcia",
-      "Usuwanie plików w Finderze po Twojej zgodzie"
+      "Gdy skończy się plan Claude albo Codex, za Twoją zgodą zadanie dokończy inne AI",
+      "Czuwanie: „Hej Hyperglide, otwórz Notatki” bez skrótu, na start wyłączone",
+      "Pytanie o zgodę także wtedy, gdy AI wpisuje groźną komendę po kawałku"
     ],
     "en": [
-      "A first launch in seven short steps",
-      "Approval buttons say what will happen, and risky steps need a click",
-      "Deleting files in Finder, once you approve"
+      "When your Claude or Codex plan runs out, another AI can finish the task, once you approve",
+      "Standby: “Hey Hyperglide, open Notes” without a shortcut, off by default",
+      "A question also when the AI types a dangerous command in parts"
     ]
   },
-  "releaseURL": "https://github.com/Szewowsky/Hyperglide/releases/tag/v0.6.0-preview.9"
+  "releaseURL": "https://github.com/Szewowsky/Hyperglide/releases/tag/v0.6.0-preview.10"
 }
