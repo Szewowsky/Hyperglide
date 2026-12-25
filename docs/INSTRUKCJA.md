@@ -4,9 +4,9 @@
 
 ## Instalacja
 
-**[Pobierz Hyperglide 0.6.0 Preview 9 (DMG)](https://github.com/Szewowsky/Hyperglide/releases/download/v0.6.0-preview.9/Hyperglide-0.6.0-preview.9-arm64.dmg)** · build 37 · Apple Silicon · macOS 14 lub nowszy
+**[Pobierz Hyperglide 0.6.0 Preview 10 (DMG)](https://github.com/Szewowsky/Hyperglide/releases/download/v0.6.0-preview.10/Hyperglide-0.6.0-preview.10-arm64.dmg)** · build 39 · Apple Silicon · macOS 14 lub nowszy
 
-To wersja testowa podpisana certyfikatem Developer ID i notaryzowana przez Apple. Publiczny kod na gałęzi `main` odpowiada tej wersji (0.6.0 Preview 9, build 37). Suma SHA-256 instalatora wynosi `c05a5c96e26d9e17b9ae31c44e9008aa43d451394eea90ec012e2fda2e1e4feb`.
+To wersja testowa podpisana certyfikatem Developer ID i notaryzowana przez Apple. Publiczny kod na gałęzi `main` odpowiada tej wersji (0.6.0 Preview 10, build 39). Suma SHA-256 instalatora wynosi `6c96dfd2f00a94f0f0278c13186119d027f35fb39b115a1804b5e21ecab5c0ee`.
 
 1. Pobierz DMG z linku powyżej i zamknij działającą kopię Hyperglide.
 2. Otwórz obraz DMG i przeciągnij `Hyperglide.app` na skrót folderu `Applications`. Jeśli masz uruchomione starsze `Glide.app`, zamknij je wcześniej; przy pierwszym starcie Hyperglide przeniesie automatycznie Twoje ustawienia, klucze z Pęku kluczy, notatki i pobrane modele mowy (bez usuwania starych ustawień Glide).
@@ -22,7 +22,7 @@ To wersja testowa podpisana certyfikatem Developer ID i notaryzowana przez Apple
    - Bez **Nagrywania ekranu** działają rozmowa z AI, lokalne komendy, wpisy tekstowe na Półce i klikanie po liście elementów. Zatrzymują się zrzuty na Półkę, klipy Astry oraz zadania w chwili, gdy potrzebny jest obraz (model o niego prosi albo zrzuty są ustawione na **Zawsze**).
    - Bez **Dostępności** działają rozmowa z AI (bez listy elementów okna), otwieranie aplikacji i T3 Code, komendy samego Hyperglide oraz Półka bez zapisu zaznaczenia. Zatrzymują się klikanie i pisanie, wklejanie do innej aplikacji, szkice w T3 Code oraz zapis zaznaczenia na Półkę.
 
-   Gdy podczas pracy brakuje zgody, polecenie zostaje w polu, a pasek pokazuje przyciski **Włącz zgodę** i **Nie teraz** (po **Nie teraz** ta sama zgoda nie przypomina się do końca dnia). Po kliknięciu **Włącz zgodę** otwiera się pływająca **karta uprawnienia** obok Ustawień systemowych, bez zabierania im klawiatury: do macOS 27.2 pozwala przeciągnąć ikonę albo użyć „+”, a od macOS 27.3 pokazuje tylko „+”. Jeśli aplikacja działa z obrazu dysku lub folderu tymczasowego, karta poprosi najpierw o przeniesienie jej do Aplikacji. Przy zgodzie na ekran, gdy macOS jeszcze jej nie potwierdza, użyj **Otwórz Hyperglide ponownie**. Na macOS 27.3 aplikacja może pokazać stan nieznanego zakresu (**„macOS mógł zezwolić tylko na wybrane aplikacje. Jeśli gdzieś nie zadziała, tu to zmienisz.”**), a przy odmowie sterowania jedną aplikacją zatrzymuje się z komunikatem **„macOS nie pozwala sterować aplikacją \<nazwa\>.”**. Preview 9 nie było sprawdzone na macOS 27.3 z zezwoleniem tylko dla wybranych aplikacji.
+   Gdy podczas pracy brakuje zgody, polecenie zostaje w polu, a pasek pokazuje przyciski **Włącz zgodę** i **Nie teraz** (po **Nie teraz** ta sama zgoda nie przypomina się do końca dnia). Po kliknięciu **Włącz zgodę** otwiera się pływająca **karta uprawnienia** obok Ustawień systemowych, bez zabierania im klawiatury: do macOS 27.2 pozwala przeciągnąć ikonę albo użyć „+”, a od macOS 27.3 pokazuje tylko „+”. Jeśli aplikacja działa z obrazu dysku lub folderu tymczasowego, karta poprosi najpierw o przeniesienie jej do Aplikacji. Przy zgodzie na ekran, gdy macOS jeszcze jej nie potwierdza, użyj **Otwórz Hyperglide ponownie**. Na macOS 27.3 aplikacja może pokazać stan nieznanego zakresu (**„macOS mógł zezwolić tylko na wybrane aplikacje. Jeśli gdzieś nie zadziała, tu to zmienisz.”**), a przy odmowie sterowania jedną aplikacją zatrzymuje się z komunikatem **„macOS nie pozwala sterować aplikacją \<nazwa\>.”**. Hyperglide nie był sprawdzony na macOS 27.3 z zezwoleniem tylko dla wybranych aplikacji.
 
 ## Pierwsze 30 sekund
 
@@ -126,6 +126,19 @@ Wybrany kolor przejmuje cała aplikacja. Pytania o zgodę i ostrzeżenia zostaj�
 
 Gdy model lokalny jest gotowy, przytrzymanie skrótu korzysta tylko z niego: w trakcie widzisz falę, a tekst pojawia się po puszczeniu. Dopóki model się ładuje, zastępuje go Apple Speech. Wyłącz **Przytrzymanie skrótu · transkrypcja bez Apple**, jeśli wolisz widzieć słowa na żywo. Jeśli ten przełącznik włączysz samodzielnie, Hyperglide przy niegotowym modelu odmówi nagrania, zamiast użyć Apple. Mikrofon włącza się już w chwili naciśnięcia skrótu, żeby nie ucinać pierwszego słowa. Krótkie naciśnięcie od razu kasuje to nagranie i wyłącza mikrofon. Rozmowa **⌘D** nadal korzysta z Apple do wyświetlania słów na żywo. Lokalna transkrypcja nie zmienia tego, dokąd trafia rozpoznane polecenie.
 
+### Czuwanie: „Hej Hyperglide”
+
+Możesz wydać polecenie bez skrótu: „Hej Hyperglide, otwórz Notatki”. Czuwanie włączysz, mówiąc „Włącz czuwanie”, albo w menu kulki, w menu na pasku systemu i w **Ustawienia → Głos → Czuwanie**. Pierwszy raz po starcie aplikacji karta mówi, co to oznacza, a mikrofon otwiera się dopiero po kliknięciu **Włącz**. Po samym „Hej Hyperglide” usłyszysz krótki sygnał i masz 8 sekund na polecenie.
+
+- **Mikrofon jest otwarty cały czas.** macOS pokazuje pomarańczową kropkę, a przy kulce stoi podpis **Czuwam**.
+- **Słucha tylko model Parakeet na tym Macu**, nawet gdy do dyktowania masz wybrany inny. Jeśli go nie masz, karta zaproponuje pobranie. Zdania bez hasła są od razu wyrzucane: nie są zapisywane i nigdzie nie wychodzą.
+- **Hyperglide nie rozpoznaje, czyj to głos.** Polecenie może wydać każdy, kogo słychać, także głos z głośników. Dlatego głosem z czuwania niczego nie zatwierdzisz. Przy otwartym pytaniu działa tylko „Hej Hyperglide, nie”, „anuluj” i „stop”, a zgoda wymaga kliknięcia.
+- **„Hej Hyperglide, stop”** zatrzymuje zadanie. Inne polecenie w trakcie zadania dopisuje się do niego, tak jak zwykły głos.
+- **Wstrzymuje się samo**, gdy Mac jest zablokowany, ekran jest zgaszony, Hyperglide mówi albo mikrofonu używa inna jego funkcja. Przytrzymanie skrótu działa jak zawsze.
+- **Działa do wyłączenia** („Wyłącz czuwanie”) albo zamknięcia Hyperglide. Po ponownym starcie jest wyłączone.
+
+Zdanie, które brzmi jak opowiadanie o programie („Hej Hyperglide ma nową wersję”), nic nie zrobi. Dotyczy to też poleceń zaczynających się od „ma”, „to” albo „nie działa”: powiedz je inaczej. Słuchawki Bluetooth z otwartym mikrofonem grają gorzej, więc wybierz wtedy inny mikrofon.
+
 ## Własne komendy
 
 W **Ustawienia → Komendy** możesz zmienić frazę startową albo dodać drugi sposób wywołania tej samej czynności. Lista jest w języku interfejsu, a komendy zawsze działają po polsku i po angielsku.
@@ -145,6 +158,8 @@ W nowszych wydaniach nie ma osobnych trybów pracy - bezpieczeństwo opiera się
 Karta pytania o zgodę nazywa na przycisku to, co naprawdę się stanie: **Wyślij**, **Opublikuj**, **Usuń**, **Zapłać**, **Otwórz**, **Wklej**, **Nagrywaj** albo **Kontynuuj** (zawsze **Kontynuuj** dla pytań od AI, podpisanych **Pytanie od AI**). Ostrzeżenia i cel czynności zostają przypięte nad przewijaną treścią, a strona, aplikacja, element i okno stoją w osobnych wierszach. Ukryte znaki sterujące są usuwane z podglądu z ostrzeżeniem. Gdy karta jest ukryta przed nagraniem, a działa Tryb prezentacji albo zgoda na pokazanie paska lub pytań, nosi podpis **Poproszono o ukrycie**.
 
 **Return i Enter nie zatwierdzają** usunięcia, płatności, wylogowania (`⇧⌘Q`), `⌘⌫`, ostrzeżenia systemowego, uruchomienia wiersza lub wklejenia w terminalu ani wpisania rozpoznanego niebezpiecznego polecenia gdziekolwiek. Znika wtedy znak Return, a zatwierdza kliknięcie albo spacja na przycisku (Tab z pustego pola idzie na **Anuluj**, potem na przycisk czynności). W pozostałych pytaniach Return działa tylko wtedy, gdy sam przeszedłeś do paska i pole jest puste (kliknięcie lub Return w pierwszych 0,4 s jest ignorowane).
+
+**Groźna komenda na raty.** Hyperglide pamięta, co AI wpisało w danej linii, w każdej aplikacji. Gdy z kawałków powstaje groźna komenda, np. `rm -rf`, `sudo` albo pobranie z internetu od razu uruchomione, pyta, zanim linia będzie gotowa, i jeszcze raz przed Returnem, jeśli coś się w niej zmieniło. Po strzałkach, kliknięciu albo skrócie nie zna już dokładnej treści linii. Pyta wtedy przy Returnie, gdy któryś kawałek wyglądał groźnie, i mówi, że linii nie widzi. Gdy nie da się przeczytać całego okna, np. w Notatkach, karta mówi, że sprawdziła tylko to pole. Tam, gdzie Return może coś wysłać (strona, aplikacja webowa jak VS Code czy Claude, pole jednoliniowe, komunikator), Hyperglide zatrzymuje się wtedy przed Returnem, do końca zadania także w innych polach tej aplikacji. Gdy komenda ma wejść razem z Returnem, zatrzymuje się jeszcze przed wpisaniem. W terminalu wewnątrz innej aplikacji, np. edytora kodu, każdy Return i każde ⌘V pyta tak jak w Terminalu, o ile aplikacja zgłasza to pole jako terminal. Gdy AI pisze tekst o komendach takich jak `rm` czy `sudo`, pytań może być więcej niż wcześniej. Ta pamięć jest tylko w RAM, nie obejmuje pól haseł i kodów i znika po zadaniu, a gdy zatrzymał je limit kroków, po następnym.
 
 Przed zatwierdzeniem wysyłki, publikacji, płatności lub usunięcia sprawdź, co ma się stać i w której aplikacji. Przy wiadomości sprawdź odbiorcę i treść, przy płatności także kwotę. Jeśli brakuje istotnych informacji, anuluj. Po zmianie formularza lub celu sprawdź go ponownie przed wydaniem kolejnego polecenia.
 
@@ -202,6 +217,24 @@ To samo zrobisz przy kulce. Najedź na nią i kliknij **⋯** albo wybierz z jej
 - Wybierz **Ustawienia → AI → Dodaj dostawcę → Codex (logowanie ChatGPT)**. Jeśli masz już aktywną sesję w Codex CLI, Hyperglide pobierze listę modeli. W przeciwnym razie wybierz **Zaloguj przez ChatGPT** i dokończ logowanie w przeglądarce. Zmiana konta dotyczy również Codex CLI. OpenAI rozlicza dostęp przez API osobno.
 
 **Astra Clips** wymaga osobnej zgody w ustawieniach, wybranej Astry, dostępnego skrótu, dozwolonych zrzutów, wejścia obrazu i uprawnienia do nagrywania ekranu. Włącz klipy, odtwórz materiał i trzymaj **⌃⌥V**. Po zwolnieniu skrótu lub po 10 sekundach Hyperglide przesyła do OpenAI do 20 klatek z ekranu pod kursorem i dźwięk systemowy. Mogą być widoczne i słyszalne inne aplikacje. Klip nie zawiera mikrofonu. W czasie nagrywania **Esc** odrzuca materiał. Po wysłaniu zatrzymanie analizy nie cofa transmisji. Wynik jest opisem do czytania, bez wykonywania poleceń.
+
+### Gdy skończy się limit
+
+Plany Claude i Codex mają limity. Gdy limit skończy się w trakcie zadania, może je dokończyć inne AI, które masz podłączone. Wybierz je w **Ustawienia → AI → Gdy skończy się limit**, w polach **Zamiast Claude** i **Zamiast Codex**, razem z konkretnym modelem. Model na pasku się od tego nie zmienia. Dopóki nikogo nie wybierzesz, limit zatrzymuje zadanie, a pasek pokazuje przycisk **Wybierz następcę**.
+
+- **Zapytaj mnie** (na start): karta mówi, kto przejmie zadanie, co dostanie i kiedy wróci limit.
+- **Przejmij sam**: do odnowienia limitu następca przejmuje zadania bez pytania. Gdy w czasie pracy aplikacji zmieni się jego adres, klucz albo konto, Hyperglide znów zapyta. Po ponownym starcie sprawdza sam adres.
+- **Zatrzymaj zadanie**: nic nie trafia do innego AI.
+
+Na karcie masz trzy przyciski:
+
+- **Dokończ to zadanie**: zgoda tylko na to zadanie. Następne zapyta od nowa.
+- **Używaj Codex do 14:00**: zgoda także na kolejne zadania, do odnowienia limitu albo zamknięcia Hyperglide.
+- **Zatrzymaj**: koniec zadania. Tak samo działa **Esc**, „nie” lub „stop” powiedziane na głos i brak odpowiedzi przez 60 sekund.
+
+Return nie zatwierdza tej karty, a głosem możesz tylko odmówić. Następca dostaje Twoje polecenia z tego zadania, listę wykonanych kroków i ekran. Nie dostaje wcześniejszej rozmowy. Twój wybór modelu się nie zmienia: pasek mówi, kto go zastępuje i do kiedy, a potem nowe zadania znów idą do niego.
+
+Gdy nie wiadomo, czy ostatni krok się udał, np. wysłanie wiadomości, Hyperglide zatrzyma zadanie i poprosi Cię o sprawdzenie, zamiast oddawać je dalej. Wszystko to dotyczy limitów planu Claude i Codex, nie kluczy API.
 
 ### Jak zapisać połączenie API
 
@@ -310,6 +343,10 @@ Gdy przy starcie nie da się odczytać ustawień, Hyperglide niczego nie zmienia
 ## Prywatność
 
 Polecenia rozpoznane lokalnie obsługuje aplikacja. Swobodny tekst trafia do wybranego modelu wraz z kontekstem ekranu zgodnie z ustawieniami. Błąd rozpoznania mowy może sprawić, że fraza zostanie potraktowana jako swobodny tekst. Do poufnych zapisków używaj **⌘N** w schowku. Rozpoznawanie na żywo używa mechanizmów Apple, które mogą skorzystać z serwerów Apple. W zwykłym trybie gotowy model lokalny przygotowuje ostateczny tekst. Jeśli nie zdąży lub zwróci nieprawdopodobny zapis, Hyperglide korzysta z transkrypcji Apple. W trybie przytrzymania bez Apple nie ma tego przełączenia. Codex może dołączać globalne instrukcje z `~/.codex/AGENTS.md`. Konto ChatGPT ma własne limity.
+
+**Czuwanie.** Gdy je włączysz, mikrofon jest otwarty, dopóki go nie wyłączysz albo nie zamkniesz Hyperglide. Dźwięk zostaje w pamięci, a mowę rozpoznaje model Parakeet na tym Macu. Zdania bez „Hej Hyperglide” znikają od razu: nie trafiają do logów, na dysk, do Apple ani do AI. Polecenie po haśle działa jak wpisane, więc może trafić do wybranego modelu.
+
+**Gdy zadanie przejmuje inne AI.** Jeśli limit Claude lub Codex skończy się w trakcie zadania, a Ty zgodzisz się na karcie albo masz włączone **Przejmij sam**, wskazane AI dostaje Twoje polecenia z tego zadania, listę wykonanych kroków i ekran. Listę pisze Hyperglide. Tekst wpisany w pola (od trzech znaków) jest z niej usuwany, także gdy powtarza go przycisk albo podpowiedź. Wcześniejsza rozmowa i odpowiedzi poprzedniego modelu nie są wysyłane. Dopóki karta czeka, nic z zadania nigdzie nie trafia.
 
 **Półka i model.** Gdy poprosisz o wpis z Półki słowami, których Hyperglide nie zna („Weź, proszę, wklej screen jeden z półki”), a aktywny jest model podłączony przez API albo Claude Code, wybrany model dostaje osobne, jednorazowe zapytanie. Zawiera ono Twoje zdanie, spis najwyżej 50 najnowszych wpisów (numer, rodzaj, aplikacja, zaznaczony wiersz) i **opisy screenów**, skrócone do 120 znaków. Obrazy oraz treść tekstów, zaznaczeń i wpisów ze schowka nie wychodzą z Maca. Spis nie trafia do zwykłych zadań asystenta. Zanim pójdzie pierwszy raz, Hyperglide raz o tym poinformuje. Wyłączysz to przełącznikiem **Ustawienia → Komendy → Model rozpoznaje komendy, których nie znam**; wtedy spis nie jest wysyłany nigdy. Przy Claude Code spis trafia do osobnego, jednorazowego procesu bez narzędzi. Codex i OpenCode na razie nie dostają spisu.
 

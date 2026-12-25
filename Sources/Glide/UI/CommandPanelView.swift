@@ -32,6 +32,12 @@ struct CommandPanelView: View {
     static let historyMaxHeight: CGFloat = 320
     static let maxHeightFraction: CGFloat = 0.6
 
+    /// True only when a stopped handover card returned unsent text into the field (keeps ordinary "Stopped" unchanged).
+    static func usesStoppedRestoredField(surface: CommandBarSurface, outcome: CommandBarOutcome?,
+                                         stoppedHeadlineOverride: String?, input: String) -> Bool {
+        surface == .finished && outcome == .stopped && stoppedHeadlineOverride != nil && !input.isEmpty
+    }
+
     static func radius(for surface: CommandBarSurface) -> CGFloat {
         surface == .resting ? restingRadius : expandedRadius
     }
@@ -55,11 +61,14 @@ struct CommandPanelView: View {
             && !model.phase.isBusy
             && model.confirmation == nil
             && model.appleSpeechRequestID == nil
+            && model.handoverOffer == nil
             && model.clipStatus == nil
             && !(model.isListening && model.isPushToTalkSession)
         let showsSheetBelowChecking = !model.usesHybridCard && model.sheetIsVisible
             && model.surface != .typing
             && (model.surface != .finished || model.latestReply != nil)
+        let substitutionLine = (surface != .confirming && surface != .resting && surface != .clip)
+            ? model.substitutionText() : nil
         VStack(spacing: 0) {
             if model.usesHybridCard && model.latestReply != nil {
                 HybridCommandBar(model: model, controlHeight: controlHeight)
@@ -72,12 +81,18 @@ struct CommandPanelView: View {
                 .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { controlHeight = $0 }
             if showsModelChecking, let checkingID = model.checkingModelID {
                 CommandBarModelCheckingRow(modelID: checkingID, onCancel: model.onCancelModelSelection)
-                    .padding(.bottom, showsSheetBelowChecking ? CommandPanelView.sheetSpacing : CommandPanelView.sheetBottom)
+                    .padding(.bottom, (showsSheetBelowChecking || substitutionLine != nil) ? CommandPanelView.sheetSpacing : CommandPanelView.sheetBottom)
+                    .transition(.identity)
+            }
+            if let substitutionLine {
+                // Always under the control area (status/field/pills), and above History when shown.
+                CommandBarSubstitutionRow(text: substitutionLine, hybrid: model.usesHybridCard,
+                                          hasSheetBelow: !model.usesHybridCard && model.sheetIsVisible)
                     .transition(.identity)
             }
             if model.usesHybridCard, model.checkingModelID == nil, let hint = model.setupHint,
                !model.phase.isBusy, !model.isListening, model.confirmation == nil,
-               model.appleSpeechRequestID == nil, model.clipStatus == nil {
+               model.appleSpeechRequestID == nil, model.handoverOffer == nil, model.clipStatus == nil {
                 CommandBarHint(text: hint, actionTitle: model.setupHintActionTitle,
                                actionHintKey: model.setupHintActionHintKey, onAction: model.onSetupHintAction)
                     .padding(.bottom, CommandPanelView.sheetBottom)
@@ -162,6 +177,13 @@ private struct CommandBarRows: View {
             return FieldRow(glyph: .ember, placeholder: model.surface == .conversation ? l10n.tr("bar.prompt.followup") : prompt, isFirst: true)
         case .error where model.panelIsKey:
             return FieldRow(glyph: .error, placeholder: l10n.tr("bar.prompt.what_to_do"), isFirst: true)
+        case .finished where CommandPanelView.usesStoppedRestoredField(
+            surface: model.surface,
+            outcome: model.outcome,
+            stoppedHeadlineOverride: model.stoppedHeadlineOverride,
+            input: model.input
+        ):
+            return FieldRow(glyph: .ember, placeholder: l10n.tr("bar.prompt.what_to_do"), isFirst: false)
         case .steering:
             return FieldRow(glyph: .none, placeholder: l10n.tr("bar.prompt.steer"), isFirst: false)
         default:
@@ -359,7 +381,9 @@ private struct CommandBarStatusRow: View {
     private var glyph: CommandBarGlyphKind {
         switch model.surface {
         case .confirming: return .hand
-        case .error: return .error
+        case .error:
+            if case .unknownCritical = model.errorKind { return .notice }
+            return .error
         case .finished: return model.outcome == .stopped ? .stopped : .check
         default:
             switch model.phase {
@@ -394,7 +418,12 @@ private struct CommandBarStatusRow: View {
                                       tooltip: model.latencyText)
                     CommandBarStopButton { model.onStop() }
                 }
-            } else if model.surface == .finished {
+            } else if model.surface == .finished && !CommandPanelView.usesStoppedRestoredField(
+                surface: model.surface,
+                outcome: model.outcome,
+                stoppedHeadlineOverride: model.stoppedHeadlineOverride,
+                input: model.input
+            ) {
                 HStack(spacing: 6) {
                     if let reply = model.latestReply {
                         CommandBarCopyReply(text: reply.text)
@@ -479,7 +508,7 @@ private struct CommandBarFieldRow: View {
 // MARK: - Glyphs
 
 private enum CommandBarGlyphKind: Equatable {
-    case none, ember, emberBreathing, ring, arc, hand, check, stopped, error, pause, info
+    case none, ember, emberBreathing, ring, arc, hand, notice, check, stopped, error, pause, info
     /// Recording the screen and the Mac's sound (an Astra clip): red, unlike the microphone's ember.
     case record
 }
@@ -513,6 +542,8 @@ private struct CommandBarGlyph: View {
                 CommandBarArc()
             case .hand:
                 Image(systemName: "hand.raised.fill").font(.system(size: 12)).foregroundStyle(Color.uiNotice)
+            case .notice:
+                Image(systemName: "questionmark.circle.fill").font(.system(size: 14)).foregroundStyle(Color.uiNotice)
             case .check:
                 Image(systemName: "checkmark.circle.fill").font(.system(size: 14)).foregroundStyle(Color.uiAccent)
             case .stopped:
@@ -543,7 +574,7 @@ private struct CommandBarGlyph: View {
         case .none, .ember, .ring: return L10n.tr("bar.glyph.ready")
         case .emberBreathing: return L10n.tr("bar.glyph.thinking")
         case .arc: return L10n.tr("bar.glyph.working")
-        case .hand: return L10n.tr("bar.glyph.confirm")
+        case .hand, .notice: return L10n.tr("bar.glyph.confirm")
         case .check: return L10n.tr("bar.glyph.done")
         case .stopped: return L10n.tr("bar.glyph.stopped")
         case .error: return L10n.tr("bar.glyph.error")
@@ -968,16 +999,44 @@ private struct CommandBarSheet: View {
                             .transition(.identity)
                     }
                 case .confirming:
-                    if let requestID = model.appleSpeechRequestID {
+                    if let offer = model.handoverOffer, let requestID = model.handoverRequestID {
+                        CommandBarHandoverCard(
+                            requestID: requestID,
+                            offer: offer,
+                            shownAt: model.handoverShownAtDate,
+                            notice: model.handoverNotice,
+                            countdownBucket: model.handoverCountdownBucket,
+                            showsEscapeKey: model.panelIsKey,
+                            focus: model.handoverFocus,
+                            privateInCapture: model.handoverPrivateInCapture,
+                            maxCardHeight: model.maxCardHeight,
+                            onMinimize: model.onMinimize,
+                            onAnswer: model.onHandoverAnswer
+                        )
+                        .id(requestID)
+                        .transition(.identity)
+                    } else if let requestID = model.appleSpeechRequestID {
                         CommandBarAppleSpeechConsentCard(
                             requestID: requestID,
                             attemptRefused: model.appleSpeechAttemptRefused,
+                            voiceRefusal: model.appleSpeechVoiceRefusal,
                             showsStop: model.phase.isBusy,
                             onStop: model.onStop,
                             onMinimize: model.onMinimize,
                             onAnswer: model.onAppleSpeechAnswer
                         )
                         .id(requestID)
+                        .transition(.identity)
+                    } else if let standbyCard = model.standbyConsentCard {
+                        CommandBarStandbyConsentCard(
+                            card: standbyCard,
+                            showsEscapeKey: model.panelIsKey,
+                            showsStop: model.phase.isBusy,
+                            onStop: model.onStop,
+                            onMinimize: model.onMinimize,
+                            onAnswer: model.onStandbyConsentAnswer
+                        )
+                        .id(standbyCard.id)
                         .transition(.identity)
                     } else if let question = model.confirmation {
                         let confirmationID = model.confirmationID ?? UUID()
@@ -996,6 +1055,7 @@ private struct CommandBarSheet: View {
                                 answer: model.confirmationAnswer,
                                 focus: model.confirmationFocus,
                                 attemptRefused: model.confirmationAttemptRefused,
+                                voiceRefusal: model.confirmationVoiceRefusal,
                                 privateInCapture: model.confirmationPrivateInCapture,
                                 maxCardHeight: model.maxCardHeight,
                                 onStop: model.onStop,
@@ -1291,15 +1351,30 @@ private struct CommandBarHistory: View {
             CommandBarFadingScroll(maxHeight: CommandPanelView.historyMaxHeight, fade: 20, pinnedID: messages.last?.id) {
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(Array(messages.enumerated()), id: \.element.id) { index, message in
+                        let isNewestError = message.id == newestErrorID
+                        let isUnknownCritical: Bool = {
+                            if case .unknownCritical = model.errorKind { return true }
+                            return false
+                        }()
+                        let isLimitNoSuccessor = isNewestError && model.errorKind == .limitNoSuccessor
+                        let errorActions: CommandBarErrorActions? = (isNewestError && !isUnknownCritical)
+                            ? CommandBarErrorActions(
+                                retryInstruction: model.retryInstruction,
+                                retryEnabled: model.checkingModelID == nil,
+                                settingsTitle: isLimitNoSuccessor ? l10n.tr("limit.error.choose_successor") : nil,
+                                settingsHintKey: isLimitNoSuccessor ? "limit.error.choose_successor_hint" : nil,
+                                onRetry: { model.onRetry() },
+                                onSettings: isLimitNoSuccessor
+                                    ? { model.onOpenAISetupTarget(.limit) }
+                                    : { model.onSettings() }
+                            )
+                            : nil
                         CommandBarHistoryItem(
                             message: message,
                             isStreaming: message.id == streamingID,
                             l10nRevision: l10n.revision,
-                            actions: message.id == newestErrorID
-                                ? CommandBarErrorActions(retryInstruction: model.retryInstruction,
-                                                         retryEnabled: model.checkingModelID == nil,
-                                                         onRetry: { model.onRetry() }, onSettings: { model.onSettings() })
-                                : nil)
+                            actions: errorActions,
+                            primarySettingsButton: isLimitNoSuccessor)
                             .equatable()
                             .padding(.top, index == 0 ? 0 : Self.spacing(after: messages[index - 1], before: message))
                             .id(message.id)
@@ -1337,30 +1412,38 @@ private struct CommandBarHistoryItem: View, Equatable {
     let isStreaming: Bool
     let l10nRevision: UInt64
     let actions: CommandBarErrorActions?
+    var primarySettingsButton = false
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Group {
-                switch message.role {
-                case .user: Text(L10n.tr(message.isSteer ? "bar.message.you_steer" : "bar.message.you")).foregroundStyle(.secondary)
-                case .agent: Text("Hyperglide").foregroundStyle(Color.uiAccent)
-                case .error: Text(L10n.tr("bar.message.error")).foregroundStyle(Color.red)
+        if message.role == .handover {
+            CommandBarHandoverDivider(successorName: message.text)
+                .padding(.leading, CommandPanelView.sheetTextTrailing + CommandPanelView.historyNameWidth + 10)
+                .padding(.trailing, CommandPanelView.sheetTextTrailing)
+        } else {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Group {
+                    switch message.role {
+                    case .user: Text(L10n.tr(message.isSteer ? "bar.message.you_steer" : "bar.message.you")).foregroundStyle(.secondary)
+                    case .agent: Text("Hyperglide").foregroundStyle(Color.uiAccent)
+                    case .error: Text(L10n.tr("bar.message.error")).foregroundStyle(Color.red)
+                    case .handover: EmptyView()
+                    }
+                }
+                .font(.system(size: 12, weight: .semibold))
+                .frame(width: CommandPanelView.historyNameWidth, alignment: .leading)
+                VStack(alignment: .leading, spacing: 0) {
+                    text
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if let actions {
+                        CommandBarErrorButtons(actions: actions, primarySettingsButton: primarySettingsButton)
+                            .padding(.top, CommandPanelView.sheetSpacing)
+                    }
                 }
             }
-            .font(.system(size: 12, weight: .semibold))
-            .frame(width: CommandPanelView.historyNameWidth, alignment: .leading)
-            VStack(alignment: .leading, spacing: 0) {
-                text
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                if let actions {
-                    CommandBarErrorButtons(actions: actions)
-                        .padding(.top, CommandPanelView.sheetSpacing)
-                }
-            }
+            .padding(.horizontal, CommandPanelView.sheetTextTrailing)
         }
-        .padding(.horizontal, CommandPanelView.sheetTextTrailing)
     }
 
     @ViewBuilder private var text: some View {
@@ -1379,25 +1462,94 @@ private struct CommandBarHistoryItem: View, Equatable {
                 .font(.system(size: 13))
                 .foregroundStyle(.primary)
                 .lineSpacing(2)
+        case .handover:
+            EmptyView()
         }
+    }
+}
+
+/// "Continuing with: <successor>" divider rendered between tasks/turns in the history list.
+struct CommandBarHandoverDivider: View {
+    let successorName: String
+    @ObservedObject private var l10n = AppLocalization.shared
+
+    var body: some View {
+        let label = l10n.format("limit.history.next", successorName)
+        HStack(spacing: 10) {
+            Rectangle()
+                .fill(SettingsTheme.hairline)
+                .frame(height: 1)
+                .accessibilityHidden(true)
+            Text(label)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(SettingsTheme.inkSecondary)
+                .fixedSize()
+            Rectangle()
+                .fill(SettingsTheme.hairline)
+                .frame(height: 1)
+                .accessibilityHidden(true)
+        }
+        .padding(.vertical, 12)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(label)
+    }
+}
+
+/// Subtle footer row naming the active plan-limit substitute (under controls, above History when shown).
+struct CommandBarSubstitutionRow: View {
+    let text: String
+    let hybrid: Bool
+    var hasSheetBelow = false
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "arrow.turn.down.right")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(SettingsTheme.inkSecondary)
+                .accessibilityHidden(true)
+            Text(text)
+                .font(.system(size: 11.5))
+                .foregroundStyle(SettingsTheme.inkSecondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.leading, hybrid ? 21 : CommandPanelView.textColumnX)
+        .padding(.trailing, hybrid ? 21 : CommandPanelView.sheetTextTrailing)
+        .padding(.bottom, hasSheetBelow ? CommandPanelView.sheetSpacing : (hybrid ? 14 : 12))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(text)
     }
 }
 
 private struct CommandBarErrorButtons: View {
     let actions: CommandBarErrorActions
+    /// When true, renders "Try again" as secondary on the left and the settings/repair button as prominent on the right.
+    var primarySettingsButton = false
     @ObservedObject private var l10n = AppLocalization.shared
 
     var body: some View {
         let settingsTitle = actions.settingsTitle ?? l10n.tr("bar.error.settings")
         HStack(spacing: CommandPanelView.controlGap) {
             Spacer(minLength: 0)
-            CommandBarTextButton(title: settingsTitle, prominent: false) { actions.onSettings() }
-                .accessibilityLabel(settingsTitle)
-                .accessibilityHint(actions.settingsHintKey.map { l10n.tr($0) } ?? "")
-            if actions.retryInstruction != nil {
-                CommandBarTextButton(title: l10n.tr("bar.error.try_again"), prominent: true) { actions.onRetry() }
-                    .disabled(!actions.retryEnabled)
-                    .inWindowHint(l10n.tr("bar.error.try_again_hint"))
+            if primarySettingsButton {
+                if actions.retryInstruction != nil {
+                    CommandBarTextButton(title: l10n.tr("bar.error.try_again"), prominent: false) { actions.onRetry() }
+                        .disabled(!actions.retryEnabled)
+                        .inWindowHint(l10n.tr("bar.error.try_again_hint"))
+                }
+                CommandBarTextButton(title: settingsTitle, prominent: true) { actions.onSettings() }
+                    .accessibilityLabel(settingsTitle)
+                    .accessibilityHint(actions.settingsHintKey.map { l10n.tr($0) } ?? "")
+            } else {
+                CommandBarTextButton(title: settingsTitle, prominent: false) { actions.onSettings() }
+                    .accessibilityLabel(settingsTitle)
+                    .accessibilityHint(actions.settingsHintKey.map { l10n.tr($0) } ?? "")
+                if actions.retryInstruction != nil {
+                    CommandBarTextButton(title: l10n.tr("bar.error.try_again"), prominent: true) { actions.onRetry() }
+                        .disabled(!actions.retryEnabled)
+                        .inWindowHint(l10n.tr("bar.error.try_again_hint"))
+                }
             }
         }
         .padding(.trailing, CommandPanelView.buttonRowTrailing)
@@ -1408,6 +1560,7 @@ private struct CommandBarErrorButtons: View {
 private struct CommandBarErrorBody: View {
     @ObservedObject var model: CommandPanelModel
     let message: CommandPanelModel.Message
+    @ObservedObject private var l10n = AppLocalization.shared
 
     private var repairAction: (title: String, hintKey: String?, action: () -> Void)? {
         guard model.checkingModelID == nil,
@@ -1423,6 +1576,11 @@ private struct CommandBarErrorBody: View {
     }
 
     var body: some View {
+        let isUnknownCritical: Bool = {
+            if case .unknownCritical = model.errorKind { return true }
+            return false
+        }()
+        let isLimitNoSuccessor = model.errorKind == .limitNoSuccessor
         let repair = repairAction
         VStack(alignment: .leading, spacing: 0) {
             Text(CommandPanelCommandText.attributed(message.text, baseSize: 13, cached: true))
@@ -1434,15 +1592,22 @@ private struct CommandBarErrorBody: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.leading, CommandPanelView.textColumnX)
                 .padding(.trailing, CommandPanelView.sheetTextTrailing)
-            CommandBarErrorButtons(actions: CommandBarErrorActions(
-                retryInstruction: model.retryInstruction,
-                retryEnabled: model.checkingModelID == nil,
-                settingsTitle: repair?.title,
-                settingsHintKey: repair?.hintKey,
-                onRetry: { model.onRetry() },
-                onSettings: repair?.action ?? { model.onSettings() }
-            ))
-            .padding(.top, 14)
+            if !isUnknownCritical {
+                CommandBarErrorButtons(
+                    actions: CommandBarErrorActions(
+                        retryInstruction: model.retryInstruction,
+                        retryEnabled: model.checkingModelID == nil,
+                        settingsTitle: isLimitNoSuccessor ? l10n.tr("limit.error.choose_successor") : repair?.title,
+                        settingsHintKey: isLimitNoSuccessor ? "limit.error.choose_successor_hint" : repair?.hintKey,
+                        onRetry: { model.onRetry() },
+                        onSettings: isLimitNoSuccessor
+                            ? { model.onOpenAISetupTarget(.limit) }
+                            : (repair?.action ?? { model.onSettings() })
+                    ),
+                    primarySettingsButton: isLimitNoSuccessor
+                )
+                .padding(.top, 14)
+            }
         }
         .padding(.bottom, CommandPanelView.sheetBottom)
     }
@@ -1486,6 +1651,7 @@ private struct CommandBarConfirm: View {
     let answer: ConsentAnswer
     let focus: ConfirmationButton?
     let attemptRefused: Bool
+    var voiceRefusal: String? = nil
     let privateInCapture: Bool
     let maxCardHeight: CGFloat
     let onStop: () -> Void
@@ -1891,7 +2057,9 @@ private struct CommandBarConfirm: View {
             CommandBarAttemptRefusedNote(text: clickOnly)
                 .opacity(0)
                 .accessibilityHidden(true)
-            if attemptRefused {
+            if let voiceRefusal {
+                CommandBarAttemptRefusedNote(text: voiceRefusal, symbol: "mic.fill")
+            } else if attemptRefused {
                 CommandBarAttemptRefusedNote(text: refusedText)
             }
         }
@@ -2408,10 +2576,11 @@ private struct ConsentFileRowView: View {
 
 private struct CommandBarAttemptRefusedNote: View {
     let text: String
+    var symbol: String = "exclamationmark.circle.fill"
 
     var body: some View {
         HStack(alignment: .top, spacing: 6) {
-            Image(systemName: "exclamationmark.circle.fill")
+            Image(systemName: symbol)
                 .font(.system(size: 12))
                 .foregroundStyle(SettingsTheme.ink)
                 .padding(.top, 1.5)
@@ -2435,6 +2604,7 @@ private struct CommandBarAttemptRefusedNote: View {
 private struct CommandBarAppleSpeechConsentCard: View {
     let requestID: UUID
     let attemptRefused: Bool
+    var voiceRefusal: String? = nil
     let showsStop: Bool
     let onStop: () -> Void
     let onMinimize: () -> Void
@@ -2509,7 +2679,9 @@ private struct CommandBarAppleSpeechConsentCard: View {
                     CommandBarAttemptRefusedNote(text: l10n.tr("speech.consent.attempt_refused"))
                         .opacity(0)
                         .accessibilityHidden(true)
-                    if attemptRefused {
+                    if let voiceRefusal {
+                        CommandBarAttemptRefusedNote(text: voiceRefusal, symbol: "mic.fill")
+                    } else if attemptRefused {
                         CommandBarAttemptRefusedNote(text: l10n.tr("speech.consent.attempt_refused"))
                     } else {
                         instructionText
@@ -2587,6 +2759,622 @@ private struct CommandBarAppleSpeechConsentCard: View {
             onAnswer(requestID, .allow)
         }
         .accessibilityHint(l10n.tr("speech.consent.action.allow_hint"))
+    }
+}
+
+// MARK: - Standby First-Enable Consent Card (C1)
+
+/// First-enable disclosure card shown in the bar before opening standby's continuous microphone.
+/// Follows `CommandBarAppleSpeechConsentCard` and `ConsentCardMetrics`: no text field, Return never
+/// approves, microphone stays closed until "Turn on" is deliberately clicked or Space-pressed.
+private struct CommandBarStandbyConsentCard: View {
+    let card: StandbyConsentCard
+    let showsEscapeKey: Bool
+    let showsStop: Bool
+    let onStop: () -> Void
+    let onMinimize: () -> Void
+    let onAnswer: (UUID, StandbyConsentChoice) -> Void
+    @ObservedObject private var l10n = AppLocalization.shared
+
+    private static let disclosures: [(symbol: String, key: String)] = [
+        ("mic.fill", "standby.card.microphone"),
+        ("ear", "standby.card.phrase"),
+        ("trash", "standby.card.discards"),
+        ("person.2", "standby.card.any_voice"),
+        ("sparkles", "standby.card.goes_to_ai"),
+    ]
+
+    private var needsModelDownload: Bool {
+        if case .notDownloaded = card.modelStatus { return true }
+        return false
+    }
+
+    private var failedMessage: String? {
+        guard case .failed(let message) = card.modelStatus else { return nil }
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? l10n.tr("standby.card.download_failed") : trimmed
+    }
+
+    private var isModelBusy: Bool {
+        switch card.modelStatus {
+        case .downloading, .preparing: return true
+        default: return false
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .top, spacing: 0) {
+                Image(systemName: "questionmark.circle.fill")
+                    .font(.system(size: 16))
+                    .foregroundStyle(Color.uiNotice)
+                    .frame(width: CommandPanelView.glyphWidth)
+                    .padding(.top, 2)
+                    .padding(.leading, ConsentCardMetrics.inset)
+                    .padding(.trailing, CommandPanelView.glyphGap)
+                    .accessibilityHidden(true)
+                Text(l10n.tr("standby.card.title"))
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(SettingsTheme.ink)
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityAddTraits(.isHeader)
+                HStack(spacing: 6) {
+                    if showsStop {
+                        CommandBarQuietStopButton(action: onStop)
+                    }
+                    CommandBarQuietMinimizeButton(action: onMinimize)
+                }
+                .fixedSize()
+                .padding(.leading, 8)
+            }
+            .padding(.trailing, ConsentCardMetrics.inset)
+
+            VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: ConsentCardMetrics.rowGap) {
+                    ForEach(Self.disclosures, id: \.key) { row in
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: row.symbol)
+                                .font(.system(size: 13))
+                                .foregroundStyle(SettingsTheme.inkSecondary)
+                                .frame(width: 16, alignment: .center)
+                                .padding(.top, 1.5)
+                                .accessibilityHidden(true)
+                            Text(l10n.tr(row.key))
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(SettingsTheme.inkSecondary)
+                                .lineSpacing(2)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+                .padding(.top, ConsentCardMetrics.titleToFirstGroup)
+
+                if let languageName = card.unsupportedLanguageName {
+                    Text(l10n.format("standby.card.language", languageName))
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(SettingsTheme.ink)
+                        .lineSpacing(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, ConsentCardMetrics.groupGap)
+                } else if let errorMessage = failedMessage {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 13))
+                            .foregroundStyle(Color.uiNotice)
+                            .frame(width: 16, alignment: .center)
+                            .padding(.top, 1.5)
+                            .accessibilityHidden(true)
+                        Text(errorMessage)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(SettingsTheme.ink)
+                            .lineSpacing(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.top, ConsentCardMetrics.groupGap)
+                } else if needsModelDownload {
+                    Text(l10n.tr("standby.card.needs_model"))
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(SettingsTheme.ink)
+                        .lineSpacing(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, ConsentCardMetrics.groupGap)
+                } else if case .downloading(let fraction) = card.modelStatus {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text(l10n.format("voice.model.detail.downloading", String(Int(fraction * 100))))
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(SettingsTheme.ink)
+                            .monospacedDigit()
+                    }
+                    .padding(.top, ConsentCardMetrics.groupGap)
+                } else if card.modelStatus == .preparing {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text(l10n.tr("voice.model.detail.preparing"))
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(SettingsTheme.ink)
+                    }
+                    .padding(.top, ConsentCardMetrics.groupGap)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(l10n.tr("standby.card.until_quit"))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(SettingsTheme.inkSecondary)
+                        .lineSpacing(1.5)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    ZStack(alignment: .leading) {
+                        instructionText.opacity(0).accessibilityHidden(true)
+                        CommandBarAttemptRefusedNote(text: l10n.tr("speech.consent.attempt_refused"))
+                            .opacity(0).accessibilityHidden(true)
+                        if let voiceRefusal = card.voiceRefusal {
+                            CommandBarAttemptRefusedNote(text: voiceRefusal, symbol: "mic.fill")
+                        } else if card.attemptRefused {
+                            CommandBarAttemptRefusedNote(text: l10n.tr("speech.consent.attempt_refused"))
+                        } else {
+                            instructionText
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.top, ConsentCardMetrics.groupGap)
+            }
+            .padding(.leading, ConsentCardMetrics.textLeading)
+            .padding(.trailing, ConsentCardMetrics.inset)
+
+            HStack(spacing: CommandPanelView.controlGap) {
+                Spacer(minLength: 0)
+                CommandBarTextButton(
+                    title: l10n.tr("standby.card.not_now"),
+                    prominent: false,
+                    key: "esc",
+                    showsKey: showsEscapeKey
+                ) {
+                    onAnswer(card.id, .notNow)
+                }
+                .fixedSize()
+
+                if card.unsupportedLanguageName == nil, !isModelBusy {
+                    if failedMessage != nil {
+                        CommandBarTextButton(
+                            title: l10n.tr("standby.card.retry"),
+                            prominent: true
+                        ) {
+                            onAnswer(card.id, .downloadModel)
+                        }
+                        .fixedSize()
+                    } else if needsModelDownload {
+                        CommandBarTextButton(
+                            title: l10n.format("standby.card.download", card.downloadSize),
+                            prominent: true
+                        ) {
+                            onAnswer(card.id, .downloadModel)
+                        }
+                        .fixedSize()
+                    } else {
+                        CommandBarTextButton(
+                            title: l10n.tr("standby.card.turn_on"),
+                            prominent: true
+                        ) {
+                            onAnswer(card.id, .turnOn)
+                        }
+                        .accessibilityHint(l10n.tr("standby.card.turn_on_hint"))
+                        .fixedSize()
+                    }
+                }
+            }
+            .padding(.top, ConsentCardMetrics.scopeToButtonsGap)
+            .padding(.leading, ConsentCardMetrics.inset)
+            .padding(.trailing, ConsentCardMetrics.inset)
+        }
+        .padding(.top, ConsentCardMetrics.inset)
+        .padding(.bottom, ConsentCardMetrics.inset)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(l10n.tr("standby.card.title"))
+        .onChange(of: card.attemptRefused) { _, refused in
+            if refused {
+                AccessibilityNotification.Announcement(l10n.tr("speech.consent.attempt_refused")).post()
+            }
+        }
+    }
+
+    private var instructionText: some View {
+        Text(l10n.tr("speech.consent.instruction"))
+            .font(.system(size: 11.5))
+            .foregroundStyle(SettingsTheme.inkSecondary)
+            .lineSpacing(1.5)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+// MARK: - Plan-limit handover card (Preview 10)
+
+/// Handover card modeled on `CommandBarAppleSpeechConsentCard`: no text field, Return never approves,
+/// double 0.4 s deliberate-input guard enforced by `CommandPanelController`, and fixed 55 pt status slot
+/// so readiness transitions never shift the layout.
+private struct CommandBarHandoverCard: View {
+    let requestID: UUID
+    let offer: HandoverOffer
+    let shownAt: Date
+    let notice: HandoverCardNotice
+    let countdownBucket: Int
+    let showsEscapeKey: Bool
+    let focus: HandoverButton?
+    let privateInCapture: Bool
+    let maxCardHeight: CGFloat
+    let onMinimize: () -> Void
+    let onAnswer: (UUID, HandoverChoice) -> Void
+    @ObservedObject private var l10n = AppLocalization.shared
+    @State private var headerHeight: CGFloat = 0
+    @State private var lowerHeight: CGFloat = 0
+    @AccessibilityFocusState private var spokenFocus: HandoverButton?
+
+    private var primaryName: String { offer.limitedProvider == .claude ? "Claude" : "Codex" }
+    private var successorName: String { offer.successor.providerName }
+    private var isReady: Bool { offer.readiness == .ready }
+    private var language: ResolvedInterfaceLanguage { l10n.language }
+
+    private var titleText: String {
+        if offer.resetDateIsTrusted {
+            let when = HandoverLimitFormatting.whenClause(for: offer.resetsAt, now: shownAt, language: language)
+            return l10n.format("limit.card.title", primaryName, when, successorName, offer.successor.modelDisplayName)
+        }
+        return l10n.format("limit.card.title_no_date", primaryName, successorName, offer.successor.modelDisplayName)
+    }
+
+    private var untilLabel: String {
+        HandoverLimitFormatting.untilFragment(
+            for: offer.resetsAt,
+            now: shownAt,
+            resetDateIsTrusted: offer.resetDateIsTrusted,
+            language: language
+        )
+    }
+
+    private var useUntilTitle: String {
+        l10n.format("limit.card.use_until", successorName, untilLabel)
+    }
+
+    private var attributedBody: AttributedString {
+        let full = l10n.format("limit.card.body", successorName)
+        var result = AttributedString(full)
+        result.font = .system(size: 12.5, weight: .regular)
+        result.foregroundColor = SettingsTheme.inkSecondary
+        if let range = result.range(of: successorName) {
+            result[range].font = .system(size: 12.5, weight: .medium)
+            result[range].foregroundColor = SettingsTheme.ink
+        }
+        return result
+    }
+
+    private var addressValue: String? {
+        if offer.successor.isLoopback { return l10n.tr("limit.this_mac") }
+        return offer.successor.destinationAddress
+    }
+
+    private var countdownText: String {
+        if countdownBucket == 0 {
+            return l10n.tr("limit.card.countdown_last")
+        }
+        return l10n.format("limit.card.countdown", String(countdownBucket))
+    }
+
+    private var scrollMaxHeight: CGFloat {
+        guard maxCardHeight.isFinite else { return .infinity }
+        let header = headerHeight > 0 ? headerHeight : 44
+        let lower = lowerHeight > 0 ? lowerHeight : 196
+        let chrome = ConsentCardMetrics.inset * 2 + header + lower + ConsentCardMetrics.titleToFirstGroup
+        return max(44, maxCardHeight - chrome)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            headerRow
+                .onGeometryChange(for: CGFloat.self, of: { ceil($0.size.height) }) { headerHeight = $0 }
+
+            CommandBarConfirmScroll(maxHeight: scrollMaxHeight) {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(attributedBody)
+                        .lineSpacing(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    if let addressValue {
+                        HStack(alignment: .firstTextBaseline, spacing: ConsentCardMetrics.columnGap) {
+                            Text(l10n.tr("limit.card.address"))
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(SettingsTheme.inkSecondary)
+                            Text(verbatim: addressValue)
+                                .font(.system(size: 12.5,
+                                              weight: .regular,
+                                              design: offer.successor.isLoopback ? .default : .monospaced))
+                                .foregroundStyle(SettingsTheme.ink)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .padding(.top, ConsentCardMetrics.rowGap)
+                    }
+
+                    if !offer.resetDateIsTrusted {
+                        Text(l10n.format("limit.card.no_date_note", primaryName, untilLabel, primaryName))
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(SettingsTheme.inkSecondary)
+                            .lineSpacing(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.top, ConsentCardMetrics.rowGap)
+                    }
+                }
+            }
+            .padding(.top, ConsentCardMetrics.titleToFirstGroup)
+            .padding(.leading, ConsentCardMetrics.textLeading)
+            .padding(.trailing, ConsentCardMetrics.inset)
+
+            VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: 0) {
+                    readinessBlock
+                        .padding(.top, ConsentCardMetrics.groupGap)
+
+                    noticeSlot
+                        .padding(.top, ConsentCardMetrics.groupGap)
+
+                    Text(countdownText)
+                        .font(.system(size: 11.5).monospacedDigit())
+                        .foregroundStyle(SettingsTheme.inkSecondary)
+                        .padding(.top, 2)
+                }
+                .padding(.leading, ConsentCardMetrics.textLeading)
+                .padding(.trailing, ConsentCardMetrics.inset)
+
+                buttonRow
+                    .padding(.top, ConsentCardMetrics.scopeToButtonsGap)
+                    .padding(.leading, ConsentCardMetrics.inset)
+                    .padding(.trailing, ConsentCardMetrics.inset)
+            }
+            .onGeometryChange(for: CGFloat.self, of: { ceil($0.size.height) }) { lowerHeight = $0 }
+        }
+        .padding(.top, ConsentCardMetrics.inset)
+        .padding(.bottom, ConsentCardMetrics.inset)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(titleText)
+        .onAppear {
+            AccessibilityNotification.Announcement("\(titleText) \(l10n.format("limit.card.body", successorName))").post()
+        }
+        .onChange(of: focus) { _, button in
+            if let button { spokenFocus = button }
+        }
+        .onChange(of: offer.readiness) { oldState, newState in
+            guard oldState != newState else { return }
+            switch newState {
+            case .ready:
+                AccessibilityNotification.Announcement(l10n.format("limit.card.ready", successorName)).post()
+            case let .failed(reason):
+                AccessibilityNotification.Announcement("\(l10n.format("limit.card.not_ready", successorName)) \(reason)").post()
+            case .checking:
+                break
+            }
+        }
+        .onChange(of: notice) { oldNotice, newNotice in
+            guard oldNotice != newNotice else { return }
+            switch newNotice {
+            case .chooseOnCard:
+                AccessibilityNotification.Announcement(l10n.tr("limit.card.choose_on_card")).post()
+            case .attemptRefused:
+                AccessibilityNotification.Announcement(l10n.tr("limit.card.attempt_refused")).post()
+            case .approveByClick:
+                AccessibilityNotification.Announcement(l10n.tr("standby.approve_by_click")).post()
+            case .none:
+                break
+            }
+        }
+        .onChange(of: countdownBucket) { oldBucket, newBucket in
+            if oldBucket != 0 && newBucket == 0 {
+                AccessibilityNotification.Announcement(l10n.tr("limit.card.countdown_last")).post()
+            }
+        }
+    }
+
+    private var headerRow: some View {
+        HStack(alignment: .top, spacing: 0) {
+            Image(systemName: "questionmark.circle.fill")
+                .font(.system(size: 16))
+                .foregroundStyle(Color.uiNotice)
+                .frame(width: CommandPanelView.glyphWidth)
+                .padding(.top, 2)
+                .padding(.leading, ConsentCardMetrics.inset)
+                .padding(.trailing, CommandPanelView.glyphGap)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: ConsentCardMetrics.titleToBadgeGap) {
+                Text(verbatim: titleText)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(SettingsTheme.ink)
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityAddTraits(.isHeader)
+                if privateInCapture {
+                    HStack(spacing: 5) {
+                        Image(systemName: "eye.slash.fill")
+                            .font(.system(size: 11))
+                            .accessibilityHidden(true)
+                        Text(l10n.tr("bar.confirm.private_badge"))
+                            .font(.system(size: 11.5))
+                    }
+                    .foregroundStyle(SettingsTheme.inkSecondary)
+                    .accessibilityElement(children: .combine)
+                }
+            }
+            CommandBarQuietMinimizeButton(action: onMinimize)
+                .padding(.leading, 8)
+        }
+        .padding(.trailing, ConsentCardMetrics.inset)
+    }
+
+    /// Fixed 55 pt minimum height so switching between checking and ready never shifts the card.
+    private var readinessBlock: some View {
+        VStack(alignment: .leading, spacing: ConsentCardMetrics.rowGap) {
+            switch offer.readiness {
+            case .checking:
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .scaleEffect(0.75)
+                        .frame(width: 14, height: 14)
+                        .accessibilityHidden(true)
+                    Text(l10n.format("limit.card.checking", successorName))
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(SettingsTheme.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                scopeText
+            case .ready:
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 13))
+                        .foregroundStyle(SettingsTheme.ink)
+                        .accessibilityHidden(true)
+                    Text(l10n.format("limit.card.ready", successorName))
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(SettingsTheme.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                scopeText
+            case let .failed(reason):
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 13))
+                            .foregroundStyle(SettingsTheme.ink)
+                            .accessibilityHidden(true)
+                        Text(l10n.format("limit.card.not_ready", successorName))
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(SettingsTheme.ink)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Text(verbatim: reason)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(SettingsTheme.inkSecondary)
+                        .lineSpacing(1.5)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.leading, 19)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 55, alignment: .topLeading)
+    }
+
+    private var scopeText: some View {
+        Text(l10n.format("limit.card.scope", useUntilTitle))
+            .font(.system(size: 11.5))
+            .foregroundStyle(SettingsTheme.inkSecondary)
+            .lineSpacing(1.5)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var noticeSlot: some View {
+        ZStack(alignment: .leading) {
+            instructionText.opacity(0).accessibilityHidden(true)
+            CommandBarAttemptRefusedNote(text: l10n.tr("limit.card.choose_on_card"))
+                .opacity(0).accessibilityHidden(true)
+            CommandBarAttemptRefusedNote(text: l10n.tr("limit.card.attempt_refused"))
+                .opacity(0).accessibilityHidden(true)
+            CommandBarAttemptRefusedNote(text: l10n.tr("standby.approve_by_click"), symbol: "mic.fill")
+                .opacity(0).accessibilityHidden(true)
+            switch notice {
+            case .none:
+                instructionText
+            case .chooseOnCard:
+                CommandBarAttemptRefusedNote(text: l10n.tr("limit.card.choose_on_card"))
+            case .attemptRefused:
+                CommandBarAttemptRefusedNote(text: l10n.tr("limit.card.attempt_refused"))
+            case .approveByClick:
+                CommandBarAttemptRefusedNote(text: l10n.tr("standby.approve_by_click"), symbol: "mic.fill")
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var instructionText: some View {
+        Text(l10n.tr("speech.consent.instruction"))
+            .font(.system(size: 11.5))
+            .foregroundStyle(SettingsTheme.inkSecondary)
+            .lineSpacing(1.5)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var buttonRow: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: CommandPanelView.controlGap) {
+                Spacer(minLength: 0)
+                stopButton.fixedSize()
+                useUntilButton.fixedSize()
+                finishButton.fixedSize()
+            }
+            VStack(alignment: .trailing, spacing: CommandPanelView.controlGap) {
+                HStack(spacing: CommandPanelView.controlGap) {
+                    Spacer(minLength: 0)
+                    stopButton.fixedSize()
+                    useUntilButton.fixedSize()
+                }
+                HStack(spacing: CommandPanelView.controlGap) {
+                    Spacer(minLength: 0)
+                    finishButton.fixedSize()
+                }
+            }
+            VStack(alignment: .trailing, spacing: CommandPanelView.controlGap) {
+                HStack(spacing: 0) { Spacer(minLength: 0); stopButton.fixedSize() }
+                HStack(spacing: 0) { Spacer(minLength: 0); useUntilButton.fixedSize() }
+                HStack(spacing: 0) { Spacer(minLength: 0); finishButton.fixedSize() }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func focusRing(_ button: HandoverButton) -> some View {
+        if focus == button {
+            RoundedRectangle(cornerRadius: 10.5, style: .continuous)
+                .strokeBorder(Color.uiAccent, lineWidth: 2)
+                .padding(-4)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+    }
+
+    private var stopButton: some View {
+        CommandBarTextButton(title: l10n.tr("limit.card.stop"), prominent: false,
+                             key: "esc", showsKey: showsEscapeKey) {
+            onAnswer(requestID, .stop)
+        }
+        .accessibilityLabel(l10n.tr("limit.card.stop"))
+        .accessibilityHint(l10n.format("limit.card.stop_hint", successorName))
+        .accessibilityFocused($spokenFocus, equals: .stop)
+        .overlay(focusRing(.stop))
+    }
+
+    private var useUntilButton: some View {
+        CommandBarTextButton(title: useUntilTitle, prominent: false) {
+            onAnswer(requestID, .untilReset)
+        }
+        .disabled(!isReady)
+        .accessibilityLabel(useUntilTitle)
+        .accessibilityHint(l10n.tr("limit.card.use_until_hint"))
+        .accessibilityFocused($spokenFocus, equals: .untilReset)
+        .overlay(focusRing(.untilReset))
+    }
+
+    private var finishButton: some View {
+        CommandBarTextButton(title: l10n.tr("limit.card.finish"), prominent: true) {
+            onAnswer(requestID, .thisTaskOnly)
+        }
+        .disabled(!isReady)
+        .accessibilityLabel(l10n.tr("limit.card.finish"))
+        .accessibilityHint(l10n.tr("limit.card.finish_hint"))
+        .accessibilityFocused($spokenFocus, equals: .thisTask)
+        .overlay(focusRing(.thisTask))
     }
 }
 

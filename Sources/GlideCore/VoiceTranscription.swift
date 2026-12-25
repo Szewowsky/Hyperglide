@@ -67,6 +67,29 @@ public enum ModelTranscriptOutcome: Equatable, Sendable {
     case failed(String)
 }
 
+/// Availability of the dedicated Parakeet standby lane, independent of the dictation model (`VoiceAccuracy`).
+public enum StandbyModelStatus: Equatable, Sendable {
+    case ready
+    case notLoaded
+    case notDownloaded
+    case downloading(Double)
+    case preparing
+    case unsupportedLanguage(String)
+    case failed(String)
+}
+
+/// Result of asking the dedicated Parakeet standby lane to transcribe audio.
+/// Missing model and unsupported language are explicit outcomes: standby never falls back to another model or Apple Speech.
+public enum StandbyTranscriptOutcome: Equatable, Sendable {
+    case text(String)
+    case modelNotDownloaded
+    case modelNotReady
+    case unsupportedLanguage(String)
+    case timedOut
+    case audioUnavailable
+    case failed(String)
+}
+
 /// Which text an utterance is sent with.
 public enum FinalTranscriptSource: Equatable, Sendable {
     case model
@@ -260,6 +283,11 @@ public struct AudioRing: Sendable {
         totalWritten = 0
     }
 
+    /// True when any slot in memory holds a non-zero sample.
+    public var containsNonZeroSamples: Bool {
+        storage.contains { $0 != 0 }
+    }
+
     /// Samples in `range` (absolute positions), or nil if any of it is no longer (or not yet) held.
     public func samples(in range: Range<Int64>) -> [Float]? {
         guard range.lowerBound >= oldestAvailable, range.upperBound <= totalWritten else { return nil }
@@ -299,7 +327,7 @@ public enum UtteranceAudioWindow {
     ///   - end: Current position (the commit).
     ///   - oldestAvailable: The oldest position the buffer still holds.
     public static func select(utteranceStart: Int64, firstVoice: Int64?, end: Int64, oldestAvailable: Int64,
-                              sampleRate: Int) -> Selection {
+                              sampleRate: Int, preRollSeconds: Double = UtteranceAudioWindow.preRollSeconds) -> Selection {
         let maxSamples = Int64(maxSeconds * Double(sampleRate))
         let preRoll = Int64(preRollSeconds * Double(sampleRate))
         guard end > utteranceStart else { return .unavailable }

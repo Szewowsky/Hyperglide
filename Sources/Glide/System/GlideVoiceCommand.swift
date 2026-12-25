@@ -25,6 +25,8 @@ enum GlideVoiceCommand: Equatable, Sendable {
     case newConversation
     /// Starts (true) or ends the hands-free conversation.
     case conversation(Bool)
+    /// Turns wake-phrase standby on (true) or off (false).
+    case standby(Bool)
 
     /// Parses `text` into a direct Glide voice command, or returns `nil` when the utterance
     /// is free-form, negated, or outside the exact command aliases so the model handles it normally.
@@ -80,6 +82,9 @@ enum GlideVoiceCommand: Equatable, Sendable {
         }
         if let on = conversationPhrases[phrase] {
             return .conversation(on)
+        }
+        if let on = standbyPhrases[phrase] {
+            return .standby(on)
         }
         if let model = parseSelectModel(phrase) {
             return .selectModel(model)
@@ -277,6 +282,16 @@ enum GlideVoiceCommand: Equatable, Sendable {
         for (verb, on) in ["wlacz": true, "rozpocznij": true, "wylacz": false, "zakoncz": false] {
             phrases["\(verb) rozmowe"] = on
             phrases["\(verb) rozmowe z hyperglide"] = on
+        }
+        return phrases
+    }()
+
+    static let standbyPhrases: [String: Bool] = {
+        var phrases: [String: Bool] = [:]
+        for (verb, on) in ["wlacz": true, "uruchom": true, "wylacz": false, "zakoncz": false] {
+            phrases["\(verb) czuwanie"] = on
+            phrases["\(verb) czuwanie hyperglide"] = on
+            phrases["\(verb) tryb czuwania"] = on
         }
         return phrases
     }()

@@ -125,12 +125,14 @@ final class AppLauncher {
     /// "opened Safari", and the app when it didn't come to the front in time. Before opening a file or URL that needs approval (see the type comment),
     /// awaits `approve` with a question naming it; `approve` throws to cancel the open.
     /// Throws `AppLauncherError` (with name suggestions), `CancellationError`, or what `approve` throws.
-    func open(_ target: String, approve: (String) async throws -> Void) async throws -> OpenResult {
+    func open(_ target: String, approve: (String) async throws -> Void,
+              onDispatch: @MainActor () -> Void = {}) async throws -> OpenResult {
         let query = Self.query(from: target)
         guard !query.isEmpty else { throw AppLauncherError.emptyTarget }
 
         if let url = Self.explicitURL(from: query) {
             if let prompt = Self.approvalPrompt(for: url) { try await approve(prompt) }
+            onDispatch()
             return try await openURL(url)
         }
 
@@ -138,27 +140,35 @@ final class AppLauncher {
         let aliasKey = Self.aliases[key].map(Self.normalize)
         let running = runningApps()
         if let match = Self.exactRunning(key, in: running) ?? aliasKey.flatMap({ Self.exactRunning($0, in: running) }) {
+            onDispatch()
             return try await launch(.running(match.app, name: match.name))
         }
 
         let installed = await installedAppIndex()
         try Task.checkCancellation()
         if let match = Self.exactInstalled(key, in: installed) ?? aliasKey.flatMap({ Self.exactInstalled($0, in: installed) }) {
+            onDispatch()
             return try await launch(.installed(match.url, name: match.name))
         }
 
         if Self.looksLikeBundleID(query) {
             if let app = NSRunningApplication.runningApplications(withBundleIdentifier: query).first(where: { !$0.isTerminated }) {
+                onDispatch()
                 return try await launch(.running(app, name: app.localizedName ?? query))
             }
             if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: query) {
+                onDispatch()
                 return try await launch(.installed(url, name: url.deletingPathExtension().lastPathComponent))
             }
         }
 
-        if let url = Self.bareDomainURL(from: query) { return try await openURL(url) }
+        if let url = Self.bareDomainURL(from: query) {
+            onDispatch()
+            return try await openURL(url)
+        }
 
         if let match = Self.fuzzyMatch(key, running: running, installed: installed) {
+            onDispatch()
             return try await launch(match)
         }
         throw AppLauncherError.notFound(query, suggestions: Self.suggestions(for: key, running: running, installed: installed))

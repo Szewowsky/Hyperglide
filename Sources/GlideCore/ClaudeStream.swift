@@ -1,5 +1,63 @@
 import Foundation
 
+/// Typed failure kind attached to `TurnResult` so callers never parse error message text.
+public enum TurnErrorKind: Sendable, Equatable {
+    /// A subscription/plan quota limit was reached (Claude Code or Codex), not a transient HTTP 429 or outage.
+    case planLimit(resetsAt: Date?)
+}
+
+/// Bounds and fallback rules for plan-limit reset timestamps.
+public enum PlanLimitReset {
+    /// Used when the backend gave no reliable reset timestamp.
+    public static let fallbackInterval: TimeInterval = 3600
+    /// Timestamps further ahead than this are treated as unreliable (e.g. unit mistakes or clock skew).
+    public static let maxInterval: TimeInterval = 8 * 24 * 3600
+
+    /// Returns `date` only when it lies strictly in the future and at most `maxInterval` ahead of `now`.
+    public static func trustedDate(_ date: Date?, now: Date) -> Date? {
+        guard let date, date > now, date <= now.addingTimeInterval(maxInterval) else { return nil }
+        return date
+    }
+
+    /// Returns a trusted `date`, or `now + fallbackInterval` when missing or unreliable.
+    public static func effectiveDate(_ date: Date?, now: Date) -> Date {
+        trustedDate(date, now: now) ?? now.addingTimeInterval(fallbackInterval)
+    }
+
+    /// Parses a positive finite Unix-seconds number (rejecting JSON booleans).
+    static func unixSecondsDate(_ any: Any?) -> Date? {
+        guard let seconds = finiteDouble(any), seconds > 0 else { return nil }
+        return Date(timeIntervalSince1970: seconds)
+    }
+
+    /// Extracts a finite `Double` from JSON values while rejecting booleans (`true`/`false` bridge to `NSNumber`).
+    static func finiteDouble(_ any: Any?) -> Double? {
+        if let number = any as? NSNumber {
+            guard CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+            let value = number.doubleValue
+            return value.isFinite ? value : nil
+        }
+        if let int = any as? Int { return Double(int) }
+        if let double = any as? Double, double.isFinite { return double }
+        return nil
+    }
+}
+
+/// Rate-limit status payload from Claude Code CLI's `rate_limit_event`.
+public struct ClaudeRateLimitInfo: Sendable, Equatable {
+    public var status: String
+    public var resetsAt: Date?
+    public var rateLimitType: String?
+
+    public init(status: String, resetsAt: Date? = nil, rateLimitType: String? = nil) {
+        self.status = status
+        self.resetsAt = resetsAt
+        self.rateLimitType = rateLimitType
+    }
+
+    public var isRejected: Bool { status == "rejected" }
+}
+
 /// Final summary of one model turn, from the CLI's `result` message.
 public struct TurnResult: Sendable, Equatable {
     public var isError: Bool
@@ -17,6 +75,12 @@ public struct TurnResult: Sendable, Equatable {
     /// e.g. "api_error", "interrupted", "completed" (the CLI), or `modelAPIErrorReason` /
     /// `outputLimitReason` (`HTTPModelSession`).
     public var terminalReason: String?
+    /// Structured error classification when the backend knows it reliably (never inferred from `text`).
+    public var errorKind: TurnErrorKind?
+    /// HTTP error status reported directly on the turn result (e.g. Claude CLI's `api_error_status`).
+    public var apiErrorStatus: Int?
+    /// Machine-readable error code reported on the turn result (e.g. Claude CLI's `"rate_limit"`).
+    public var errorCode: String?
 
     /// `terminalReason` of a failed `HTTPModelSession` turn. Its `text` is already a complete message for
     /// the user that names the provider; it is never a Claude Code sign-in problem. (The CLI reports its own
@@ -32,7 +96,8 @@ public struct TurnResult: Sendable, Equatable {
     public init(isError: Bool, subtype: String, text: String? = nil, durationMs: Int? = nil,
                 apiDurationMs: Int? = nil, costUSD: Double? = nil, inputTokens: Int? = nil,
                 outputTokens: Int? = nil, cacheReadTokens: Int? = nil, cacheCreationTokens: Int? = nil,
-                terminalReason: String? = nil) {
+                terminalReason: String? = nil, errorKind: TurnErrorKind? = nil,
+                apiErrorStatus: Int? = nil, errorCode: String? = nil) {
         self.isError = isError
         self.subtype = subtype
         self.text = text
@@ -44,6 +109,9 @@ public struct TurnResult: Sendable, Equatable {
         self.cacheReadTokens = cacheReadTokens
         self.cacheCreationTokens = cacheCreationTokens
         self.terminalReason = terminalReason
+        self.errorKind = errorKind
+        self.apiErrorStatus = apiErrorStatus
+        self.errorCode = errorCode
     }
 
     /// Roughly how big the conversation is after this turn: everything the model read (fresh, cached
@@ -90,13 +158,38 @@ public enum ClaudeEvent: Sendable, Equatable {
     case controlResponse(requestID: String?, success: Bool, error: String?)
     /// The CLI asks the host something (permissions etc.). Must be answered or the CLI waits.
     case controlRequest(requestID: String, subtype: String)
-    /// Anything else (status, keep-alive, replays, rate-limit notices…).
+    /// `rate_limit_event`: subscription rate-limit state update from the Claude Code CLI.
+    case rateLimit(ClaudeRateLimitInfo)
+    /// A backend detected a plan usage limit before emitting the final `.result`, so callers can freeze queued work at once.
+    case planLimitDetected
+    /// Anything else (status, keep-alive, replays, malformed rate-limit notices…).
     case other(type: String)
+}
+
+/// Decoded stdout line carrying sideband machine-readable error metadata from `assistant` messages
+/// without altering the public shape of `ClaudeEvent.assistant(text:synthetic:)`.
+struct ClaudeDecodedLine: Sendable, Equatable {
+    var event: ClaudeEvent
+    /// Machine-readable error code on an `assistant` message (e.g. `"rate_limit"`). Never message prose.
+    var assistantErrorCode: String?
+    /// HTTP error status on an `assistant` message (e.g. `429`).
+    var assistantAPIErrorStatus: Int?
+
+    init(_ event: ClaudeEvent, assistantErrorCode: String? = nil, assistantAPIErrorStatus: Int? = nil) {
+        self.event = event
+        self.assistantErrorCode = assistantErrorCode
+        self.assistantAPIErrorStatus = assistantAPIErrorStatus
+    }
 }
 
 public enum ClaudeStreamDecoder {
     /// Decodes one stdout line. Returns nil for blank or non-JSON lines.
     public static func decode(line: String) -> ClaudeEvent? {
+        decodeLine(line)?.event
+    }
+
+    /// Decodes one stdout line along with structured error metadata from `assistant` messages.
+    static func decodeLine(_ line: String) -> ClaudeDecodedLine? {
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8),
               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
@@ -106,38 +199,50 @@ public enum ClaudeStreamDecoder {
         switch type {
         case "system":
             if (obj["subtype"] as? String) == "init" {
-                return .initialized(sessionID: obj["session_id"] as? String ?? "",
-                                    model: obj["model"] as? String ?? "")
+                return ClaudeDecodedLine(.initialized(sessionID: obj["session_id"] as? String ?? "",
+                                                      model: obj["model"] as? String ?? ""))
             }
-            return .other(type: "system/" + (obj["subtype"] as? String ?? ""))
+            return ClaudeDecodedLine(.other(type: "system/" + (obj["subtype"] as? String ?? "")))
 
         case "stream_event":
             guard let event = obj["event"] as? [String: Any], let et = event["type"] as? String else {
-                return .other(type: "stream_event")
+                return ClaudeDecodedLine(.other(type: "stream_event"))
             }
             switch et {
-            case "message_start": return .messageStart
+            case "message_start": return ClaudeDecodedLine(.messageStart)
             case "content_block_start":
                 let block = event["content_block"] as? [String: Any]
-                return .blockStart(type: block?["type"] as? String ?? "unknown")
+                return ClaudeDecodedLine(.blockStart(type: block?["type"] as? String ?? "unknown"))
             case "content_block_delta":
                 let delta = event["delta"] as? [String: Any]
                 let kind = delta?["type"] as? String
-                if kind == "text_delta", let text = delta?["text"] as? String { return .textDelta(text) }
-                if kind == "thinking_delta" { return .thinkingDelta }
-                return .other(type: "stream_event/content_block_delta")
-            case "message_stop": return .messageStop
-            default: return .other(type: "stream_event/" + et)
+                if kind == "text_delta", let text = delta?["text"] as? String { return ClaudeDecodedLine(.textDelta(text)) }
+                if kind == "thinking_delta" { return ClaudeDecodedLine(.thinkingDelta) }
+                return ClaudeDecodedLine(.other(type: "stream_event/content_block_delta"))
+            case "message_stop": return ClaudeDecodedLine(.messageStop)
+            default: return ClaudeDecodedLine(.other(type: "stream_event/" + et))
             }
 
         case "assistant":
-            guard let message = obj["message"] as? [String: Any] else { return .other(type: "assistant") }
+            guard let message = obj["message"] as? [String: Any] else { return ClaudeDecodedLine(.other(type: "assistant")) }
             let content = message["content"] as? [[String: Any]] ?? []
             let text = content.compactMap { block -> String? in
                 (block["type"] as? String) == "text" ? block["text"] as? String : nil
             }.joined()
             let synthetic = (message["model"] as? String) == "<synthetic>"
-            return .assistant(text: text, synthetic: synthetic)
+            let errorCode = nonEmptyString(obj["error"]) ?? nonEmptyString(message["error"])
+            let apiStatus = intValue(obj["api_error_status"]) ?? intValue(message["api_error_status"])
+            return ClaudeDecodedLine(.assistant(text: text, synthetic: synthetic),
+                                     assistantErrorCode: errorCode, assistantAPIErrorStatus: apiStatus)
+
+        case "rate_limit_event":
+            guard let info = obj["rate_limit_info"] as? [String: Any],
+                  let status = nonEmptyString(info["status"]) else {
+                return ClaudeDecodedLine(.other(type: "rate_limit_event"))
+            }
+            let resetsAt = PlanLimitReset.unixSecondsDate(info["resetsAt"] ?? info["resets_at"])
+            let limitType = nonEmptyString(info["rateLimitType"] ?? info["rate_limit_type"])
+            return ClaudeDecodedLine(.rateLimit(ClaudeRateLimitInfo(status: status, resetsAt: resetsAt, rateLimitType: limitType)))
 
         case "result":
             let usage = obj["usage"] as? [String: Any]
@@ -146,40 +251,53 @@ public enum ClaudeStreamDecoder {
             if text == nil, let errors = obj["errors"] as? [String], !errors.isEmpty {
                 text = errors.joined(separator: "; ")
             }
-            return .result(TurnResult(
+            return ClaudeDecodedLine(.result(TurnResult(
                 isError: obj["is_error"] as? Bool ?? subtype.hasPrefix("error"),
                 subtype: subtype,
                 text: text,
                 durationMs: intValue(obj["duration_ms"]),
                 apiDurationMs: intValue(obj["duration_api_ms"]),
-                costUSD: obj["total_cost_usd"] as? Double,
+                costUSD: PlanLimitReset.finiteDouble(obj["total_cost_usd"]),
                 inputTokens: intValue(usage?["input_tokens"]),
                 outputTokens: intValue(usage?["output_tokens"]),
                 cacheReadTokens: intValue(usage?["cache_read_input_tokens"]),
                 cacheCreationTokens: intValue(usage?["cache_creation_input_tokens"]),
-                terminalReason: obj["terminal_reason"] as? String
-            ))
+                terminalReason: obj["terminal_reason"] as? String,
+                apiErrorStatus: intValue(obj["api_error_status"]),
+                errorCode: nonEmptyString(obj["error"])
+            )))
 
         case "control_response":
             let response = obj["response"] as? [String: Any] ?? [:]
             let ok = (response["subtype"] as? String) == "success"
-            return .controlResponse(requestID: response["request_id"] as? String, success: ok,
-                                    error: response["error"] as? String)
+            return ClaudeDecodedLine(.controlResponse(requestID: response["request_id"] as? String, success: ok,
+                                                      error: response["error"] as? String))
 
         case "control_request":
             let request = obj["request"] as? [String: Any] ?? [:]
-            return .controlRequest(requestID: obj["request_id"] as? String ?? "",
-                                   subtype: request["subtype"] as? String ?? "")
+            return ClaudeDecodedLine(.controlRequest(requestID: obj["request_id"] as? String ?? "",
+                                                     subtype: request["subtype"] as? String ?? ""))
 
         default:
-            return .other(type: type)
+            return ClaudeDecodedLine(.other(type: type))
         }
     }
 
+    private static func nonEmptyString(_ any: Any?) -> String? {
+        guard let value = (any as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else {
+            return nil
+        }
+        return value
+    }
+
     private static func intValue(_ any: Any?) -> Int? {
+        if let number = any as? NSNumber {
+            guard CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+            let d = number.doubleValue
+            return d.isFinite ? number.intValue : nil
+        }
         if let i = any as? Int { return i }
-        if let d = any as? Double { return Int(d) }
-        if let n = any as? NSNumber { return n.intValue }
+        if let d = any as? Double, d.isFinite { return Int(d) }
         return nil
     }
 }

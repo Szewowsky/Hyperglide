@@ -174,18 +174,73 @@ private struct SettingsAISectionContent: View {
     private static let providerCardSpacing: CGFloat = 6
 
     private var hubForm: some View {
-        Form {
-            if settings.isAIActivated {
-                activeConnectionSection
-            } else {
-                activationBannerSection
-            }
+        ScrollViewReader { proxy in
+            Form {
+                if settings.isAIActivated {
+                    activeConnectionSection
+                } else {
+                    activationBannerSection
+                }
 
-            otherConnectionsSection
-            addProviderSection
-            customInstructionsSection
+                otherConnectionsSection
+                addProviderSection
+                handoverLimitSection
+                customInstructionsSection
+            }
+            .settingsForm()
+            .onAppear {
+                if center.scrollToLimitCounter > 0 {
+                    center.scrollToLimitCounter = 0
+                    DispatchQueue.main.async {
+                        proxy.scrollTo(Self.limitSectionID, anchor: .center)
+                    }
+                }
+            }
+            .onChange(of: center.scrollToLimitCounter) { _, newValue in
+                guard newValue > 0 else { return }
+                center.scrollToLimitCounter = 0
+                withAnimation(SettingsTheme.selectionSpring) {
+                    proxy.scrollTo(Self.limitSectionID, anchor: .center)
+                }
+            }
         }
-        .settingsForm()
+    }
+
+    static let limitSectionID = "settings-limit-section"
+
+    private var handoverLimitSection: some View {
+        let footerKey: String = {
+            switch settings.handoverMode {
+            case .ask: return "settings.limit.footer.ask"
+            case .auto: return "settings.limit.footer.auto"
+            case .stop: return "settings.limit.footer.stop"
+            }
+        }()
+        return Section {
+            Picker(l10n.tr("settings.limit.mode"), selection: $settings.handoverMode) {
+                Text(l10n.tr("settings.limit.mode.ask")).tag(HandoverMode.ask)
+                Text(l10n.tr("settings.limit.mode.auto")).tag(HandoverMode.auto)
+                Text(l10n.tr("settings.limit.mode.stop")).tag(HandoverMode.stop)
+            }
+            .pickerStyle(.segmented)
+            .id(Self.limitSectionID)
+
+            HandoverLimitSuccessorRow(
+                settings: settings,
+                limited: .claude,
+                onAddProvider: { center.isCatalogExpanded = true }
+            )
+            HandoverLimitSuccessorRow(
+                settings: settings,
+                limited: .codex,
+                onAddProvider: { center.isCatalogExpanded = true }
+            )
+        } header: {
+            sectionHeader("settings.limit.title")
+        } footer: {
+            SettingsFooterText("\(l10n.tr(footerKey)) \(l10n.tr("settings.limit.footer.scope"))")
+                .padding(.top, 2)
+        }
     }
 
     private func sectionHeader(_ key: String) -> some View {
@@ -397,6 +452,170 @@ private struct SettingsAISectionContent: View {
         } footer: {
             SettingsFooterText(l10n.tr("settings.ai.custom_instructions.footer"))
                 .padding(.top, 2)
+        }
+    }
+}
+
+/// Pure formatting helpers for Settings → AI → "When a limit runs out" successor menus.
+enum HandoverSuccessorPickerCopy {
+    /// Model title shown inside a provider's section of the successor menu: matches the command bar's model menu.
+    static func menuItemTitle(for successor: HandoverSuccessor) -> String {
+        let choice = ModelChoice.named(successor.modelID)
+        let title = CommandBarComposer.menuTitle(for: choice).trimmingCharacters(in: .whitespacesAndNewlines)
+        return title.isEmpty ? L10n.tr("model.none_chosen") : title
+    }
+
+    /// Short model title shown inside parentheses when the menu is closed ("GPT-6.3 Astra", "Sonnet 5.6").
+    static func closedModelTitle(for successor: HandoverSuccessor) -> String {
+        let choice = ModelChoice.named(successor.modelID)
+        return (choice.tier == nil ? CommandBarComposer.menuTitle(for: choice) : choice.displayName)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Closed menu title and VoiceOver value: "Codex (GPT-6.3 Astra)", "Claude (Sonnet 5.6)", or "No one chosen".
+    static func closedValueTitle(for selected: HandoverSuccessor?) -> String {
+        guard let selected else { return L10n.tr("settings.limit.none") }
+        let modelTitle = closedModelTitle(for: selected)
+        guard !modelTitle.isEmpty else { return selected.providerName }
+        return L10n.format("settings.limit.choice", selected.providerName, modelTitle)
+    }
+}
+
+/// One successor row ("Zamiast Claude" / "Zamiast Codex") inside Settings → AI → "Gdy skończy się limit".
+private struct HandoverLimitSuccessorRow: View {
+    @ObservedObject var settings: AppSettings
+    let limited: LimitedProvider
+    let onAddProvider: () -> Void
+    @ObservedObject private var l10n = AppLocalization.shared
+
+    private var primaryName: String { limited == .claude ? "Claude" : "Codex" }
+    private var rowTitle: String {
+        l10n.tr(limited == .claude ? "settings.limit.claude" : "settings.limit.codex")
+    }
+
+    var body: some View {
+        let sections = settings.handoverSuccessorSections(for: limited)
+        let selected = settings.handoverSuccessor(for: settings.handoverSuccessorID(for: limited), excluding: limited)
+        let removedName = settings.handoverRemovedSuccessorName(for: limited)
+        let addressChanged = settings.handoverAutoAddressChanged(for: limited)
+        let disabled = settings.handoverMode == .stop
+        let showsAddButton = sections.isEmpty && removedName == nil
+
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .center, spacing: 12) {
+                labelBlock(selected: selected, removedName: removedName, addressChanged: addressChanged, choicesEmpty: sections.isEmpty)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                control(sections: sections, selected: selected, showsAddButton: showsAddButton, disabled: disabled)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                labelBlock(selected: selected, removedName: removedName, addressChanged: addressChanged, choicesEmpty: sections.isEmpty)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                HStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    control(sections: sections, selected: selected, showsAddButton: showsAddButton, disabled: disabled)
+                }
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func labelBlock(selected: HandoverSuccessor?, removedName: String?,
+                            addressChanged: Bool, choicesEmpty: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(rowTitle)
+                .font(.system(size: 13))
+                .foregroundStyle(SettingsTheme.ink)
+            if let removedName {
+                warningLine(l10n.format("settings.limit.removed", removedName))
+            } else if addressChanged, let selected {
+                warningLine(l10n.format("settings.limit.address_changed", selected.providerName))
+            } else if settings.handoverMode == .stop, selected != nil {
+                descriptionText(l10n.tr("settings.limit.unused"))
+            } else if choicesEmpty {
+                descriptionText(l10n.tr("settings.limit.no_others"))
+            } else if let selected {
+                let key = settings.handoverMode == .auto ? "settings.limit.auto_detail" : "settings.limit.destination"
+                descriptionText(l10n.format(key, selected.providerName))
+                if selected.isLoopback {
+                    descriptionText(l10n.tr("limit.this_mac"))
+                } else if let address = selected.destinationAddress {
+                    Text(verbatim: address)
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(SettingsTheme.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } else {
+                descriptionText(l10n.format("settings.limit.none_detail", primaryName))
+            }
+        }
+    }
+
+    private func warningLine(_ text: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 5) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(Color.uiNotice)
+                .accessibilityHidden(true)
+            Text(text)
+                .font(.system(size: 11.5))
+                .foregroundStyle(SettingsTheme.inkSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func descriptionText(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 11.5))
+            .foregroundStyle(SettingsTheme.inkSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    @ViewBuilder
+    private func options(_ sections: [AppSettings.HandoverSuccessorSection]) -> some View {
+        Text(l10n.tr("settings.limit.none")).tag("")
+        ForEach(sections) { section in
+            Section(section.title) {
+                ForEach(section.choices, id: \.modelID) { choice in
+                    Text(HandoverSuccessorPickerCopy.menuItemTitle(for: choice)).tag(choice.modelID)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func control(sections: [AppSettings.HandoverSuccessorSection], selected: HandoverSuccessor?,
+                         showsAddButton: Bool, disabled: Bool) -> some View {
+        if showsAddButton {
+            Button(l10n.tr("provider.center.add_provider"), action: onAddProvider)
+                .controlSize(.small)
+                .disabled(disabled)
+        } else {
+            let selection = Binding<String>(
+                get: { selected?.modelID ?? "" },
+                set: { settings.setHandoverSuccessorModelSelection($0, for: limited) }
+            )
+            let valueLabel = HandoverSuccessorPickerCopy.closedValueTitle(for: selected)
+            Group {
+                if #available(macOS 15, *) {
+                    Picker(selection: selection) {
+                        options(sections)
+                    } label: {
+                        Text(rowTitle)
+                    } currentValueLabel: {
+                        Text(valueLabel)
+                    }
+                } else {
+                    // Closed, it shows only the model. The line next to it names the AI.
+                    Picker(rowTitle, selection: selection) { options(sections) }
+                }
+            }
+            .pickerStyle(.menu)
+            .labelsHidden() // VoiceOver still reads the label
+            .disabled(disabled)
+            .accessibilityValue(valueLabel)
+            .accessibilityHint(l10n.format("settings.limit.successor_hint", primaryName))
         }
     }
 }

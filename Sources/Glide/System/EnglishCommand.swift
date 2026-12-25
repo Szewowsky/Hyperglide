@@ -70,6 +70,8 @@ enum EnglishCommand {
         }
         add(.glide(.conversation(true)), ["turn on conversation mode", "start conversation mode"])
         add(.glide(.conversation(false)), ["turn off conversation mode", "end conversation mode", "stop conversation mode"])
+        add(.glide(.standby(true)), ["turn on standby", "turn on standby mode", "enable standby", "start standby"])
+        add(.glide(.standby(false)), ["turn off standby", "turn off standby mode", "disable standby", "stop standby"])
         for (verbs, on) in [(["start", "begin"], true), (["end", "stop", "finish"], false)] {
             for verb in verbs {
                 add(.glide(.conversation(on)), ["\(verb) conversation", "\(verb) conversation with hyperglide"])

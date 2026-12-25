@@ -111,7 +111,7 @@ struct HybridTurn: Identifiable {
     let question: Message?
     let message: Message
 
-    /// A steer, a command with no reply or a clip may stand alone between exchanges.
+    /// A steer, a command with no reply, a handover line, or a clip may stand alone between exchanges.
     static func group(_ messages: [Message]) -> [Self] {
         var result: [Self] = []
         for message in messages {
@@ -154,13 +154,17 @@ private struct HybridEarlierTurn: View {
         }
         if open {
             let item = turn.message
-            let prefix = turn.question == nil || item.role == .error ? item.sourceTitle + " · " : ""
-            Text(CommandPanelCommandText.attributed(prefix + item.displayText, baseSize: 13, cached: true))
-                .font(.system(size: 13)).lineSpacing(3)
-                .foregroundStyle(item.role == .error ? Color.red : Color.primary.opacity(0.8))
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.leading, turn.question == nil ? 0 : 22)
+            if item.role == .handover {
+                CommandBarHandoverDivider(successorName: item.text)
+            } else {
+                let prefix = turn.question == nil || item.role == .error ? item.sourceTitle + " · " : ""
+                Text(CommandPanelCommandText.attributed(prefix + item.displayText, baseSize: 13, cached: true))
+                    .font(.system(size: 13)).lineSpacing(3)
+                    .foregroundStyle(item.role == .error ? Color.red : Color.primary.opacity(0.8))
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.leading, turn.question == nil ? 0 : 22)
+            }
         }
     }
 }

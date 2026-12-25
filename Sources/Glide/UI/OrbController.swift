@@ -11,6 +11,7 @@ final class OrbController: NSObject {
     private let bar: CommandPanelController
     private let settings: AppSettings
     private let studioMode: GlideStudioMode
+    private let standby: StandbyUIState
     private let defaults: UserDefaults?
     private let screens: @MainActor () -> [OrbScreen]
     /// What the main shortcut does.
@@ -55,11 +56,13 @@ final class OrbController: NSObject {
          screens: @escaping @MainActor () -> [OrbScreen] = OrbScreen.connected,
          recents: RecentModelPairs? = nil,
          studioMode: GlideStudioMode? = nil,
+         standby: StandbyUIState? = nil,
          toggleBar: @escaping @MainActor () -> Void, openAppearance: @escaping @MainActor () -> Void) {
         self.bar = bar
         self.settings = settings
         let resolvedStudio = studioMode ?? .shared
         self.studioMode = resolvedStudio
+        self.standby = standby ?? StandbyUIState()
         self.defaults = defaults
         self.offscreen = offscreen
         self.screens = screens
@@ -153,6 +156,7 @@ final class OrbController: NSObject {
         barWasVisible = bar.isVisible
         settings.$appearance.sink { [weak self] style in MainActor.assumeIsolated { self?.apply(style) } }.store(in: &subscriptions)
         bar.model.objectWillChange.sink { [weak self] in MainActor.assumeIsolated { self?.scheduleRefresh() } }.store(in: &subscriptions)
+        standby.objectWillChange.sink { [weak self] in MainActor.assumeIsolated { self?.scheduleRefresh() } }.store(in: &subscriptions)
         AppLocalization.shared.$revision.dropFirst().sink { [weak self] _ in MainActor.assumeIsolated { self?.scheduleRefresh() } }
             .store(in: &subscriptions)
         NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
@@ -230,11 +234,35 @@ final class OrbController: NSObject {
         if !status.state.isSameKind(as: previous.state) { announceState() }
     }
 
+    private var transientNotice: String?
+    private var transientNoticeTask: Task<Void, Never>?
+
+    /// Shows a short transient notice in the orb's pill (e.g. standby toggled or "Too long, say it shorter")
+    /// when the bar is hidden, clearing itself automatically. Never shows conversation content.
+    func showTransientNotice(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        transientNoticeTask?.cancel()
+        transientNotice = trimmed
+        refresh()
+        transientNoticeTask = Task { @MainActor [weak self] in
+            guard let sleep = self?.sleep else { return }
+            do { try await sleep(Self.stoppedTime) } catch { return }
+            guard let self, self.transientNotice == trimmed else { return }
+            self.transientNotice = nil
+            self.transientNoticeTask = nil
+            self.refresh()
+        }
+    }
+
     private func inputs() -> OrbStatus.Inputs {
         let model = bar.model
         return .init(phase: model.phase, listening: model.isListening, level: Double(bar.meter.level),
                      transcribing: model.settlingTranscript != nil, asksConsent: model.confirmation != nil,
-                     asksAboutVoice: model.appleSpeechRequestID != nil, clip: model.clipStatus?.stage,
+                     asksAboutVoice: model.appleSpeechRequestID != nil || model.standbyConsentCard != nil,
+                     standby: standby.orbDisplay, transientNotice: transientNotice,
+                     asksHandover: model.handoverOffer != nil,
+                     clip: model.clipStatus?.stage,
                      writingReply: model.isWritingReply, ending: currentEnding(), activity: model.displayActivity,
                      escapeArmed: model.escapeArmed)
     }
@@ -350,6 +378,16 @@ final class OrbController: NSObject {
         model.isEnabled = canOpenCard
         menu.addItem(model)
         menu.addItem(StatusMenuItem(title: L10n.tr("orb.menu.show_bar")) { [weak self] in self?.showBar() })
+        if let status = standby.menuStatusLine {
+            let statusItem = NSMenuItem(title: status.title, action: nil, keyEquivalent: "")
+            statusItem.isEnabled = false
+            statusItem.image = NSImage(systemSymbolName: status.symbol, accessibilityDescription: nil)
+            menu.addItem(statusItem)
+        }
+        menu.addItem(StatusMenuItem(title: standby.menuToggleTitle) { [weak self] in
+            guard let self else { return }
+            self.standby.requestToggle(!self.standby.isEnabled)
+        })
         let home = StatusMenuItem(title: L10n.tr("orb.menu.home")) { [weak self] in self?.goHome() }
         home.isEnabled = !isAtHome
         menu.addItem(home)

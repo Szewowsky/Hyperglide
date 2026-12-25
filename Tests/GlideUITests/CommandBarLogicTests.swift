@@ -445,7 +445,8 @@ final class CommandBarPerfFixesTests: XCTestCase {
         XCTAssertEqual(invalidations, 4)
         controller.layoutWindowForTesting()
         let settledBefore = invalidations
-        try await Task.sleep(for: .milliseconds(480))
+        // The settle timer fires when a busy Mac gets to it: wait for it, not for a fixed time.
+        try await eventually { invalidations > settledBefore }
         XCTAssertGreaterThan(invalidations, settledBefore, "settled size must always invalidate shadow once more even while still writing")
 
         // Clean up.

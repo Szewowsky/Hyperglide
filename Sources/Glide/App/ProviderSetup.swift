@@ -102,15 +102,26 @@ extension AppSettings {
         return providerSetupProblem(preset, model: model, hasKey: hasKey, menubarHint: menubarHint)
     }
 
-    /// The selected model's configuration with its key, or nil for Claude Code models or inactive AI.
+    /// The active agent model's configuration with its key, or nil for Claude Code models or inactive AI.
     /// Also nil when its key can't be used for its address.
     func selectedAPIConfig(keys: APIKeyStore) -> HTTPModelConfig? { try? requestAPIConfig(keys: keys) }
 
+    /// Configuration for an explicit `modelID` with its key, or nil when unavailable.
+    func selectedAPIConfig(forModel modelID: String, keys: APIKeyStore) -> HTTPModelConfig? {
+        try? requestAPIConfig(forModel: modelID, keys: keys)
+    }
+
     /// `selectedAPIConfig`, saying why a key that exists can't be used (`APIKeyAccessError`).
+    /// Reads `effectiveAgentModel` (single source of truth for the active agent model).
     func requestAPIConfig(keys: APIKeyStore) throws -> HTTPModelConfig? {
-        guard !isAISkipped, let preset = apiPreset else { return nil }
+        try requestAPIConfig(forModel: effectiveAgentModel, keys: keys)
+    }
+
+    /// Configuration for an explicit `modelID`, saying why a key that exists can't be used (`APIKeyAccessError`).
+    func requestAPIConfig(forModel modelID: String, keys: APIKeyStore) throws -> HTTPModelConfig? {
+        guard !isAISkipped, let preset = ModelChoice.apiPreset(for: modelID) else { return nil }
         let apiKey = try requestKey(for: preset, keys: keys)
-        return apiModelConfig(for: model, apiKey: apiKey)
+        return apiModelConfig(for: modelID, apiKey: apiKey)
     }
 
     /// The saved key for a request to the provider's current address; "" when there is none or it takes none.
@@ -125,7 +136,7 @@ extension AppSettings {
     func automaticLocalServerCheck(keys: APIKeyStore) -> LocalServerCheck? {
         guard isAIActivated, let preset = apiPreset, preset.isLocal,
               (providerBaseURLs[preset.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              let connection = agentSettings(keys: keys).connection
+              let connection = agentSettings(forModel: model, keys: keys).connection
         else { return nil }
         return LocalServerCheck(connection: connection, model: model)
     }
@@ -154,9 +165,18 @@ extension AppSettings {
 
     /// `agentSettings` with the connection they stand for, so that another service, server, key or account
     /// starts a new conversation at the next task, however recent the change.
+    /// Targets `effectiveAgentModel` (single source of truth for the active agent model).
     func agentSettings(keys: APIKeyStore, codexAccounts: CodexAccountTracker = .shared) -> AgentSettings {
-        var snapshot = agentSettings
-        if let preset = apiPreset {
+        agentSettings(forModel: effectiveAgentModel, keys: keys, codexAccounts: codexAccounts,
+                      applyModelImagePolicy: isAgentSubstituted)
+    }
+
+    /// `agentSettings(forModel:)` with the `ConnectionIdentity` for `modelID`.
+    func agentSettings(forModel modelID: String, keys: APIKeyStore,
+                       codexAccounts: CodexAccountTracker = .shared,
+                       applyModelImagePolicy: Bool = false) -> AgentSettings {
+        var snapshot = agentSettings(forModel: modelID, applyModelImagePolicy: applyModelImagePolicy)
+        if let preset = ModelChoice.apiPreset(for: modelID) {
             let runsLocally = preset.backend == .codex || preset.backend == .openCode
             snapshot.connection = ConnectionIdentity(
                 provider: preset.id, destination: runsLocally ? nil : baseURL(for: preset),

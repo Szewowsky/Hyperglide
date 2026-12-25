@@ -2,7 +2,7 @@ import Foundation
 import GlideCore
 import os
 
-/// One of the six privacy-tightening choices that must survive an immediate process exit even before macOS writes the
+/// One of the seven privacy-tightening choices that must survive an immediate process exit even before macOS writes the
 /// preferences file to disk.
 enum PrivacyTightening: Equatable, Hashable, Sendable {
     case astraClipConsent
@@ -14,6 +14,8 @@ enum PrivacyTightening: Equatable, Hashable, Sendable {
     /// Speech without Apple, together with the chosen local on-device engine (`VoiceAccuracy.rawValue`), if a local
     /// engine is selected.
     case localSpeech(engine: String?)
+    /// Plan-limit handover mode (`ask` or `stop`, never `auto`).
+    case handoverMode(HandoverMode)
 
     var settingKey: String {
         switch self {
@@ -24,6 +26,7 @@ enum PrivacyTightening: Equatable, Hashable, Sendable {
         case .modelInterpretsCommands: return "modelInterpretsCommands"
         case .confirmEveryChange: return "confirmEveryChange"
         case .localSpeech: return "localPushToTalk"
+        case .handoverMode: return "handoverMode"
         }
     }
 
@@ -54,16 +57,18 @@ protocol PrivacyMarkerHandling: AnyObject {
     func clearPrivacyTightening(_ tightening: PrivacyTightening)
 }
 
-/// One record inside `privacy-markers.json`: only the setting name, optional provider or engine, and timestamp.
-/// Never stores user text, addresses, or keys.
+/// One record inside `privacy-markers.json`: only the setting name, optional provider, engine, handover mode, and
+/// timestamp. Never stores user text, addresses, or keys.
 struct PrivacyMarkerEntry: Codable, Equatable, Sendable {
     let setting: String
     var provider: String?
     var engine: String?
+    var handoverMode: String?
     let date: Date
 
     /// Single source of truth for the five simple strict privacy settings (the sixth, `localPushToTalk`, also carries
-    /// the local engine, and per-provider screenshots use `providerImageModes`).
+    /// the local engine, the seventh, `handoverMode`, carries its strict mode, and per-provider screenshots use
+    /// `providerImageModes`).
     static let simpleStrictValues: [String: Any] = [
         "astraClipConsent": false,
         "appleSpeechConsent": "denied",
@@ -75,20 +80,23 @@ struct PrivacyMarkerEntry: Codable, Equatable, Sendable {
     static func make(_ tightening: PrivacyTightening, date: Date) -> PrivacyMarkerEntry {
         switch tightening {
         case .astraClipConsent:
-            return PrivacyMarkerEntry(setting: "astraClipConsent", provider: nil, engine: nil, date: date)
+            return PrivacyMarkerEntry(setting: "astraClipConsent", provider: nil, engine: nil, handoverMode: nil, date: date)
         case .appleSpeechConsent:
-            return PrivacyMarkerEntry(setting: "appleSpeechConsent", provider: nil, engine: nil, date: date)
+            return PrivacyMarkerEntry(setting: "appleSpeechConsent", provider: nil, engine: nil, handoverMode: nil, date: date)
         case .screenshotPolicy:
-            return PrivacyMarkerEntry(setting: "screenshotPolicy", provider: nil, engine: nil, date: date)
+            return PrivacyMarkerEntry(setting: "screenshotPolicy", provider: nil, engine: nil, handoverMode: nil, date: date)
         case let .providerScreenshots(provider):
-            return PrivacyMarkerEntry(setting: "providerImageModes", provider: provider, engine: nil, date: date)
+            return PrivacyMarkerEntry(setting: "providerImageModes", provider: provider, engine: nil, handoverMode: nil, date: date)
         case .modelInterpretsCommands:
-            return PrivacyMarkerEntry(setting: "modelInterpretsCommands", provider: nil, engine: nil, date: date)
+            return PrivacyMarkerEntry(setting: "modelInterpretsCommands", provider: nil, engine: nil, handoverMode: nil, date: date)
         case .confirmEveryChange:
-            return PrivacyMarkerEntry(setting: "confirmEveryChange", provider: nil, engine: nil, date: date)
+            return PrivacyMarkerEntry(setting: "confirmEveryChange", provider: nil, engine: nil, handoverMode: nil, date: date)
         case let .localSpeech(engine):
             let validEngine = Self.validatedLocalEngine(engine)
-            return PrivacyMarkerEntry(setting: "localPushToTalk", provider: nil, engine: validEngine, date: date)
+            return PrivacyMarkerEntry(setting: "localPushToTalk", provider: nil, engine: validEngine, handoverMode: nil, date: date)
+        case let .handoverMode(mode):
+            let strictMode = (mode == .stop) ? HandoverMode.stop.rawValue : HandoverMode.ask.rawValue
+            return PrivacyMarkerEntry(setting: "handoverMode", provider: nil, engine: nil, handoverMode: strictMode, date: date)
         }
     }
 
@@ -97,19 +105,23 @@ struct PrivacyMarkerEntry: Codable, Equatable, Sendable {
         return accuracy.rawValue
     }
 
-    /// Strict validation: any unknown setting or invalid provider/engine makes the file count as damaged.
+    /// Strict validation: any unknown setting or invalid provider/engine/handoverMode makes the file count as damaged.
     var isValid: Bool {
         if Self.simpleStrictValues[setting] != nil {
-            return provider == nil && engine == nil
+            return provider == nil && engine == nil && handoverMode == nil
         }
         if setting == "providerImageModes" {
             guard let provider, !provider.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
-            return engine == nil
+            return engine == nil && handoverMode == nil
         }
         if setting == "localPushToTalk" {
-            guard provider == nil else { return false }
+            guard provider == nil, handoverMode == nil else { return false }
             guard let engine else { return true }
             return Self.validatedLocalEngine(engine) != nil
+        }
+        if setting == "handoverMode" {
+            guard provider == nil, engine == nil, let handoverMode else { return false }
+            return handoverMode == HandoverMode.ask.rawValue || handoverMode == HandoverMode.stop.rawValue
         }
         return false
     }
@@ -137,6 +149,12 @@ struct PrivacyMarkerEntry: Codable, Equatable, Sendable {
             var result: [String: Any] = ["localPushToTalk": true]
             if let engine { result["voiceAccuracy"] = engine }
             return result
+        case "handoverMode":
+            guard let handoverMode,
+                  handoverMode == HandoverMode.ask.rawValue || handoverMode == HandoverMode.stop.rawValue else {
+                return ["handoverMode": HandoverMode.ask.rawValue]
+            }
+            return ["handoverMode": handoverMode]
         default:
             return [:]
         }
@@ -156,6 +174,10 @@ struct PrivacyMarkerEntry: Codable, Equatable, Sendable {
             guard (values["localPushToTalk"] as? Bool) == true else { return false }
             guard let engine else { return true }
             return (values["voiceAccuracy"] as? String) == engine
+        case "handoverMode":
+            guard let handoverMode else { return false }
+            let saved = values["handoverMode"] as? String
+            return PrivacyMarkers.handoverModeRank(saved) >= PrivacyMarkers.handoverModeRank(handoverMode)
         default:
             return false
         }
@@ -209,7 +231,8 @@ struct PrivacyMarkerStore {
 
     /// Writes the tightening marker to disk with fsync and read-back verification. Returns false if the write failed.
     @discardableResult
-    func record(_ tightening: PrivacyTightening, preferredEngine: String? = nil) -> Bool {
+    func record(_ tightening: PrivacyTightening, preferredEngine: String? = nil,
+                preferredHandoverMode: String? = nil) -> Bool {
         let timestamp = now()
         var entries: [PrivacyMarkerEntry]
         switch load() {
@@ -218,8 +241,9 @@ struct PrivacyMarkerStore {
         case let .readable(existing):
             entries = existing
         case .damaged:
-            // Never lose protection of the other five settings (or the user's local engine) over a damaged file.
-            entries = Self.allSixStrictEntries(date: timestamp, preferredEngine: preferredEngine)
+            // Never lose protection of the other six settings (local engine or handover stop mode) over a damaged file.
+            entries = Self.allSevenStrictEntries(date: timestamp, preferredEngine: preferredEngine,
+                                                 preferredHandoverMode: preferredHandoverMode)
         }
         entries.removeAll { $0.matchesIdentity(of: tightening) }
         entries.append(PrivacyMarkerEntry.make(tightening, date: timestamp))
@@ -228,7 +252,8 @@ struct PrivacyMarkerStore {
 
     /// Removes a marker after a conscious change back. Removes the file when no entries remain.
     @discardableResult
-    func clear(_ tightening: PrivacyTightening, preferredEngine: String? = nil) -> Bool {
+    func clear(_ tightening: PrivacyTightening, preferredEngine: String? = nil,
+               preferredHandoverMode: String? = nil) -> Bool {
         let timestamp = now()
         var entries: [PrivacyMarkerEntry]
         switch load() {
@@ -237,7 +262,8 @@ struct PrivacyMarkerStore {
         case let .readable(existing):
             entries = existing
         case .damaged:
-            entries = Self.allSixStrictEntries(date: timestamp, preferredEngine: preferredEngine)
+            entries = Self.allSevenStrictEntries(date: timestamp, preferredEngine: preferredEngine,
+                                                 preferredHandoverMode: preferredHandoverMode)
         }
         let beforeCount = entries.count
         entries.removeAll { $0.matchesIdentity(of: tightening) }
@@ -250,7 +276,7 @@ struct PrivacyMarkerStore {
     }
 
     /// Drops entries that are already confirmed present in `fileValues`. Leaves a damaged file untouched until all
-    /// six stricter values are confirmed on disk and `removeFile()` is called.
+    /// seven stricter values are confirmed on disk and `removeFile()` is called.
     @discardableResult
     func pruneConfirmed(against fileValues: [String: Any]) -> Bool {
         guard case let .readable(existing) = load() else { return true }
@@ -267,8 +293,12 @@ struct PrivacyMarkerStore {
         try? FileManager.default.removeItem(at: url)
     }
 
-    static func allSixStrictEntries(date: Date, preferredEngine: String?) -> [PrivacyMarkerEntry] {
+    /// The seven strict privacy marker entries enforced when the markers file is damaged.
+    /// `handoverMode` is at least `.ask` (never `.auto`), preserving a conscious `.stop` when present.
+    static func allSevenStrictEntries(date: Date, preferredEngine: String?,
+                                      preferredHandoverMode: String? = nil) -> [PrivacyMarkerEntry] {
         let engine = PrivacyMarkerEntry.validatedLocalEngine(preferredEngine) ?? VoiceAccuracy.parakeetV3.rawValue
+        let mode: HandoverMode = (preferredHandoverMode == HandoverMode.stop.rawValue) ? .stop : .ask
         return [
             PrivacyMarkerEntry.make(.astraClipConsent, date: date),
             PrivacyMarkerEntry.make(.appleSpeechConsent, date: date),
@@ -276,6 +306,7 @@ struct PrivacyMarkerStore {
             PrivacyMarkerEntry.make(.modelInterpretsCommands, date: date),
             PrivacyMarkerEntry.make(.confirmEveryChange, date: date),
             PrivacyMarkerEntry.make(.localSpeech(engine: engine), date: date),
+            PrivacyMarkerEntry.make(.handoverMode(mode), date: date),
         ]
     }
 
@@ -324,18 +355,27 @@ struct PrivacyMarkersLaunchResult {
     /// Active marker entries that still exist on disk and must win on reads in `TrackedSettingsDefaults` even if
     /// macOS rejects writes at launch.
     let activeMarkers: [PrivacyMarkerEntry]
-    /// True when the markers file was damaged and all six privacy settings were set to their stricter values.
+    /// True when the markers file was damaged and all seven privacy settings were set to their stricter values.
     let damagedMarkersFile: Bool
 
     static let clean = PrivacyMarkersLaunchResult(expectedOnDisk: [:], activeMarkers: [], damagedMarkersFile: false)
 }
 
 /// Applies privacy markers at startup before `AppSettings` is constructed, so a marker always wins over an older
-/// preference value and a damaged markers file enforces the stricter version of all six settings.
+/// preference value and a damaged markers file enforces the stricter version of all seven settings.
 enum PrivacyMarkers {
     private static let log = Logger(subsystem: "app.hyperglide", category: "settings")
 
-    /// True when writing `value` for `key` during a background retry would relax (or weaken) one of the six privacy
+    /// Strictness ordering for plan-limit handover modes: `stop` (2) > `ask` (1) > `auto` / missing / invalid (0).
+    static func handoverModeRank(_ raw: String?) -> Int {
+        switch raw {
+        case HandoverMode.stop.rawValue: return 2
+        case HandoverMode.ask.rawValue: return 1
+        default: return 0
+        }
+    }
+
+    /// True when writing `value` for `key` during a background retry would relax (or weaken) one of the seven privacy
     /// settings. Retries must NEVER write a milder privacy value — they only report save failure if disk disagrees.
     static func isMilderPrivacyValue(
         key: String,
@@ -374,6 +414,14 @@ enum PrivacyMarkers {
             return (value as? Bool) != true
         case "voiceAccuracy":
             return (value as? String) == VoiceAccuracy.appleOnly.rawValue
+        case "handoverMode":
+            guard let intended = value as? String,
+                  intended == HandoverMode.ask.rawValue || intended == HandoverMode.stop.rawValue else {
+                return true
+            }
+            let diskRank = handoverModeRank(diskValues?["handoverMode"] as? String)
+            let memoryRank = handoverModeRank(memoryValues["handoverMode"] as? String)
+            return handoverModeRank(intended) < max(diskRank, memoryRank)
         default:
             return false
         }
@@ -445,7 +493,9 @@ enum PrivacyMarkers {
         case .damaged:
             var current = store.values(of: domain)
             let existingEngine = current["voiceAccuracy"] as? String
-            let entries = PrivacyMarkerStore.allSixStrictEntries(date: Date(), preferredEngine: existingEngine)
+            let existingHandoverMode = current["handoverMode"] as? String
+            let entries = PrivacyMarkerStore.allSevenStrictEntries(date: Date(), preferredEngine: existingEngine,
+                                                                   preferredHandoverMode: existingHandoverMode)
             var stricter: [String: Any] = [:]
             for entry in entries {
                 let applied = apply(entry: entry, to: store, current: &current)
@@ -464,12 +514,20 @@ enum PrivacyMarkers {
 
     private static func apply(entry: PrivacyMarkerEntry, to store: SettingsStore, current: inout [String: Any]) -> [String: Any] {
         let values = entry.strictValues(merging: current)
+        var applied: [String: Any] = [:]
         for key in values.keys.sorted() {
             if let value = values[key] {
+                if key == "handoverMode",
+                   handoverModeRank(current[key] as? String) > handoverModeRank(value as? String) {
+                    // Never downgrade a conscious `.stop` to `.ask`.
+                    if let kept = current[key] { applied[key] = kept }
+                    continue
+                }
                 store.set(value, forKey: key)
                 current[key] = value
+                applied[key] = value
             }
         }
-        return values
+        return applied
     }
 }

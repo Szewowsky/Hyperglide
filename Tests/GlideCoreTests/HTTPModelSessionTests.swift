@@ -1201,15 +1201,18 @@ final class HTTPModelSessionTests: XCTestCase {
             #"{"type":"error","error":{"type":"rate_limit_error","message":"Too many requests"}}"#))
         XCTAssertEqual(notice, "MiniMax is rate limiting requests (429). Wait a moment, then try again. Details: Too many requests")
         XCTAssertFalse(result.looksLikeAuthError)
+        XCTAssertNil(result.errorKind, "API 429 without plan limit is not a planLimit")
     }
 
     func testServerErrorAndOverloaded() async throws {
-        let (notice, _) = try await failingTurn(.json(status: 502, "<html><body>Bad gateway</body></html>"))
+        let (notice, serverResult) = try await failingTurn(.json(status: 502, "<html><body>Bad gateway</body></html>"))
         XCTAssertEqual(notice, "MiniMax had a server error (HTTP 502). Try again in a moment.")
+        XCTAssertNil(serverResult.errorKind)
         events = []
-        let (overloaded, _) = try await failingTurn(.json(status: 529,
+        let (overloaded, overloadedResult) = try await failingTurn(.json(status: 529,
             #"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#))
         XCTAssertEqual(overloaded, "MiniMax is overloaded right now. Try again in a moment.")
+        XCTAssertNil(overloadedResult.errorKind)
     }
 
     func testSSEErrorEventMidStreamKeepsPartialText() async throws {

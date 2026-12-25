@@ -168,6 +168,7 @@ final class LocalCommandRouter {
     private let newConversation: @MainActor () -> Void
     private let setRecording: @MainActor (Bool) -> Void
     private let setConversation: @MainActor (Bool) -> Void
+    private let setStandby: @MainActor (Bool) -> Void
     private let feedback: @MainActor (String, Bool) -> Void
     private let onMissingPermission: (@MainActor (PermissionRequirement, String?) -> Void)?
     private let actions: LocalCommandActions
@@ -232,6 +233,7 @@ final class LocalCommandRouter {
          newConversation: @escaping @MainActor () -> Void = {},
          setRecording: @escaping @MainActor (Bool) -> Void,
          setConversation: @escaping @MainActor (Bool) -> Void,
+         setStandby: @escaping @MainActor (Bool) -> Void = { _ in },
          feedback: @escaping @MainActor (String, Bool) -> Void,
          onMissingPermission: (@MainActor (PermissionRequirement, String?) -> Void)? = nil,
          actions: LocalCommandActions? = nil,
@@ -253,6 +255,7 @@ final class LocalCommandRouter {
         self.newConversation = newConversation
         self.setRecording = setRecording
         self.setConversation = setConversation
+        self.setStandby = setStandby
         self.feedback = feedback
         self.onMissingPermission = onMissingPermission
         self.actions = actions ?? .live(notes: NoteShelf(settings: settings))
@@ -493,7 +496,8 @@ final class LocalCommandRouter {
             settings.$model.filter { $0 != model }.map { _ in () }.eraseToAnyPublisher(),
             settings.$aiActivationState.filter { $0 != .activated }.map { _ in () }.eraseToAnyPublisher(),
             settings.$modelInterpretsCommands.filter { !$0 }.map { _ in () }.eraseToAnyPublisher(),
-            settings.$providerBaseURLs.dropFirst().map { _ in () }.eraseToAnyPublisher()
+            settings.$providerBaseURLs.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            settings.$activeAgentModelOverride.filter { $0 != nil }.map { _ in () }.eraseToAnyPublisher()
         ).sink { [weak self] in MainActor.assumeIsolated { self?.interpretationFailed(token) } }
         let limit = interpretation.timeLimit
         let deadline = interpretation.now() + limit
@@ -614,6 +618,8 @@ final class LocalCommandRouter {
         case .glide(.conversation(let on)):
             setConversation(on)
             if !on { feedback(L10n.tr("local_cmd.conversation_ended"), false) } // Started, the bar shows that it listens.
+        case .glide(.standby(let on)):
+            setStandby(on)
         case .glide(.selectModel(let id)):
             selectModel(id)
         case .glide(.effort(let level)):
@@ -931,7 +937,7 @@ final class LocalCommandRouter {
             return L10n.tr("local_cmd.refusal.ss_start")
         case .screenStudio(.finish), .screenStudio(.openControls):
             return L10n.tr("local_cmd.refusal.ss_window")
-        case .help, .glide(.hideBar), .glide(.clearDrawings), .glide(.conversation),
+        case .help, .glide(.hideBar), .glide(.clearDrawings), .glide(.conversation), .glide(.standby),
              .screenStudio(.pause), .screenStudio(.resume), .screenStudio(.marker), .screenStudio(.status):
             return nil
         }

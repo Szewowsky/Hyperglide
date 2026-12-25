@@ -284,7 +284,7 @@ public struct HTTPShelfInterpreter: ShelfInterpreting {
                     if !stopReasons.isEmpty || ends > 0 { hasTextAfterStop = true }
                 case .stopReason(let reason): stopReasons.append(reason)
                 case .finished: ends += 1
-                case .started, .usage, .featureRejected, .effortLowered: break
+                case .started, .usage, .featureRejected, .effortLowered, .planLimitDetected, .planLimitReset: break
                 }
             }
         } catch let error as CancellationError {

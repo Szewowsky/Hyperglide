@@ -15,12 +15,15 @@ final class ClaudeSessionTests: XCTestCase {
     private var config: ClaudeLaunchConfig?
     /// Made up: these tests never look at the sign-in of the Mac they run on.
     private var account = ClaudeAccountMark.account(Data([1]))
+    /// Injected clock so rate-limit expiry tests never depend on wall-clock time.
+    private var fakeNow = Date(timeIntervalSince1970: 1_800_000_000)
 
     override func setUp() async throws {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: Self.fakeCLI)
         config = makeConfig()
         events = []
         terminations = []
+        fakeNow = Date(timeIntervalSince1970: 1_800_000_000)
     }
 
     override func tearDown() async throws {
@@ -37,11 +40,49 @@ final class ClaudeSessionTests: XCTestCase {
         let session = ClaudeSession(configProvider: { [unowned self] in self.config },
                                     readAccount: { [unowned self] in self.account }, prewarmStandby: prewarm,
                                     standbyDelayAfterInit: .milliseconds(30),
-                                    standbyDelayAfterPromotion: .milliseconds(30))
+                                    standbyDelayAfterPromotion: .milliseconds(30),
+                                    now: { [unowned self] in self.fakeNow })
         session.eventHandler = { [unowned self] in self.events.append($0) }
         session.terminationHandler = { [unowned self] in self.terminations.append($0) }
         self.session = session
         return session
+    }
+
+    private func sendScript(_ session: ClaudeSession, _ objects: [[String: Any]]) throws {
+        let data = try JSONSerialization.data(withJSONObject: objects)
+        try session.send(text: "RL_SCRIPT " + String(decoding: data, as: UTF8.self), imageJPEG: nil, priority: nil)
+    }
+
+    private func rateLimitEvent(status: String, resetsAt: TimeInterval? = nil) -> [String: Any] {
+        var info: [String: Any] = ["status": status, "rateLimitType": "five_hour"]
+        if let resetsAt { info["resetsAt"] = resetsAt }
+        return ["type": "rate_limit_event", "rate_limit_info": info]
+    }
+
+    private func failingResult(text: String = "API Error", subtype: String = "error_during_execution",
+                               apiErrorStatus: Int? = nil, errorCode: String? = nil,
+                               terminalReason: String = "api_error") -> [String: Any] {
+        var obj: [String: Any] = ["type": "result", "subtype": subtype, "is_error": true,
+                                  "result": text, "terminal_reason": terminalReason]
+        if let apiErrorStatus { obj["api_error_status"] = apiErrorStatus }
+        if let errorCode { obj["error"] = errorCode }
+        return obj
+    }
+
+    private func syntheticAssistant(text: String = "Limit reached", errorCode: String? = nil,
+                                    apiErrorStatus: Int? = nil) -> [String: Any] {
+        var obj: [String: Any] = [
+            "type": "assistant",
+            "message": ["id": "m", "model": "<synthetic>", "role": "assistant",
+                        "content": [["type": "text", "text": text]]],
+        ]
+        if let errorCode { obj["error"] = errorCode }
+        if let apiErrorStatus { obj["api_error_status"] = apiErrorStatus }
+        return obj
+    }
+
+    private func successResult(_ text: String = "done") -> [String: Any] {
+        ["type": "result", "subtype": "success", "is_error": false, "result": text, "terminal_reason": "completed"]
     }
 
     private var results: [TurnResult] {
@@ -261,6 +302,195 @@ final class ClaudeSessionTests: XCTestCase {
         }
         XCTAssertFalse(session.isRunning)
         session.interrupt() // No-op when nothing runs.
+    }
+
+    func testPlanLimitRequiresRejectedAndLimitFailureAndPersistsAcrossTwoFailures() async throws {
+        let session = makeSession(prewarm: false)
+        let reset = fakeNow.addingTimeInterval(3600)
+        // One rejected event followed by two limit failures (status 429, then assistant error code).
+        try sendScript(session, [
+            rateLimitEvent(status: "rejected", resetsAt: reset.timeIntervalSince1970),
+            failingResult(text: "original 429 text", apiErrorStatus: 429),
+        ])
+        await waitUntil("first limit result") { results.count == 1 }
+        XCTAssertEqual(results[0].errorKind, .planLimit(resetsAt: reset))
+        XCTAssertEqual(results[0].text, "original 429 text", "error text stays unchanged")
+        XCTAssertEqual(results[0].apiErrorStatus, 429)
+
+        try sendScript(session, [
+            syntheticAssistant(text: "second limit text", errorCode: "rate_limit"),
+            failingResult(text: "second limit text"),
+        ])
+        await waitUntil("second limit result") { results.count == 2 }
+        XCTAssertEqual(results[1].errorKind, .planLimit(resetsAt: reset), "one event covers repeated failures")
+        XCTAssertEqual(results[1].errorCode, "rate_limit")
+        XCTAssertEqual(results[1].text, "second limit text")
+
+        // Prose mentioning "rate limit" without a typed code or 429 is NOT a limit.
+        try sendScript(session, [
+            failingResult(text: "Rate limit exceeded, please try later"),
+        ])
+        await waitUntil("prose-only result") { results.count == 3 }
+        XCTAssertNil(results[2].errorKind, "must not parse message prose")
+    }
+
+    func testPlanLimitClearsOnNextEventSuccessExpiryAccountChangeAndRestart() async throws {
+        let session = makeSession(prewarm: false)
+        let reset = fakeNow.addingTimeInterval(600)
+
+        // Next event replaces rejected state.
+        try sendScript(session, [
+            rateLimitEvent(status: "rejected", resetsAt: reset.timeIntervalSince1970),
+            rateLimitEvent(status: "allowed_warning", resetsAt: reset.timeIntervalSince1970),
+            failingResult(text: "warning 429", apiErrorStatus: 429),
+        ])
+        await waitUntil("warning result") { results.count == 1 }
+        XCTAssertNil(results[0].errorKind, "allowed_warning is not a plan limit")
+
+        // Successful reply clears rejected state.
+        try sendScript(session, [
+            rateLimitEvent(status: "rejected", resetsAt: reset.timeIntervalSince1970),
+            successResult(),
+        ])
+        await waitUntil("success result") { results.count == 2 }
+        try sendScript(session, [failingResult(apiErrorStatus: 429)])
+        await waitUntil("post-success 429") { results.count == 3 }
+        XCTAssertNil(results[2].errorKind, "success clears remembered limit state")
+
+        // User interruption keeps rejected state active; advancing the clock to resetsAt clears it.
+        try sendScript(session, [
+            rateLimitEvent(status: "rejected", resetsAt: reset.timeIntervalSince1970),
+            failingResult(apiErrorStatus: 429, terminalReason: "interrupted"),
+        ])
+        await waitUntil("interrupted result") { results.count == 4 }
+        XCTAssertNil(results[3].errorKind, "interruption is not a limit")
+
+        try sendScript(session, [failingResult(errorCode: "rate_limit")])
+        await waitUntil("still rejected after interrupt") { results.count == 5 }
+        XCTAssertEqual(results[4].errorKind, .planLimit(resetsAt: reset))
+
+        fakeNow = reset
+        try sendScript(session, [failingResult(apiErrorStatus: 429)])
+        await waitUntil("expired result") { results.count == 6 }
+        XCTAssertNil(results[5].errorKind, "expired reset date clears state")
+
+        // Restart drops remembered state even if rejected was just received.
+        let laterReset = fakeNow.addingTimeInterval(700)
+        try sendScript(session, [rateLimitEvent(status: "rejected", resetsAt: laterReset.timeIntervalSince1970)])
+        await waitUntil("rejected event received") {
+            events.contains { if case .rateLimit(let info) = $0 { return info.isRejected && info.resetsAt == laterReset } else { return false } }
+        }
+        try session.restart(config: nil)
+        try sendScript(session, [failingResult(apiErrorStatus: 429)])
+        await waitUntil("post-restart 429") { results.count == 7 }
+        XCTAssertNil(results[6].errorKind, "process restart drops remembered limit state")
+    }
+
+    func testPlanLimitAccountChangeClearsRememberedStateOnSameProcess() async throws {
+        let session = makeSession(prewarm: false)
+        let reset = fakeNow.addingTimeInterval(600)
+        try sendScript(session, [
+            rateLimitEvent(status: "rejected", resetsAt: reset.timeIntervalSince1970),
+            failingResult(apiErrorStatus: 429),
+        ])
+        await waitUntil("initial limit") { results.count == 1 }
+        XCTAssertEqual(results[0].errorKind, .planLimit(resetsAt: reset))
+
+        // Wait for the next turn to start before flipping account so the reply lands on the same process.
+        try sendScript(session, [
+            syntheticAssistant(text: "delayed"),
+            failingResult(apiErrorStatus: 429),
+        ])
+        account = .account(Data([2]))
+        await waitUntil("changed account result") { results.count == 2 }
+        XCTAssertNil(results[1].errorKind, "account change drops remembered limit state")
+    }
+
+    func testARejectionWithoutAReliableDateCountsForAnHour() async throws {
+        let session = makeSession(prewarm: false)
+        try sendScript(session, [
+            rateLimitEvent(status: "rejected", resetsAt: fakeNow.addingTimeInterval(-60).timeIntervalSince1970),
+            failingResult(apiErrorStatus: 429),
+        ])
+        await waitUntil("limit") { results.count == 1 }
+        fakeNow = fakeNow.addingTimeInterval(PlanLimitReset.fallbackInterval - 1)
+        try sendScript(session, [failingResult(apiErrorStatus: 429)])
+        await waitUntil("within the hour") { results.count == 2 }
+        XCTAssertEqual(results[1].errorKind, .planLimit(resetsAt: nil))
+        fakeNow = fakeNow.addingTimeInterval(1)
+        try sendScript(session, [failingResult(apiErrorStatus: 429)])
+        await waitUntil("after the hour") { results.count == 3 }
+        XCTAssertNil(results[2].errorKind, "a stale rejection without a date must not turn an ordinary 429 into a limit")
+    }
+
+    func testPlanLimitUnreliableDatesAndNonLimitFailures() async throws {
+        let session = makeSession(prewarm: false)
+        let past = fakeNow.addingTimeInterval(-60).timeIntervalSince1970
+        let tooFar = fakeNow.addingTimeInterval(PlanLimitReset.maxInterval + 60).timeIntervalSince1970
+
+        try sendScript(session, [
+            rateLimitEvent(status: "rejected", resetsAt: past),
+            failingResult(apiErrorStatus: 429),
+        ])
+        await waitUntil("past date") { results.count == 1 }
+        XCTAssertEqual(results[0].errorKind, .planLimit(resetsAt: nil), "past reset date is unreliable")
+
+        try sendScript(session, [
+            rateLimitEvent(status: "rejected", resetsAt: tooFar),
+            failingResult(apiErrorStatus: 429),
+        ])
+        await waitUntil("too far date") { results.count == 2 }
+        XCTAssertEqual(results[1].errorKind, .planLimit(resetsAt: nil), ">8d reset date is unreliable")
+
+        // Non-limit failures even while rejected.
+        let validReset = fakeNow.addingTimeInterval(600)
+        try sendScript(session, [
+            rateLimitEvent(status: "rejected", resetsAt: validReset.timeIntervalSince1970),
+            failingResult(text: "Network offline"),
+        ])
+        await waitUntil("network error") { results.count == 3 }
+        XCTAssertNil(results[2].errorKind)
+
+        try sendScript(session, [
+            syntheticAssistant(text: "Not logged in · Please run /login", errorCode: "authentication_failed"),
+            failingResult(text: "Not logged in · Please run /login", apiErrorStatus: 401),
+        ])
+        await waitUntil("auth error") { results.count == 4 }
+        XCTAssertNil(results[3].errorKind)
+
+        try sendScript(session, [
+            syntheticAssistant(text: "Internal server error", errorCode: "server_error"),
+            failingResult(text: "Internal server error", apiErrorStatus: 500),
+        ])
+        await waitUntil("server error") { results.count == 5 }
+        XCTAssertNil(results[4].errorKind)
+
+        try sendScript(session, [
+            failingResult(text: "Max turns reached", subtype: "error_max_turns", apiErrorStatus: 429),
+        ])
+        await waitUntil("max turns") { results.count == 6 }
+        XCTAssertNil(results[5].errorKind)
+
+        // Assistant error code from one turn must not leak into the next.
+        try sendScript(session, [
+            syntheticAssistant(text: "rate limit", errorCode: "rate_limit"),
+            failingResult(text: "first"),
+        ])
+        await waitUntil("leak check turn 1") { results.count == 7 }
+        XCTAssertEqual(results[6].errorKind, .planLimit(resetsAt: validReset))
+
+        try sendScript(session, [failingResult(text: "second unrelated")])
+        await waitUntil("leak check turn 2") { results.count == 8 }
+        XCTAssertNil(results[7].errorKind)
+    }
+
+    func testTransient429WithoutRejectedIsNotPlanLimit() async throws {
+        let session = makeSession(prewarm: false)
+        try sendScript(session, [
+            failingResult(text: "Too many requests", apiErrorStatus: 429),
+        ])
+        await waitUntil("transient 429") { results.count == 1 }
+        XCTAssertNil(results[0].errorKind)
     }
 }
 

@@ -11,6 +11,7 @@ Magic words in the message text:
     CONTROL  send a control_request first and report the host's answer ("got <subtype>")
     BIG      print a ~3 MB line before the reply
     CRASH    write to stderr and exit with status 3
+    RL_SCRIPT <json array>  emit each JSON object directly and return
 
 A control_request "interrupt" stops the running turn (control_response success, then a result with
 subtype error_during_execution and terminal_reason interrupted). The process exits on stdin EOF.
@@ -103,6 +104,11 @@ def run_turn(text, has_image):
     words = text.split()
     first = words[0] if words else "nothing"
     started = time.time()
+
+    if text.startswith("RL_SCRIPT "):
+        for obj in json.loads(text[len("RL_SCRIPT "):]):
+            emit(obj)
+        return
 
     if "CRASH" in text:
         sys.stderr.write("fake crash: something went wrong\n")

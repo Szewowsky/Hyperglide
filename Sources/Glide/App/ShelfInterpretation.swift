@@ -157,10 +157,10 @@ extension CommandFamily {
 }
 
 extension AppSettings {
-    /// The switch is on, AI is active and there is a way to ask its model. Ticket 43 adds Codex and OpenCode here and in
-    /// `shelfInterpretationChannel`; until then they never get the list.
+    /// The switch is on, AI is active, no plan-limit substitution is running, and there is a way to ask its model.
+    /// Ticket 43 adds Codex and OpenCode here and in `shelfInterpretationChannel`; until then they never get the list.
     var canInterpretShelfRequests: Bool {
-        guard modelInterpretsCommands, isAIActivated else { return false }
+        guard modelInterpretsCommands, isAIActivated, !isAgentSubstituted else { return false }
         if apiPreset == nil { return true }
         guard let preset = apiPreset else { return false }
         return HTTPShelfInterpreter.supports(preset.backend)
@@ -176,22 +176,24 @@ extension AppSettings {
         if apiPreset == nil {
             guard let claudeInterpreter, let sameAccount = claudeInterpreter.captureAccountCheck() else { return nil }
             let model = model, path = claudePath
-            let connection = agentSettings(keys: keys).connection
+            let connection = agentSettings(forModel: model, keys: keys).connection
             let isCurrent: @MainActor () -> Bool = { [weak self] in
                 guard let self, self.canInterpretShelfRequests, self.apiPreset == nil, isReady(),
                       self.model == model, self.claudePath == path,
-                      self.agentSettings(keys: keys).connection == connection,
+                      self.agentSettings(forModel: model, keys: keys).connection == connection,
                       sameAccount() else { return false }
                 return true
             }
             return ShelfInterpretationChannel(interpreter: claudeInterpreter, isCurrent: isCurrent)
         }
-        guard let config = try? requestAPIConfig(keys: keys) else { return nil }
-        let connection = agentSettings(keys: keys).connection
+        let configuredModel = model
+        guard let config = try? requestAPIConfig(forModel: configuredModel, keys: keys) else { return nil }
+        let connection = agentSettings(forModel: configuredModel, keys: keys).connection
         let isCurrent: @MainActor () -> Bool = { [weak self] in
             guard let self, self.canInterpretShelfRequests, isReady(),
-                  self.agentSettings(keys: keys).connection == connection,
-                  let now = try? self.requestAPIConfig(keys: keys) else { return false }
+                  self.model == configuredModel,
+                  self.agentSettings(forModel: configuredModel, keys: keys).connection == connection,
+                  let now = try? self.requestAPIConfig(forModel: configuredModel, keys: keys) else { return false }
             return now.backend == config.backend && now.baseURL == config.baseURL && now.model == config.model
                 && now.apiKey == config.apiKey
         }

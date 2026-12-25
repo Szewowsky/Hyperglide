@@ -290,6 +290,9 @@ final class AppSettings: ObservableObject {
             rememberModel(model)
         }
     }
+    /// In-memory-only model currently executing agent tasks when a rate-limited provider is temporarily
+    /// substituted by a successor. Never persisted to UserDefaults and never mutates `model`.
+    @Published private(set) var activeAgentModelOverride: String?
     /// Whether AI is active, explicitly skipped, or awaiting initial choice.
     @Published private(set) var aiActivationState: AIActivationState {
         didSet {
@@ -297,6 +300,90 @@ final class AppSettings: ObservableObject {
             defaults?.set(true, forKey: ActivationKeys.aiMigrationDone)
         }
     }
+    /// What Hyperglide does when Claude or Codex hits its plan limit (`.ask` by default, never `.auto` without user action).
+    @Published var handoverMode: HandoverMode {
+        willSet {
+            guard defaults != nil, newValue != handoverMode, newValue != .auto else { return }
+            privacyMarkerHandler?.recordPrivacyTightening(.handoverMode(newValue))
+        }
+        didSet {
+            defaults?.set(handoverMode.rawValue, forKey: HandoverKeys.mode)
+            if handoverMode == .auto, oldValue != .auto {
+                handoverAddressChangedNotices.removeAll()
+                handoverDemotedOnLoad.removeAll()
+                approveCurrentAutoAddresses()
+                if defaults != nil {
+                    privacyMarkerHandler?.clearPrivacyTightening(.handoverMode(.auto))
+                }
+            } else if handoverMode == .stop {
+                handoverAddressChangedNotices.removeAll()
+                handoverDemotedOnLoad.removeAll()
+            }
+            if handoverMode != oldValue {
+                onHandoverSettingsChanged()
+            }
+        }
+    }
+    /// Limited providers whose `.auto` mode was demoted to `.ask` due to a destination address change,
+    /// kept so Settings explains why `.ask` is selected until the user re-selects a mode or successor.
+    @Published private(set) var handoverAddressChangedNotices: Set<String> = []
+    /// Limited providers whose imported/saved `.auto` lacked a matching destination binding at launch.
+    private var handoverDemotedOnLoad: Set<String> = []
+    /// Configured successor provider id when Claude hits its plan limit (`""` = none chosen).
+    @Published var handoverClaudeSuccessor: String {
+        didSet {
+            defaults?.set(handoverClaudeSuccessor, forKey: HandoverKeys.claudeSuccessor)
+            guard !suppressHandoverChangeCallback else { return }
+            if handoverMode == .auto, handoverClaudeSuccessor != oldValue {
+                recordAutoAddressBinding(for: .claude)
+            }
+            if handoverClaudeSuccessor != oldValue {
+                onHandoverSettingsChanged()
+            }
+        }
+    }
+    /// Configured successor provider id when Codex hits its plan limit (`""` = none chosen).
+    @Published var handoverCodexSuccessor: String {
+        didSet {
+            defaults?.set(handoverCodexSuccessor, forKey: HandoverKeys.codexSuccessor)
+            guard !suppressHandoverChangeCallback else { return }
+            if handoverMode == .auto, handoverCodexSuccessor != oldValue {
+                recordAutoAddressBinding(for: .codex)
+            }
+            if handoverCodexSuccessor != oldValue {
+                onHandoverSettingsChanged()
+            }
+        }
+    }
+    /// Configured successor model id when Claude hits its plan limit (`""` = provider's last used model).
+    @Published var handoverClaudeSuccessorModel: String {
+        didSet {
+            defaults?.set(handoverClaudeSuccessorModel, forKey: HandoverKeys.claudeSuccessorModel)
+            if !suppressHandoverChangeCallback, handoverClaudeSuccessorModel != oldValue {
+                onHandoverSettingsChanged()
+            }
+        }
+    }
+    /// Configured successor model id when Codex hits its plan limit (`""` = provider's last used model).
+    @Published var handoverCodexSuccessorModel: String {
+        didSet {
+            defaults?.set(handoverCodexSuccessorModel, forKey: HandoverKeys.codexSuccessorModel)
+            if !suppressHandoverChangeCallback, handoverCodexSuccessorModel != oldValue {
+                onHandoverSettingsChanged()
+            }
+        }
+    }
+    /// Batches provider+model updates in `setHandoverSuccessor` so `onHandoverSettingsChanged` fires once with both updated.
+    private var suppressHandoverChangeCallback = false
+    /// Saved destination bindings ("providerID|normalizedURL") approved when `.auto` was turned on or a successor was
+    /// picked while in `.auto`. Missing or mismatched binding demotes `.auto` back to `.ask`.
+    @Published private(set) var handoverAutoApprovedAddresses: [String: String] {
+        didSet {
+            defaults?.set(handoverAutoApprovedAddresses, forKey: HandoverKeys.autoApprovedAddresses)
+        }
+    }
+    /// Called after handover mode or successor changes so the controller refreshes `.auto` identity baselines.
+    var onHandoverSettingsChanged: @MainActor () -> Void = {}
     /// Base URL per provider id, for presets that allow one (Ollama, LM Studio, custom endpoints).
     /// Missing or empty = the preset's own URL.
     @Published var providerBaseURLs: [String: String] { didSet { defaults?.set(providerBaseURLs, forKey: Keys.baseURLs) } }
@@ -686,9 +773,51 @@ final class AppSettings: ObservableObject {
         permissionSnoozedDayScreen = defaults?.string(forKey: PermissionReminderKeys.snoozedDayScreen) ?? ""
         permissionSnoozedDayClicking = defaults?.string(forKey: PermissionReminderKeys.snoozedDayClicking) ?? ""
         permissionSnoozedDayAppControl = (defaults?.dictionary(forKey: PermissionReminderKeys.snoozedDayAppControl) as? [String: String]) ?? [:]
+        // Missing or unreadable handover mode always falls back to `.ask`, never `.auto`.
+        let loadedMode = (defaults?.object(forKey: HandoverKeys.mode) as? String)
+            .flatMap(HandoverMode.init(rawValue:)) ?? .ask
+        let loadedClaudeSuccessor = (defaults?.object(forKey: HandoverKeys.claudeSuccessor) as? String) ?? ""
+        let loadedCodexSuccessor = (defaults?.object(forKey: HandoverKeys.codexSuccessor) as? String) ?? ""
+        let loadedClaudeSuccessorModel = Self.sanitizedHandoverModel(defaults?.object(forKey: HandoverKeys.claudeSuccessorModel))
+        let loadedCodexSuccessorModel = Self.sanitizedHandoverModel(defaults?.object(forKey: HandoverKeys.codexSuccessorModel))
+        let loadedBindings = defaults?.dictionary(forKey: HandoverKeys.autoApprovedAddresses) as? [String: String] ?? [:]
+        handoverClaudeSuccessor = loadedClaudeSuccessor
+        handoverCodexSuccessor = loadedCodexSuccessor
+        handoverClaudeSuccessorModel = loadedClaudeSuccessorModel
+        handoverCodexSuccessorModel = loadedCodexSuccessorModel
+        handoverAutoApprovedAddresses = loadedBindings
+        handoverMode = loadedMode
         aiActivationState = defaults.map(Self.resolveInitialAIActivation(defaults:)) ?? .unconfigured
         let savedLanguage = InterfaceLanguage(rawValue: defaults?.string(forKey: Keys.interfaceLanguage) ?? "") ?? .system
         interfaceLanguage = savedLanguage
+        // If an imported or saved `.auto` profile has any eligible successor whose saved binding is missing
+        // or differs from the current destination, demote the mode itself to `.ask` so UI and behavior agree.
+        if loadedMode == .auto {
+            var demotedProviders = Set<String>()
+            var changedNotices = Set<String>()
+            for limited in LimitedProvider.allCases {
+                guard let successor = handoverSuccessor(for: handoverSuccessorID(for: limited), excluding: limited),
+                      let currentBinding = handoverAddressBinding(for: successor.providerID) else { continue }
+                // A saved model that can't be read doesn't say which one may take over without a question.
+                let modelKey = limited == .claude ? HandoverKeys.claudeSuccessorModel : HandoverKeys.codexSuccessorModel
+                if let saved = defaults?.object(forKey: modelKey), saved as? String != "",
+                   Self.validatedHandoverModel(saved as? String ?? "", for: successor.providerID).isEmpty {
+                    demotedProviders.insert(limited.rawValue)
+                }
+                let approved = loadedBindings[limited.rawValue]
+                if approved != currentBinding {
+                    demotedProviders.insert(limited.rawValue)
+                    if let approved, !approved.isEmpty {
+                        changedNotices.insert(limited.rawValue)
+                    }
+                }
+            }
+            if !demotedProviders.isEmpty {
+                handoverDemotedOnLoad = demotedProviders
+                handoverAddressChangedNotices = changedNotices
+                handoverMode = .ask
+            }
+        }
         if defaults != nil {
             AppLocalization.shared.setSelection(savedLanguage, preferredLanguages: preferredLanguages)
         }
@@ -740,10 +869,16 @@ final class AppSettings: ObservableObject {
         return ModelChoice.apiID(preset: preset, model: remembered[id] ?? preset.defaultModel)
     }
 
-    /// The speech locale: the chosen one, else the system's.
-    var speechLocale: Locale {
+    /// Computes the speech locale for a raw `voiceLocale` string (empty falls back to `Locale.current`).
+    /// Used inside Combine sinks where `@Published` emits the new value before the stored property updates.
+    static func speechLocale(forVoiceLocale voiceLocale: String) -> Locale {
         let identifier = voiceLocale.trimmingCharacters(in: .whitespacesAndNewlines)
         return identifier.isEmpty ? Locale.current : Locale(identifier: identifier)
+    }
+
+    /// The speech locale: the chosen one, else the system's.
+    var speechLocale: Locale {
+        Self.speechLocale(forVoiceLocale: voiceLocale)
     }
 
     /// Nil for Apple or a language the selected local model does not cover.
@@ -872,10 +1007,49 @@ final class AppSettings: ObservableObject {
     /// The API provider of the selected model, or nil when Claude Code runs it.
     var apiPreset: ModelPreset? { ModelChoice.apiPreset(for: model) }
 
-    /// The snapshot the agent loop reads at the start of every turn.
+    /// Single source of truth for the model currently executing agent tasks (either the temporary
+    /// handover substitute or the configured `model`). Never written to disk.
+    var effectiveAgentModel: String { activeAgentModelOverride ?? model }
+    var effectiveAgentAPIPreset: ModelPreset? { ModelChoice.apiPreset(for: effectiveAgentModel) }
+    var effectiveAgentProviderID: String { effectiveAgentAPIPreset?.id ?? Self.claudeProviderID }
+    var effectiveAgentUsesClaudeCode: Bool { isAIActivated && effectiveAgentAPIPreset == nil }
+    var effectiveAgentEffort: String { reasoningEffort(for: effectiveAgentModel) }
+    var isAgentSubstituted: Bool { activeAgentModelOverride != nil }
+
+    /// Sets or clears the temporary in-memory agent model override without mutating `model` or disk preferences.
+    func setActiveAgentModelOverride(_ modelID: String?) {
+        let normalized = modelID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let next = (normalized?.isEmpty == true) ? nil : normalized
+        if activeAgentModelOverride != next {
+            activeAgentModelOverride = next
+        }
+    }
+
+    /// Screenshot policy applied for `modelID`, respecting both the global policy and the target model's
+    /// image settings and capability.
+    func effectiveScreenshotPolicy(for modelID: String) -> ScreenshotPolicy {
+        guard screenshotPolicy != .never else { return .never }
+        guard let preset = ModelChoice.apiPreset(for: modelID) else { return screenshotPolicy }
+        switch imageMode(for: preset) {
+        case .never: return .never
+        case .always: return screenshotPolicy
+        case .automatic:
+            return preset.isTextOnly(model: ModelChoice.apiModel(for: modelID)) ? .never : screenshotPolicy
+        }
+    }
+
+    /// The snapshot the agent loop reads at the start of every turn (for `effectiveAgentModel`).
+    /// Per-provider image mode overrides `screenshotPolicy` only for a handover substitute so ordinary
+    /// models keep their existing screenshot and Screen Recording behavior unchanged.
     var agentSettings: AgentSettings {
-        AgentSettings(model: model, effort: effort, maxStepsPerTask: maxStepsPerTask,
-                      screenshotPolicy: screenshotPolicy, customInstructions: customInstructions,
+        agentSettings(forModel: effectiveAgentModel, applyModelImagePolicy: isAgentSubstituted)
+    }
+
+    /// Snapshot of agent settings targeting an explicit `modelID`.
+    func agentSettings(forModel modelID: String, applyModelImagePolicy: Bool = false) -> AgentSettings {
+        AgentSettings(model: modelID, effort: effort, maxStepsPerTask: maxStepsPerTask,
+                      screenshotPolicy: applyModelImagePolicy ? effectiveScreenshotPolicy(for: modelID) : screenshotPolicy,
+                      customInstructions: customInstructions,
                       claudePath: claudePath, instantCommands: instantCommands,
                       aiActivated: isAIActivated)
     }
@@ -1031,7 +1205,7 @@ final class AppSettings: ObservableObject {
     var isAIActivated: Bool { aiActivationState == .activated }
     var isAISkipped: Bool { aiActivationState == .skipped }
     var usesClaudeCode: Bool { isAIActivated && apiPreset == nil }
-    var barModelID: String { isAIActivated ? model : Self.unselectedModelID }
+    var barModelID: String { isAIActivated ? effectiveAgentModel : Self.unselectedModelID }
     var canCompleteOnboarding: Bool { isAIActivated || isAISkipped }
     /// Once completed or skipped, onboarding never comes back on its own, even if permissions are missing.
     var isOnboardingFinished: Bool { hasCompletedOnboarding || onboardingOutcome != .none }
@@ -1434,6 +1608,369 @@ final class AppSettings: ObservableObject {
     /// Whether a model of this provider was ever selected.
     func hasUsed(_ preset: ModelPreset) -> Bool { providerModels[preset.id] != nil }
 
+    // MARK: Plan-limit handover (Preview 10)
+
+    /// Maximum length accepted for a persisted handover successor model id.
+    nonisolated static let maxHandoverModelLength = 200
+
+    /// Returns a trimmed single-line model id when `raw` is a short `String` free of control characters and line
+    /// breaks; anything else (wrong type, control characters, >200 chars) counts as no model chosen (`""`).
+    nonisolated static func sanitizedHandoverModel(_ raw: Any?) -> String {
+        guard let text = raw as? String else { return "" }
+        guard text.count <= maxHandoverModelLength else { return "" }
+        let forbidden = CharacterSet.controlCharacters.union(.newlines)
+        guard text.unicodeScalars.allSatisfy({ !forbidden.contains($0) }) else { return "" }
+        return text.trimmingCharacters(in: .whitespaces)
+    }
+
+    /// Validates a sanitized model id against `providerID`: Claude accepts only `ModelChoice.claude`; API/Codex/local
+    /// providers accept any non-empty model id prefixed with `providerID + "/"`.
+    nonisolated static func validatedHandoverModel(_ raw: String, for providerID: String) -> String {
+        let sanitized = sanitizedHandoverModel(raw)
+        guard !sanitized.isEmpty else { return "" }
+        if providerID == claudeProviderID {
+            return ModelChoice.claude.contains(where: { $0.id == sanitized }) ? sanitized : ""
+        }
+        guard let preset = ModelPreset.preset(id: providerID),
+              ModelChoice.apiPreset(for: sanitized)?.id == preset.id else { return "" }
+        let rawModel = ModelChoice.apiModel(for: sanitized).trimmingCharacters(in: .whitespaces)
+        return rawModel.isEmpty ? "" : ModelChoice.apiID(preset: preset, model: rawModel)
+    }
+
+    /// Returns the raw configured successor provider id (possibly empty or pointing to a removed connection).
+    func handoverSuccessorID(for limited: LimitedProvider) -> String {
+        switch limited {
+        case .claude: return handoverClaudeSuccessor.trimmingCharacters(in: .whitespacesAndNewlines)
+        case .codex: return handoverCodexSuccessor.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+
+    /// Returns the sanitized configured successor model id for `limited` (`""` = use provider's last used model).
+    func handoverSuccessorModelID(for limited: LimitedProvider) -> String {
+        switch limited {
+        case .claude: return Self.sanitizedHandoverModel(handoverClaudeSuccessorModel)
+        case .codex: return Self.sanitizedHandoverModel(handoverCodexSuccessorModel)
+        }
+    }
+
+    /// Sets the successor provider id (and optional explicit full model id) for `limited`, writing `""` (never removing
+    /// keys) when none is chosen or when `model` is omitted (which falls back to the provider's last used model).
+    /// Never modifies `model` or `providerModels`.
+    func setHandoverSuccessor(_ providerID: String, model modelID: String? = nil, for limited: LimitedProvider) {
+        let trimmed = providerID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nextProvider = (trimmed == limited.providerID) ? "" : trimmed
+        let nextModel: String
+        if nextProvider.isEmpty {
+            nextModel = ""
+        } else if let modelID {
+            nextModel = Self.validatedHandoverModel(modelID, for: nextProvider)
+        } else {
+            nextModel = ""
+        }
+        handoverAddressChangedNotices.remove(limited.rawValue)
+        handoverDemotedOnLoad.remove(limited.rawValue)
+
+        let oldProvider: String
+        let oldModel: String
+        switch limited {
+        case .claude:
+            oldProvider = handoverClaudeSuccessor
+            oldModel = handoverClaudeSuccessorModel
+        case .codex:
+            oldProvider = handoverCodexSuccessor
+            oldModel = handoverCodexSuccessorModel
+        }
+
+        let providerChanged = oldProvider != nextProvider
+        let modelChanged = oldModel != nextModel
+
+        suppressHandoverChangeCallback = true
+        defer { suppressHandoverChangeCallback = false }
+
+        switch limited {
+        case .claude:
+            if providerChanged { handoverClaudeSuccessor = nextProvider }
+            if modelChanged { handoverClaudeSuccessorModel = nextModel }
+        case .codex:
+            if providerChanged { handoverCodexSuccessor = nextProvider }
+            if modelChanged { handoverCodexSuccessorModel = nextModel }
+        }
+
+        // Changing only the model under `.auto` keeps the mode and existing address binding intact.
+        if handoverMode == .auto, providerChanged || (!modelChanged && handoverAutoApprovedAddresses[limited.rawValue] == nil) {
+            recordAutoAddressBinding(for: limited)
+        }
+        if providerChanged || modelChanged || handoverMode == .auto {
+            onHandoverSettingsChanged()
+        }
+    }
+
+    /// Parses a picker tag (`""`, `"haiku"`, `"codex/gpt-6.2-sol"`, `"lmstudio/"`) and saves connection + model together.
+    func setHandoverSuccessorModelSelection(_ selection: String, for limited: LimitedProvider) {
+        let sanitized = Self.sanitizedHandoverModel(selection)
+        guard !sanitized.isEmpty else {
+            setHandoverSuccessor("", model: nil, for: limited)
+            return
+        }
+        if let preset = ModelChoice.apiPreset(for: sanitized) {
+            let rawModel = ModelChoice.apiModel(for: sanitized).trimmingCharacters(in: .whitespaces)
+            let explicitModel: String? = rawModel.isEmpty ? nil : ModelChoice.apiID(preset: preset, model: rawModel)
+            setHandoverSuccessor(preset.id, model: explicitModel, for: limited)
+            return
+        }
+        if ModelChoice.claude.contains(where: { $0.id == sanitized }) {
+            setHandoverSuccessor(Self.claudeProviderID, model: sanitized, for: limited)
+        }
+    }
+
+    /// Demotes `.auto` to `.ask` (persisted and protected by a privacy marker) whenever a configured successor's
+    /// address, key, account, executable path, or hidden state changes. Keeps the address-changed warning flag
+    /// so Settings explains why `.ask` is selected.
+    @discardableResult
+    func demoteHandoverAutoToAskIfMatches(providerID: String, addressChanged: Bool) -> Bool {
+        let matched = LimitedProvider.allCases.filter { handoverSuccessorID(for: $0) == providerID }
+        guard !matched.isEmpty else { return false }
+        var changedBinding = false
+        var nextBindings = handoverAutoApprovedAddresses
+        for limited in matched where nextBindings.removeValue(forKey: limited.rawValue) != nil {
+            changedBinding = true
+        }
+        if changedBinding {
+            handoverAutoApprovedAddresses = nextBindings
+        }
+        guard handoverMode == .auto else { return false }
+        if addressChanged {
+            for limited in matched {
+                handoverAddressChangedNotices.insert(limited.rawValue)
+            }
+        }
+        handoverMode = .ask
+        return true
+    }
+
+    /// Records the currently visible destination for every configured successor (called when entering `.auto`).
+    func approveCurrentAutoAddresses() {
+        var next = handoverAutoApprovedAddresses
+        for limited in LimitedProvider.allCases {
+            let id = handoverSuccessorID(for: limited)
+            if let binding = handoverAddressBinding(for: id) {
+                next[limited.rawValue] = binding
+            } else {
+                next.removeValue(forKey: limited.rawValue)
+            }
+        }
+        if handoverAutoApprovedAddresses != next {
+            handoverAutoApprovedAddresses = next
+        }
+    }
+
+    private func recordAutoAddressBinding(for limited: LimitedProvider) {
+        let id = handoverSuccessorID(for: limited)
+        var next = handoverAutoApprovedAddresses
+        if let binding = handoverAddressBinding(for: id) {
+            next[limited.rawValue] = binding
+        } else {
+            next.removeValue(forKey: limited.rawValue)
+        }
+        if handoverAutoApprovedAddresses != next {
+            handoverAutoApprovedAddresses = next
+        }
+    }
+
+    /// Canonical non-secret binding of provider id and destination URL used to detect address changes for `.auto`.
+    func handoverAddressBinding(for providerID: String) -> String? {
+        let trimmed = providerID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, Self.isKnownProvider(trimmed) else { return nil }
+        if trimmed == Self.claudeProviderID {
+            return "\(Self.claudeProviderID)|cli"
+        }
+        guard let preset = ModelPreset.preset(id: trimmed) else { return nil }
+        var urlString = baseURL(for: preset).absoluteString
+        while urlString.hasSuffix("/") { urlString.removeLast() }
+        return "\(preset.id)|\(urlString)"
+    }
+
+    /// Scheme, host, and port only (no path, query, or fragment), so `http://` stays visible in the UI.
+    nonisolated static func schemeHostPort(of url: URL) -> String {
+        guard let scheme = url.scheme?.lowercased(), let host = url.host else { return url.absoluteString }
+        let hostText = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
+        if let port = url.port {
+            return "\(scheme)://\(hostText):\(port)"
+        }
+        return "\(scheme)://\(hostText)"
+    }
+
+    /// Display name used in handover UI (never catalog titles like "Ollama (lokalna)").
+    func handoverProviderDisplayName(for providerID: String) -> String {
+        if providerID == Self.claudeProviderID { return "Claude" }
+        guard let preset = ModelPreset.preset(id: providerID) else { return providerID }
+        let rawModel = lastModel(for: preset)
+        return preset.makeConfig(model: rawModel, systemPrompt: "", baseURL: baseURL(for: preset)).providerName
+    }
+
+    /// One eligible provider section in Settings → AI → "When a limit runs out", containing its models
+    /// in the same order as the command bar's model menu.
+    struct HandoverSuccessorSection: Identifiable, Equatable {
+        let id: String
+        let title: String
+        let choices: [HandoverSuccessor]
+    }
+
+    /// Builds `HandoverSuccessor` for `providerID` when it is still an eligible configured connection.
+    /// When `explicitModelID` is nil and `providerID` is the configured successor for `excluded`, uses the saved
+    /// handover successor model (falling back to the provider's last used model when empty or invalid).
+    func handoverSuccessor(for providerID: String, modelID explicitModelID: String? = nil,
+                           excluding excluded: LimitedProvider) -> HandoverSuccessor? {
+        let id = providerID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty, id != excluded.providerID, Self.isKnownProvider(id) else { return nil }
+        guard isEligibleHandoverSuccessor(id) else { return nil }
+
+        let savedModel: String
+        if let explicitModelID {
+            savedModel = Self.sanitizedHandoverModel(explicitModelID)
+        } else if id == handoverSuccessorID(for: excluded) {
+            savedModel = handoverSuccessorModelID(for: excluded)
+        } else {
+            savedModel = ""
+        }
+
+        if id == Self.claudeProviderID {
+            let modelID: String
+            if savedModel.isEmpty || ModelChoice.apiPreset(for: savedModel) != nil {
+                let last = providerModels[Self.claudeProviderID] ?? ""
+                modelID = ModelChoice.claude.contains(where: { $0.id == last }) ? last : "sonnet"
+            } else {
+                // Unknown Claude model id falls back to today's rule ("sonnet").
+                modelID = ModelChoice.claude.contains(where: { $0.id == savedModel }) ? savedModel : "sonnet"
+            }
+            return HandoverSuccessor(
+                providerID: Self.claudeProviderID,
+                modelID: modelID,
+                providerName: "Claude",
+                modelDisplayName: modelID,
+                destinationAddress: nil,
+                isLoopback: false
+            )
+        }
+        guard let preset = ModelPreset.preset(id: id) else { return nil }
+        let rawModel: String
+        if !savedModel.isEmpty, ModelChoice.apiPreset(for: savedModel)?.id == preset.id {
+            let extracted = ModelChoice.apiModel(for: savedModel).trimmingCharacters(in: .whitespaces)
+            rawModel = extracted.isEmpty ? lastModel(for: preset) : extracted
+        } else {
+            rawModel = lastModel(for: preset)
+        }
+        let modelID = ModelChoice.apiID(preset: preset, model: rawModel)
+        let effectiveURL = baseURL(for: preset)
+        let providerName = preset.makeConfig(model: rawModel, systemPrompt: "", baseURL: effectiveURL).providerName
+        let showsAddress = preset.allowsCustomBaseURL
+        let loopback = showsAddress && Self.isLoopback(effectiveURL)
+        let address: String? = showsAddress ? (loopback ? nil : Self.schemeHostPort(of: effectiveURL)) : nil
+        return HandoverSuccessor(
+            providerID: preset.id,
+            modelID: modelID,
+            providerName: providerName,
+            modelDisplayName: rawModel,
+            destinationAddress: address,
+            isLoopback: loopback
+        )
+    }
+
+    /// True when `id` is a saved (or installed Claude Code) connection and not hidden/removed.
+    func isEligibleHandoverSuccessor(_ id: String) -> Bool {
+        guard Self.isKnownProvider(id), !isProviderHidden(id) else { return false }
+        if savedProviders.contains(id) { return true }
+        if id == Self.claudeProviderID, cliInstallCheck(id) { return true }
+        return false
+    }
+
+    /// Eligible successors for `limited` in catalog / "Other connections" order, excluding `limited` itself.
+    func handoverSuccessorChoices(for limited: LimitedProvider) -> [HandoverSuccessor] {
+        ProviderCatalog.entries.compactMap { entry in
+            guard entry.id != limited.providerID else { return nil }
+            return handoverSuccessor(for: entry.id, excluding: limited)
+        }
+    }
+
+    /// Eligible successor sections for `limited` in catalog order, each listing that provider's models in the same
+    /// order as the command bar's model menu, independent of live Codex sign-in or network state.
+    func handoverSuccessorSections(for limited: LimitedProvider) -> [HandoverSuccessorSection] {
+        let configuredProvider = handoverSuccessorID(for: limited)
+        let configuredModel = handoverSuccessorModelID(for: limited)
+
+        return ProviderCatalog.entries.compactMap { entry in
+            guard entry.id != limited.providerID, isEligibleHandoverSuccessor(entry.id) else { return nil }
+            let title = handoverProviderDisplayName(for: entry.id)
+
+            if entry.id == Self.claudeProviderID {
+                let choices = ModelChoice.claude.compactMap {
+                    handoverSuccessor(for: Self.claudeProviderID, modelID: $0.id, excluding: limited)
+                }
+                guard !choices.isEmpty else { return nil }
+                return HandoverSuccessorSection(id: entry.id, title: title, choices: choices)
+            }
+
+            guard let preset = ModelPreset.preset(id: entry.id) else { return nil }
+            var extra: [String] = []
+            let lastID = ModelChoice.apiID(preset: preset, model: lastModel(for: preset))
+            extra.append(lastID)
+            if configuredProvider == preset.id, !configuredModel.isEmpty {
+                extra.append(configuredModel)
+            }
+            // Only what can be saved: another choice would leave no one chosen.
+            let modelChoices = ModelChoice.choices(for: preset, including: extra)
+                .filter { !Self.validatedHandoverModel($0.id, for: preset.id).isEmpty }
+            let successors: [HandoverSuccessor]
+            if modelChoices.isEmpty {
+                // Connection without suggested models and without a saved model yet: keep one entry as before.
+                successors = handoverSuccessor(for: preset.id, modelID: "", excluding: limited).map { [$0] } ?? []
+            } else {
+                successors = modelChoices.compactMap {
+                    handoverSuccessor(for: preset.id, modelID: $0.id, excluding: limited)
+                }
+            }
+            guard !successors.isEmpty else { return nil }
+            return HandoverSuccessorSection(id: entry.id, title: title, choices: successors)
+        }
+    }
+
+    /// Name of the removed/hidden successor saved for `limited`, or nil when none is saved or it is still available.
+    func handoverRemovedSuccessorName(for limited: LimitedProvider) -> String? {
+        let id = handoverSuccessorID(for: limited)
+        guard !id.isEmpty, id != limited.providerID else { return nil }
+        guard handoverSuccessor(for: id, excluding: limited) == nil else { return nil }
+        return handoverProviderDisplayName(for: id)
+    }
+
+    /// True when `.auto` was demoted to `.ask` because this successor's destination address changed
+    /// (or while `.auto` still holds a mismatched binding).
+    func handoverAutoAddressChanged(for limited: LimitedProvider) -> Bool {
+        if handoverAddressChangedNotices.contains(limited.rawValue) { return true }
+        guard handoverMode == .auto,
+              let successor = handoverSuccessor(for: handoverSuccessorID(for: limited), excluding: limited),
+              let currentBinding = handoverAddressBinding(for: successor.providerID) else { return false }
+        return handoverAutoApprovedAddresses[limited.rawValue] != currentBinding
+    }
+
+    /// Policy delivered to `AgentController.handoverPolicy`. Any uncertainty, removed successor, missing binding, or
+    /// changed destination forces `.ask` (or `successor: nil`), never `.auto`.
+    func handoverPolicy(for limited: LimitedProvider) -> HandoverPolicy {
+        let successor = handoverSuccessor(for: handoverSuccessorID(for: limited), excluding: limited)
+        guard let successor else {
+            return HandoverPolicy(mode: handoverMode == .stop ? .stop : .ask, successor: nil, autoDemotedToAsk: false)
+        }
+        if handoverMode == .auto {
+            guard let approved = handoverAutoApprovedAddresses[limited.rawValue],
+                  !approved.isEmpty,
+                  approved == handoverAddressBinding(for: successor.providerID) else {
+                return HandoverPolicy(mode: .ask, successor: successor, autoDemotedToAsk: true)
+            }
+        }
+        let demoted = handoverMode == .ask && (handoverDemotedOnLoad.contains(limited.rawValue)
+            || handoverAddressChangedNotices.contains(limited.rawValue))
+        return HandoverPolicy(mode: handoverMode, successor: successor, autoDemotedToAsk: demoted)
+    }
+
     // MARK: List of connections
 
     /// Claude Code or a preset Glide runs through its own backend: what the list of connections can hold.
@@ -1451,6 +1988,8 @@ final class AppSettings: ObservableObject {
     func hideProvider(_ id: String) -> Bool {
         guard Self.isKnownProvider(id), !isActiveProvider(id), !isConnectionInUse(id) else { return false }
         if !hiddenProviders.contains(id) { hiddenProviders.insert(id) }
+        // Hiding a configured successor drops its `.auto` approval permanently so restoring never silently re-enables auto.
+        demoteHandoverAutoToAskIfMatches(providerID: id, addressChanged: false)
         return true
     }
 
@@ -1503,6 +2042,7 @@ final class AppSettings: ObservableObject {
         guard trimmed.isEmpty || Self.parseBaseURL(trimmed) != nil else { return false }
         guard !isConnectionInUse(preset.id) else { return false }
         if trimmed.isEmpty { providerBaseURLs.removeValue(forKey: preset.id) } else { providerBaseURLs[preset.id] = trimmed }
+        demoteHandoverAutoToAskIfMatches(providerID: preset.id, addressChanged: true)
         return true
     }
 
@@ -1735,6 +2275,17 @@ final class AppSettings: ObservableObject {
         static let snoozedDayClicking = "permissionReminderSnoozedDayClicking"
         static let snoozedDayAppControl = "permissionReminderSnoozedDayAppControl"
     }
+
+    /// Keys of plan-limit handover preferences (Preview 10), outside `Keys` for pre-rename parity.
+    /// Controlled keys: never removed, only set to final values (`""` for no successor).
+    private enum HandoverKeys {
+        static let mode = "handoverMode"
+        static let claudeSuccessor = "handoverClaudeSuccessor"
+        static let codexSuccessor = "handoverCodexSuccessor"
+        static let claudeSuccessorModel = "handoverClaudeSuccessorModel"
+        static let codexSuccessorModel = "handoverCodexSuccessorModel"
+        static let autoApprovedAddresses = "handoverAutoApprovedAddresses"
+    }
 }
 
 // MARK: - What the start check knows about these settings
@@ -1761,10 +2312,13 @@ extension AppSettings {
         OnboardingKeys.updatedIncomplete, OnboardingKeys.lastLaunchedVersion, OnboardingKeys.screenRelaunchAttempted,
         PermissionReminderKeys.snoozedDayScreen, PermissionReminderKeys.snoozedDayClicking,
         PermissionReminderKeys.snoozedDayAppControl,
+        HandoverKeys.mode, HandoverKeys.claudeSuccessor, HandoverKeys.codexSuccessor,
+        HandoverKeys.claudeSuccessorModel, HandoverKeys.codexSuccessorModel,
+        HandoverKeys.autoApprovedAddresses,
     ]
 
-    /// The six privacy settings of the Preview 9 spec in their stricter form, as saved values: what new settings start
-    /// with after unreadable ones. Both consents are not given, so Hyperglide asks again.
+    /// The seven privacy settings of Preview 9 & 10 in their stricter form, as saved values: what new settings start
+    /// with after unreadable ones. Consents are not given, and handover asks before switching.
     nonisolated static var strictPrivacy: [String: Any] {
         [
             Keys.astraClipConsent: false,
@@ -1776,6 +2330,7 @@ extension AppSettings {
             // Speech without Apple, together with the engine it uses.
             Keys.localPushToTalk: true,
             Keys.voiceAccuracy: VoiceAccuracy.parakeetV3.rawValue,
+            HandoverKeys.mode: HandoverMode.ask.rawValue,
         ]
     }
 }

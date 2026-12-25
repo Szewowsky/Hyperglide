@@ -37,6 +37,7 @@ final class SayStreamingTests: XCTestCase {
 
     /// Like the app's executor: a worker task runs the queue in order. Commands that touch the UI can be held back.
     private final class Executor: ActionExecuting {
+        func modelHandedOver() {}
         weak var delegate: ActionExecutorDelegate?
         var isPaused = false
         var holdsUI = false
@@ -161,6 +162,7 @@ final class SayStreamingTests: XCTestCase {
             case .user: return "user: " + message.text
             case .agent: return "agent: " + message.text
             case .error: return "error: " + message.text
+            case .handover: return "handover: " + message.text
             }
         }
     }

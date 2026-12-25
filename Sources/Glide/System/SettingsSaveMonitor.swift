@@ -109,7 +109,7 @@ enum SettingsSaveIssue: Equatable, Sendable {
     case saveFailed
     /// Writing or clearing a privacy-tightening marker in the app folder failed immediately.
     case markerSaveFailed
-    /// The privacy markers file was damaged at launch; all six privacy settings were forced stricter.
+    /// The privacy markers file was damaged at launch; all seven privacy settings were forced stricter.
     case damagedPrivacyMarkers
 }
 
@@ -371,8 +371,11 @@ final class SettingsSaveMonitor: PrivacyMarkerHandling {
     // MARK: PrivacyMarkerHandling
 
     func recordPrivacyTightening(_ tightening: PrivacyTightening) {
-        let preferredEngine = store.values(of: domain)["voiceAccuracy"] as? String
-        let saved = markerStore.record(tightening, preferredEngine: preferredEngine)
+        let existing = store.values(of: domain)
+        let preferredEngine = existing["voiceAccuracy"] as? String
+        let preferredHandoverMode = existing["handoverMode"] as? String
+        let saved = markerStore.record(tightening, preferredEngine: preferredEngine,
+                                       preferredHandoverMode: preferredHandoverMode)
         let current = store.values(of: domain)
         let entry = PrivacyMarkerEntry.make(tightening, date: Date())
         if saved {
@@ -400,8 +403,11 @@ final class SettingsSaveMonitor: PrivacyMarkerHandling {
     }
 
     func clearPrivacyTightening(_ tightening: PrivacyTightening) {
-        let preferredEngine = store.values(of: domain)["voiceAccuracy"] as? String
-        let cleared = markerStore.clear(tightening, preferredEngine: preferredEngine)
+        let existing = store.values(of: domain)
+        let preferredEngine = existing["voiceAccuracy"] as? String
+        let preferredHandoverMode = existing["handoverMode"] as? String
+        let cleared = markerStore.clear(tightening, preferredEngine: preferredEngine,
+                                        preferredHandoverMode: preferredHandoverMode)
         trackedDefaults?.removePrivacyOverlay(matching: tightening)
         failedMarkerKeys.subtract(tightening.affectedKeys)
         pendingMarkerClears.removeAll { $0.matchesIdentity(of: tightening) }
@@ -566,8 +572,12 @@ final class SettingsSaveMonitor: PrivacyMarkerHandling {
 
     private func retryPendingMarkerClears() {
         guard !pendingMarkerClears.isEmpty else { return }
-        let preferredEngine = store.values(of: domain)["voiceAccuracy"] as? String
-        pendingMarkerClears.removeAll { markerStore.clear($0, preferredEngine: preferredEngine) }
+        let existing = store.values(of: domain)
+        let preferredEngine = existing["voiceAccuracy"] as? String
+        let preferredHandoverMode = existing["handoverMode"] as? String
+        pendingMarkerClears.removeAll {
+            markerStore.clear($0, preferredEngine: preferredEngine, preferredHandoverMode: preferredHandoverMode)
+        }
         failedMarkerClearKeys = Set(pendingMarkerClears.flatMap(\.affectedKeys))
         publishStatus()
     }
@@ -718,7 +728,7 @@ final class SettingsSaveMonitor: PrivacyMarkerHandling {
     }
 
     /// Retries ONLY keys with an app intent that are missing from disk. NEVER removes any key, NEVER writes while
-    /// another copy of Hyperglide is running, and NEVER writes a milder value for any of the six privacy settings.
+    /// another copy of Hyperglide is running, and NEVER writes a milder value for any of the seven privacy settings.
     private func retryKeys(_ keys: Set<String>, diskValues: [String: Any]?) {
         let sorted = keys.sorted()
         guard !sorted.isEmpty else { return }

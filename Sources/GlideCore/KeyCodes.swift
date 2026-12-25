@@ -81,6 +81,31 @@ public enum KeyCodes {
         "?": "/", "~": "`", "*": "8",
     ]
 
+    /// Base key → shifted character on the US ANSI layout. Used as a fallback when no OS layout is available.
+    private static let unshiftedToShifted: [String: String] = {
+        var reverse: [String: String] = [:]
+        for (char, base) in shifted { reverse[base] = char }
+        return reverse
+    }()
+
+    /// The printable character `combo` inserts on the US ANSI layout, or `nil` when it does not type
+    /// a known character (e.g. Option-modified keys, which depend on the active macOS keyboard layout).
+    public static func usCharacter(for combo: KeyCombo) -> String? {
+        guard combo.typesCharacter else { return nil }
+        if combo.key == "space" {
+            return combo.modifiers.contains(.option) ? "\u{00A0}" : " "
+        }
+        guard !combo.modifiers.contains(.option) else { return nil }
+        if combo.modifiers.contains(.shift) {
+            if let mapped = unshiftedToShifted[combo.key] { return mapped }
+            if combo.key.count == 1, let ch = combo.key.first, ch.isLetter {
+                return combo.key.uppercased()
+            }
+            return nil
+        }
+        return combo.key.count == 1 ? combo.key : nil
+    }
+
     /// Modifier word → modifier.
     public static func modifier(named raw: String) -> KeyModifier? {
         switch raw.lowercased() {

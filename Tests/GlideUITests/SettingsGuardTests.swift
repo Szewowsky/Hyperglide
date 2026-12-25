@@ -254,6 +254,10 @@ final class SettingsGuardTests: XCTestCase {
         settings.customInstructions = "a"
         settings.interfaceLanguage = .polish
         _ = settings.hideProvider("ollama")
+        settings.markProviderSaved("codex")
+        settings.markProviderSaved(AppSettings.claudeProviderID)
+        settings.setHandoverSuccessorModelSelection("codex/gpt-6.2-sol", for: .claude)
+        settings.setHandoverSuccessorModelSelection("opus", for: .codex)
         let recent = RecentModelPairs(defaults: mac.defaults)
         recent.note(model: "sonnet", effort: "low")
         let keys = APIKeyStore(legacyDefaults: mac.defaults)
@@ -261,6 +265,8 @@ final class SettingsGuardTests: XCTestCase {
         try mac.writeToDisk()
         let onDisk = Set(try XCTUnwrap(SettingsFile.read(mac.file()).values).keys).intersection(ControlledSettings.keys)
         XCTAssertGreaterThan(onDisk.count, 15)
+        XCTAssertTrue(onDisk.contains("handoverClaudeSuccessorModel"))
+        XCTAssertTrue(onDisk.contains("handoverCodexSuccessorModel"))
 
         settings.resetAIActivation()
         settings.model = ""
@@ -277,6 +283,8 @@ final class SettingsGuardTests: XCTestCase {
         settings.customInstructions = ""
         settings.interfaceLanguage = .system
         settings.restoreProvider("ollama")
+        settings.setHandoverSuccessorModelSelection("", for: .claude)
+        settings.setHandoverSuccessorModelSelection("", for: .codex)
         XCTAssertEqual(mac.guardian.check(), .ready(startedFresh: false))
     }
 

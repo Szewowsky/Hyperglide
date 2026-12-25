@@ -109,7 +109,7 @@ public final class CodexAccountTracker: @unchecked Sendable {
         case closing(owner: UInt64)
     }
 
-    init() {}
+    public init() {}
 
     public var snapshot: Snapshot { lock.withLock { current } }
 

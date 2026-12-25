@@ -52,16 +52,19 @@ public struct ConsentAnswer: Sendable, Equatable {
     }
 
     /// One key. `target` is what a Return or Space would press (`LiveKeyCheck`), nil for other keys. `runsCommand`: it ends a
-    /// text with a dangerous command.
+    /// text with a dangerous command (or an uncertain line with a command word). `isTerminalField`: the focused field itself is
+    /// recognized as an embedded terminal (`FieldPaste.isTerminalField`). `lineText`: the full composed line when known.
     public static func key(_ combo: KeyCombo, target: LiveKeyCheck.Target?, bundleID: String?, appName: String?,
-                           inBrowserChat: Bool, runsCommand: Bool = false, snapshot: ConsentSnapshot) -> ConsentAnswer {
+                           inBrowserChat: Bool, runsCommand: Bool = false, isTerminalField: Bool = false,
+                           lineText: String? = nil, snapshot: ConsentSnapshot) -> ConsentAnswer {
         let operation = RiskGate.riskyShortcutOperation(combo, bundleID: bundleID, appName: appName, inBrowserChat: inBrowserChat)
         let modifiers = Set(combo.modifiers)
-        let isTerminalLine = RiskGate.isTerminal(bundleID: bundleID) && RiskGate.wouldRunOrPaste(combo)
+        let isTerminalLine = (RiskGate.isTerminal(bundleID: bundleID) || isTerminalField) && RiskGate.wouldRunOrPaste(combo)
+        let hasDangerousCommand = runsCommand || (lineText.flatMap(RiskGate.dangerousShellText) != nil)
         let logsOut = combo.key == "q" && modifiers.isSuperset(of: [.command, .shift])
         let deletes = operation == .delete || (combo.key == "delete" && modifiers.contains(.command))
         let answersDialog = snapshot.isInDialog && (!combo.typesCharacter || combo.key == "space")
-        let allowsReturn = !(runsCommand || isTerminalLine || logsOut || deletes || answersDialog)
+        let allowsReturn = !(hasDangerousCommand || isTerminalLine || logsOut || deletes || answersDialog)
 
         let pressed = target.map { LiveKeyCheck.pressed(key: combo.key, target: $0) } ?? []
         guard pressed.isEmpty else {
@@ -93,8 +96,10 @@ public struct ConsentAnswer: Sendable, Equatable {
 
     /// Text that is typed, pasted or set. That alone sends nothing: the Return after it is asked about on its own.
     /// `runsInTerminal`: this yes also lets it be pasted, or a line of it run, in a terminal.
-    public static func text(_ text: String, runsInTerminal: Bool = false) -> ConsentAnswer {
-        ConsentAnswer(allowsReturn: !runsInTerminal && RiskGate.dangerousShellText(text) == nil)
+    /// `isDangerousCommand`: true when the full logical line already triggered shell-command risk (including after
+    /// truncation past 2000 characters or on an uncertain line), even if `text` alone no longer matches.
+    public static func text(_ text: String, runsInTerminal: Bool = false, isDangerousCommand: Bool = false) -> ConsentAnswer {
+        ConsentAnswer(allowsReturn: !runsInTerminal && !isDangerousCommand && RiskGate.dangerousShellText(text) == nil)
     }
 
     /// The user's own command that pastes an entry of the Shelf.

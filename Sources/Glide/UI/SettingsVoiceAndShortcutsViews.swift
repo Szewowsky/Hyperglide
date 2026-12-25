@@ -7,7 +7,20 @@ struct SettingsVoiceSectionView: View {
     @ObservedObject var settings: AppSettings
     @ObservedObject var audioDevices: AudioInputDeviceCatalog
     @ObservedObject var voiceModel: VoiceModelStore
+    @ObservedObject var standby: StandbyUIState
     @ObservedObject private var l10n = AppLocalization.shared
+
+    init(
+        settings: AppSettings,
+        audioDevices: AudioInputDeviceCatalog,
+        voiceModel: VoiceModelStore,
+        standby: StandbyUIState? = nil
+    ) {
+        self.settings = settings
+        self.audioDevices = audioDevices
+        self.voiceModel = voiceModel
+        self.standby = standby ?? StandbyUIState()
+    }
 
     private var defaultLanguages: [(id: String, name: String)] {
         [
@@ -33,8 +46,44 @@ struct SettingsVoiceSectionView: View {
             recognitionSection
             inputSection
             talkSection
+            standbySection
         }
         .settingsForm()
+    }
+
+    private var standbySection: some View {
+        Section {
+            Toggle(isOn: standbyBinding) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(l10n.tr("settings.standby.toggle"))
+                    Text(standbyDetailText)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(SettingsTheme.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        } header: {
+            Text(l10n.tr("settings.standby.title"))
+        } footer: {
+            SettingsFooterText(l10n.tr("settings.standby.footer"))
+        }
+    }
+
+    private var standbyBinding: Binding<Bool> {
+        Binding(
+            get: { standby.isEnabled },
+            set: { next in standby.requestToggle(next) }
+        )
+    }
+
+    private var standbyDetailText: String {
+        guard standby.isEnabled else {
+            return l10n.tr("settings.standby.off_detail")
+        }
+        if let reason = standby.localizedPauseReason {
+            return l10n.format("settings.standby.paused_detail", reason)
+        }
+        return l10n.tr("settings.standby.on_detail")
     }
 
     private var talkSection: some View {

@@ -53,7 +53,7 @@ struct SettingsGuard {
     enum PendingSave: Equatable {
         /// Waiting for macOS to flush the new settings (identifier + all stricter keys) to the plist file.
         case newSettings(id: String)
-        /// Waiting for macOS to flush the 7 stricter privacy values together with all keys macOS returned before the change.
+        /// Waiting for macOS to flush the stricter privacy values together with all keys macOS returned before the change.
         case keepPrevious(expectedKeys: Set<String>)
     }
 
@@ -188,13 +188,20 @@ struct SettingsGuard {
 
     private func file(of domain: String) -> URL { preferences.appendingPathComponent("\(domain).plist") }
 
+    private static func satisfiesStrictPrivacy(key: String, value: Any?, expected: Any) -> Bool {
+        if key == "handoverMode" {
+            return PrivacyMarkers.handoverModeRank(value as? String) >= PrivacyMarkers.handoverModeRank(expected as? String)
+        }
+        return (value as? NSObject) == (expected as? NSObject)
+    }
+
     /// True when the controlled keys present are strictly a subset of what `replaceSettings()` writes (never user settings).
     private func isOnlyPartialNewSettings(_ values: [String: Any]) -> Bool {
         let controlled = values.filter { ControlledSettings.keys.contains($0.key) }
         guard !controlled.isEmpty else { return false }
         let strict = AppSettings.strictPrivacy
         return controlled.allSatisfy { key, value in
-            if let expected = strict[key] { return (value as? NSObject) == (expected as? NSObject) }
+            if let expected = strict[key] { return Self.satisfiesStrictPrivacy(key: key, value: value, expected: expected) }
             if key == RenameMigration.keychainDoneKey || key == RenameMigration.defaultsDoneKey { return value as? Bool == true }
             if key == APIKeyStore.legacyBindingsKey { return (value as? [String: Data])?.isEmpty == true }
             if key == ControlledSettings.startedFreshKey { return value is String }
@@ -299,7 +306,7 @@ struct SettingsGuard {
         return replaceSettings()
     }
 
-    /// Keeps the previous settings that macOS returned, tightening only the six privacy settings and consents.
+    /// Keeps the previous settings that macOS returned, tightening only the seven privacy settings and consents.
     /// Re-verifies all A.3 preconditions and a complete copy before writing anything. The note stays open until `confirmSave`.
     func keepPreviousSettings() -> NewSettings {
         guard case let .problem(problem) = check(), problem.kind == .newSettingsLost else { return .lookAgain }
@@ -318,11 +325,16 @@ struct SettingsGuard {
         guard backedUp.backup.isComplete, backedUp.shown != nil else { return .noCopy }
 
         let expectedKeys = Set(returned.keys)
-        let stricter = AppSettings.strictPrivacy
+        var stricter = AppSettings.strictPrivacy
+        if PrivacyMarkers.handoverModeRank(returned["handoverMode"] as? String)
+            > PrivacyMarkers.handoverModeRank(stricter["handoverMode"] as? String),
+           let keptMode = returned["handoverMode"] {
+            stricter["handoverMode"] = keptMode
+        }
         for (key, value) in stricter.sorted(by: { $0.key < $1.key }) { store.set(value, forKey: key) }
         store.synchronize()
         let accepted = store.values(of: domain)
-        guard stricter.allSatisfy({ ($0.value as? NSObject) == (accepted[$0.key] as? NSObject) }),
+        guard stricter.allSatisfy({ Self.satisfiesStrictPrivacy(key: $0.key, value: accepted[$0.key], expected: $0.value) }),
               expectedKeys.allSatisfy({ accepted[$0] != nil }) else {
             Self.log.error("macOS didn't take the stricter privacy settings")
             return .notAccepted
@@ -342,7 +354,7 @@ struct SettingsGuard {
             guard freshStartNote.save(note) else { return .noNote }
             Self.log.notice("Confirmed new settings on disk")
         case let .keepPrevious(expectedKeys):
-            guard AppSettings.strictPrivacy.allSatisfy({ ($0.value as? NSObject) == (fileValues[$0.key] as? NSObject) }),
+            guard AppSettings.strictPrivacy.allSatisfy({ Self.satisfiesStrictPrivacy(key: $0.key, value: fileValues[$0.key], expected: $0.value) }),
                   expectedKeys.allSatisfy({ fileValues[$0] != nil }) else { return .waiting }
             var note = freshStartNote.load() ?? FreshStart(id: "", isSaved: false)
             note.isSaved = true

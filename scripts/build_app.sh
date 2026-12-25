@@ -18,7 +18,7 @@ APP_NAME="Hyperglide"
 EXECUTABLE_NAME="Glide"
 BUNDLE_ID="app.hyperglide.mac"
 VERSION="0.6.0"
-BUILD_NUMBER="37"
+BUILD_NUMBER="39"
 
 BUILD_DIR="${BUILD_DIR:-$ROOT/build}"
 APP_DIR="$BUILD_DIR/$APP_NAME.app"

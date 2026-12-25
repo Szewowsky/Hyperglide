@@ -129,6 +129,41 @@ extension AppSettings {
             openCodeSignIn: preset?.backend == .openCode ? services.openCodeSignIn() : nil)
     }
 
+    /// Complete non-secret identity bound to a handover successor (provider, model, server address,
+    /// key revision, Claude binary path, and account mark for Codex / Claude / OpenCode).
+    func handoverIdentity(for successor: HandoverSuccessor, keys: APIKeyStore,
+                          codexAccounts: CodexAccountTracker = .shared,
+                          services: ModelReadinessServices = .live,
+                          claudeAccountMark: (@MainActor () -> HandoverAccountMark)? = nil) -> HandoverIdentity? {
+        let modelID = successor.modelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !modelID.isEmpty else { return nil }
+        let snapshot = agentSettings(forModel: modelID, keys: keys, codexAccounts: codexAccounts)
+        guard let connection = snapshot.connection else { return nil }
+        let preset = ModelChoice.apiPreset(for: modelID)
+        let accountMark: HandoverAccountMark
+        let claudePathValue: String
+        if let preset {
+            claudePathValue = ""
+            switch preset.backend {
+            case .codex:
+                accountMark = HandoverAccountMark.codex(snapshot: codexAccounts.snapshot)
+            case .openCode:
+                accountMark = HandoverAccountMark.openCode(services.openCodeSignIn())
+            default:
+                accountMark = .none
+            }
+        } else {
+            claudePathValue = claudePath.trimmingCharacters(in: .whitespacesAndNewlines)
+            accountMark = (claudeAccountMark ?? { HandoverAccountMark.currentClaude() })()
+        }
+        return HandoverIdentity(
+            modelID: modelID,
+            connection: connection,
+            accountMark: accountMark,
+            claudePath: claudePathValue
+        )
+    }
+
     // MARK: Per provider
 
     private func claudeReadinessProblem(_ services: ModelReadinessServices) async throws -> String? {

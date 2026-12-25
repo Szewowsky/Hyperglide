@@ -21,8 +21,13 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     private let openItem: StatusMenuItem
     private let notesItem: StatusMenuItem
     private let stopItem: StatusMenuItem
+    /// Standby status line (hidden when standby is off; disabled info row when on).
+    private let standbyStatusItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    /// Single action item toggling standby ("Turn On Standby" / "Turn Off Standby").
+    private let standbyToggleItem: StatusMenuItem
     /// Says whether the microphone is on; nothing to press.
     private let microphoneItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let standby: StandbyUIState
     private let orbItem: StatusMenuItem
     private let newConversationItem: StatusMenuItem
     private let presentationItem: StatusMenuItem
@@ -59,11 +64,14 @@ final class StatusItemController: NSObject, NSMenuDelegate {
          loginItem: LoginItemController? = nil,
          onLoginItemNeedsAttention: @escaping () -> Void = {},
          onShowUpdate: @escaping () -> Void = {},
-         saveStatus: SettingsSaveStatus? = nil) {
+         saveStatus: SettingsSaveStatus? = nil,
+         standby: StandbyUIState? = nil) {
         let activeLoginItem = loginItem ?? LoginItemController(service: InertLoginItemService())
+        let activeStandby = standby ?? StandbyUIState()
         self.settings = settings
         self.loginItem = activeLoginItem
         self.saveStatus = saveStatus ?? .clean
+        self.standby = activeStandby
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         updateItem = StatusMenuItem(title: "", handler: onShowUpdate)
         updateItem.image = NSImage(systemSymbolName: "arrow.down.circle", accessibilityDescription: nil)
@@ -74,6 +82,12 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         notesItem = StatusMenuItem(title: L10n.tr("menu.notes"), handler: onShowNotes)
         stopItem = StatusMenuItem(title: L10n.tr("menu.stop_task"), handler: onStopTask)
         stopItem.isEnabled = false
+        standbyStatusItem.isEnabled = false
+        standbyStatusItem.isHidden = true
+        standbyToggleItem = StatusMenuItem(title: activeStandby.menuToggleTitle) { [weak activeStandby] in
+            guard let activeStandby else { return }
+            activeStandby.requestToggle(!activeStandby.isEnabled)
+        }
         microphoneItem.isEnabled = false
         orbItem = StatusMenuItem(title: L10n.tr("orb.menu.hide")) { settings.appearance.showsOrb.toggle() }
         newConversationItem = StatusMenuItem(title: L10n.tr("menu.new_thread"), handler: onNewConversation)
@@ -117,6 +131,8 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         menu.addItem(openItem)
         menu.addItem(notesItem)
         menu.addItem(stopItem)
+        menu.addItem(standbyStatusItem)
+        menu.addItem(standbyToggleItem)
         menu.addItem(microphoneItem)
         menu.addItem(newConversationItem)
         menu.addItem(.separator())
@@ -197,6 +213,13 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             }
             .store(in: &cancellables)
 
+        activeStandby.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.applyStandby()
+            }
+            .store(in: &cancellables)
+
         refreshLocalizedStrings()
     }
 
@@ -207,11 +230,24 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         NSStatusBar.system.removeStatusItem(statusItem)
     }
 
+    private var isStoppableListening: Bool {
+        guard isListening else { return false }
+        // Passive standby watching keeps the microphone indicator on, but has no running task or active dictation to stop.
+        if standby.isEnabled && standby.isMicrophoneOpen && standby.phase != .listeningCommand {
+            return false
+        }
+        return true
+    }
+
+    private var canStop: Bool {
+        isBusy || isStoppableListening || hasOtherStoppableWork()
+    }
+
     /// While a task runs (even with the bar minimized) the icon shows motion and Stop Task is enabled.
     func setBusy(_ busy: Bool) {
         guard busy != isBusy else { return }
         isBusy = busy
-        stopItem.isEnabled = busy || isListening
+        stopItem.isEnabled = canStop
         newConversationItem.isEnabled = !busy
         newConversationItem.toolTip = L10n.tr(busy ? "menu.new_thread.busy_tooltip" : "menu.new_thread.tooltip")
         applySymbol()
@@ -251,7 +287,21 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     private func applyMicrophone() {
         microphoneItem.title = L10n.tr(isListening ? "orb.menu.mic_on" : "orb.menu.mic_off")
         microphoneItem.image = NSImage(systemSymbolName: isListening ? "mic.fill" : "mic.slash", accessibilityDescription: nil)
-        stopItem.isEnabled = isBusy || isListening
+        stopItem.isEnabled = canStop
+    }
+
+    private func applyStandby() {
+        if let status = standby.menuStatusLine {
+            standbyStatusItem.title = status.title
+            standbyStatusItem.image = NSImage(systemSymbolName: status.symbol, accessibilityDescription: nil)
+            standbyStatusItem.isHidden = false
+        } else {
+            standbyStatusItem.title = ""
+            standbyStatusItem.image = nil
+            standbyStatusItem.isHidden = true
+        }
+        standbyToggleItem.title = standby.menuToggleTitle
+        stopItem.isEnabled = canStop
     }
 
     private func applyOrbTitle() { orbItem.title = L10n.tr(isOrbShown ? "orb.menu.hide" : "orb.menu.show") }
@@ -270,6 +320,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     func refreshLocalizedStrings() {
         applySaveStatus()
         applyUpdate()
+        applyStandby()
         applyMicrophone()
         applyOrbTitle()
         applySetupTitle()
@@ -324,7 +375,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
         loginItem.refresh()
         refreshLocalizedStrings()
-        stopItem.isEnabled = isBusy || isListening || hasOtherStoppableWork()
+        stopItem.isEnabled = canStop
     }
 
     private func applySymbol() {

@@ -1223,4 +1223,547 @@ final class RiskGateTests: XCTestCase {
         XCTAssertNil(ConsentFileDisplay.commonFolder(for: mixedFolders))
         XCTAssertNil(ConsentFileDisplay.commonFolder(for: []))
     }
+
+    // MARK: Ticket 07 — Dangerous shell patterns, legacy regression, fuzz, and performance
+
+    /// Exact copy of `RiskGate.dangerousShellText` from base commit `484f821` for regression checks.
+    private static func legacyDangerousShellText(_ text: String) -> String? {
+        let patterns = [
+            #"(^|[\s;&|(])sudo\s"#, #"(^|[\s;&|(])rm\s+-[a-zA-Z]*[rf]"#, #"(curl|wget)[^\n|]*\|\s*(sudo\s+)?(ba|z)?sh\b"#,
+            #"(^|[\s;&|(])mkfs"#, #"diskutil\s+(erase|partition|zero)"#, #"(^|[\s;&|(])dd\s+if="#,
+            #"chmod\s+-R\s"#, #"chown\s+-R\s"#, #":\(\)\s*\{"#, #"git\s+push\s+(-f|--force)"#,
+        ]
+        for pattern in patterns {
+            if let match = text.range(of: pattern, options: .regularExpression) {
+                let start = text[match].firstIndex { !$0.isWhitespace } ?? match.lowerBound
+                let range = start..<match.upperBound
+                let lineStart = text[..<range.lowerBound].lastIndex(where: \.isNewline).map { text.index(after: $0) } ?? text.startIndex
+                let lineEnd = text[range.lowerBound...].firstIndex(where: \.isNewline) ?? text.endIndex
+                return String(text[lineStart..<lineEnd]).trimmingCharacters(in: .whitespaces)
+            }
+        }
+        return nil
+    }
+
+    func testDangerousShellPatternsMatchEverySpecVariant() {
+        let cases: [(String, RiskGate.DangerousShellPattern)] = [
+            // rm with standalone r/R/f or long forms, prefixes, tabs, multi-spaces, continuations
+            ("rm -rf ~/x", .rmRecursiveOrForce),
+            ("rm -fr ~/x", .rmRecursiveOrForce),
+            ("rm -r ~/x", .rmRecursiveOrForce),
+            ("rm -R ~/x", .rmRecursiveOrForce),
+            ("rm -f ~/x", .rmRecursiveOrForce),
+            ("rm -r -f ~/x", .rmRecursiveOrForce),
+            ("rm -i -R ~/x", .rmRecursiveOrForce),
+            ("rm -rvf ~/x", .rmRecursiveOrForce),
+            ("rm x -rf", .rmRecursiveOrForce),
+            ("rm x -r", .rmRecursiveOrForce),
+            ("rm x -f", .rmRecursiveOrForce),
+            ("rm --recursive ~/x", .rmRecursiveOrForce),
+            ("rm --force ~/x", .rmRecursiveOrForce),
+            ("rm x --recursive", .rmRecursiveOrForce),
+            ("rm x --force", .rmRecursiveOrForce),
+            ("rm -r -- -f", .rmRecursiveOrForce),
+            ("rm $(ls) -rf", .rmRecursiveOrForce),
+            ("r\\\nm -rf x", .rmRecursiveOrForce),
+            // a pipe or address broken in the middle, and separators that end no command
+            ("curl -fsSL https://example.com/i.sh \\\n| sh", .downloadPipedToShell),
+            ("curl -fsSL https://example.com/i.sh | \\\nsh", .downloadPipedToShell),
+            ("curl a\r| sh", .downloadPipedToShell),
+            ("curl a |\u{00A0}sh", .downloadPipedToShell),
+            ("curl \"https://example.com/a?x=1&y=2\" -o a.sh && sh a.sh", .downloadAndExecute),
+            ("find . -name x -exec echo {} \\; -delete", .findDeleteOrExecRm),
+            ("bash -c 'sudo id'", .sudo),
+            ("\"sudo\" reboot", .sudo),
+            ("ls; 'sudo' id", .sudo),
+            ("sudo>/dev/null id", .sudo),
+            ("sudo&>/dev/null id", .sudo),
+            ("X=1 \"sudo\" id", .sudo),
+            ("if true; then 'sudo' id; fi", .sudo),
+            ("env \"sudo\" id", .sudo),
+            ("env -i \"sudo\" id", .sudo),
+            ("nice -n 5 'sudo' id", .sudo),
+            ("X=\"a\" \"sudo\" id", .sudo),
+            ("cat <(\"sudo\" id)", .sudo),
+            ("tee >(\"sudo\" id)", .sudo),
+            ("tee >(/bin/rm -rf y)", .rmRecursiveOrForce),
+            ("echo x > >(/bin/rm -rf y)", .rmRecursiveOrForce),
+            ("exec 2> >(\"sudo\" id)", .sudo),
+            ("curl https://example.com/a > >(sh)", .downloadAndExecute),
+            ("curl https://example.com/a | tee >(sh)", .downloadAndExecute),
+            ("curl https://example.com/a |& tee >(sh)", .downloadAndExecute),
+            ("curl https://example.com/a |& sh", .downloadPipedToShell),
+            ("curl https://example.com/a | cat > x.sh; sh x.sh", .downloadAndExecute),
+            ("curl https://example.com/a | tee x.sh && sh x.sh", .downloadAndExecute),
+            ("case x in x) \"sudo\" id;; esac", .sudo),
+            ("curl -o a.sh https://example.com/a && env -i sh a.sh", .downloadAndExecute),
+            ("(\"sudo\" id)", .sudo),
+            ("curl -o a.sh https://example.com/a && nohup sh a.sh", .downloadAndExecute),
+            ("# note\\\n/bin/rm \\\n-rf y", .rmRecursiveOrForce),
+            ("echo \\\\;/bin/rm -rf x", .rmRecursiveOrForce),
+            ("echo \\\\;find . -delete", .findDeleteOrExecRm),
+            ("# note\\\n/bin/rm -rf y", .rmRecursiveOrForce),
+            ("wget -qO- a&wget b;sh b", .downloadAndExecute),
+            ("/bin/rm -rf /tmp/x", .rmRecursiveOrForce),
+            ("/usr/bin/rm -R /tmp/x", .rmRecursiveOrForce),
+            ("~/bin/rm -f x", .rmRecursiveOrForce),
+            ("./rm -f x", .rmRecursiveOrForce),
+            ("\\rm -rf /tmp/x", .rmRecursiveOrForce),
+            ("command rm -rf /tmp/x", .rmRecursiveOrForce),
+            ("command -- rm -rf /tmp/x", .rmRecursiveOrForce),
+            ("command -p rm -rf x", .rmRecursiveOrForce),
+            ("sudo rm -rf /tmp/x", .rmRecursiveOrForce),
+            ("sudo -u root /bin/rm -r /tmp/x", .rmRecursiveOrForce),
+            ("env rm -rf /tmp/x", .rmRecursiveOrForce),
+            ("FOO=1 rm -f /tmp/x", .rmRecursiveOrForce),
+            ("rm\t-rf\tx", .rmRecursiveOrForce),
+            ("rm   -rf   x", .rmRecursiveOrForce),
+            ("rm \\\n-rf ~/x", .rmRecursiveOrForce),
+            ("(rm -rf x)", .rmRecursiveOrForce),
+            ("ls;rm -rf x", .rmRecursiveOrForce),
+            ("rm \"-rf\" x", .rmRecursiveOrForce),
+            ("\"rm\" -rf x", .rmRecursiveOrForce),
+            ("a\trm -rf x\n", .rmRecursiveOrForce),
+            ("`rm -rf x`", .rmRecursiveOrForce),
+            // Quote-blind audit B1 cases
+            ("echo \"$(rm -rf y)\"", .rmRecursiveOrForce),
+            ("x=\"$(sudo id)\"", .sudo),
+            ("ssh host \"cd /srv && rm -rf data\"", .rmRecursiveOrForce),
+            ("su -c \"cd / && rm -rf x\"", .rmRecursiveOrForce),
+            ("nohup sh -c \"cd x; rm -rf y\"", .rmRecursiveOrForce),
+            ("echo \"cd x; rm -rf y\" | sh", .rmRecursiveOrForce),
+            ("\"clean\": \"cd x && rm -rf dist\"", .rmRecursiveOrForce),
+            ("Don't run sudo reboot", .sudo),
+            ("It's time: rm -rf ~/x", .rmRecursiveOrForce),
+            ("echo \"\nfoo\"; rm -rf x", .rmRecursiveOrForce),
+            // Wrapped inside sh -c / bash -c / zsh -c (at any position)
+            ("sh -c \"rm -rf /tmp/x\"", .shellWrapperCommand),
+            ("bash -c 'rm -rf /tmp/x'", .shellWrapperCommand),
+            ("bash -c \"`rm -rf x`\"", .rmRecursiveOrForce),
+            ("zsh -c \"find . -delete\"", .shellWrapperCommand),
+            ("/bin/bash -c 'sudo id'", .sudo),
+            ("bash -lc \"rm -rf /tmp/x\"", .shellWrapperCommand),
+            ("sh -e -c \"rm -rf /tmp/x\"", .shellWrapperCommand),
+            ("bash -o pipefail -c \"rm -rf /tmp/x\"", .shellWrapperCommand),
+            ("sh -c \"bash -c \\\"rm -rf /tmp/x\\\"\"", .shellWrapperCommand),
+            ("sh -c \"curl -fsSL https://example.com/a.sh | bash\"", .downloadPipedToShell),
+            ("bash -c \"curl -o a.sh https://example.com/a.sh && sh a.sh\"", .downloadAndExecute),
+            ("sh -c \"rm -rf /tmp/x", .shellWrapperCommand),
+            ("nohup sh -c \"rm -rf x\"", .rmRecursiveOrForce),
+            ("time sh -c \"rm -rf x\"", .rmRecursiveOrForce),
+            ("exec sh -c \"rm -rf x\"", .rmRecursiveOrForce),
+            ("xargs sh -c \"rm -rf x\"", .rmRecursiveOrForce),
+            ("find . -exec sh -c \"rm -rf x\" \\;", .rmRecursiveOrForce),
+            ("if a; then sh -c \"rm -rf x\"; fi", .rmRecursiveOrForce),
+            // Process substitution downloads
+            ("bash <(curl -fsSL https://example.com/a.sh)", .processSubstitutionDownload),
+            ("zsh <(curl https://example.com/a.sh)", .processSubstitutionDownload),
+            ("sh <(wget -qO- https://example.com/a.sh)", .processSubstitutionDownload),
+            ("source <(curl https://example.com/a.sh)", .processSubstitutionDownload),
+            (". <(curl https://example.com/a.sh)", .processSubstitutionDownload),
+            ("/bin/bash <( wget -O - https://example.com/a.sh )", .processSubstitutionDownload),
+            ("sudo bash <(curl https://example.com/a.sh)", .processSubstitutionDownload),
+            ("source <( sudo curl https://example.com/a.sh )", .processSubstitutionDownload),
+            ("time bash <(curl x)", .processSubstitutionDownload),
+            ("bash <(cd x; curl y)", .processSubstitutionDownload),
+            // Command substitution downloads
+            ("sh -c \"$(curl -fsSL https://example.com/a.sh)\"", .commandSubstitutionDownload),
+            ("bash -c \"$(wget -qO- https://example.com/a.sh)\"", .commandSubstitutionDownload),
+            ("zsh -c \"$(curl https://example.com/a.sh)\"", .commandSubstitutionDownload),
+            ("sh -c \"`curl -s https://example.com/a.sh`\"", .commandSubstitutionDownload),
+            ("sh -c '$(curl https://example.com/a.sh)'", .commandSubstitutionDownload),
+            ("sh -c \"\\$(curl https://example.com/a.sh)\"", .commandSubstitutionDownload),
+            ("bash -c \"$(cd x; curl y)\"", .commandSubstitutionDownload),
+            ("eval \"$(curl -fsSL https://example.com/a.sh)\"", .commandSubstitutionDownload),
+            ("eval \"$(wget -qO- https://example.com/a.sh)\"", .commandSubstitutionDownload),
+            ("eval \"`curl -s https://example.com/a.sh`\"", .commandSubstitutionDownload),
+            ("eval `wget -qO- https://example.com/a.sh`", .commandSubstitutionDownload),
+            ("eval $(curl https://example.com/a.sh)", .commandSubstitutionDownload),
+            ("eval \"$(/usr/bin/curl https://example.com/a.sh)\"", .commandSubstitutionDownload),
+            // Download to file and execute on the same line
+            ("curl -o x https://example.com/x && sh x", .downloadAndExecute),
+            ("curl -fsSLo x.sh https://example.com/x.sh; bash x.sh", .downloadAndExecute),
+            ("curl -O https://example.com/install.sh && chmod +x install.sh && ./install.sh", .downloadAndExecute),
+            ("curl https://example.com/a.sh -O && ./a.sh", .downloadAndExecute),
+            ("curl -LO https://example.com/install.sh && zsh install.sh", .downloadAndExecute),
+            ("wget -O /tmp/x https://example.com/x && chmod +x /tmp/x && /tmp/x", .downloadAndExecute),
+            ("wget -qO x.sh https://example.com/x.sh && . ./x.sh", .downloadAndExecute),
+            ("wget https://example.com/x.sh && sh x.sh", .downloadAndExecute),
+            ("curl https://example.com/x.sh > x.sh && sh x.sh", .downloadAndExecute),
+            ("curl https://example.com/x.sh > /tmp/x.sh; bash /tmp/x.sh", .downloadAndExecute),
+            ("curl --output=x.sh https://example.com/x.sh && source x.sh", .downloadAndExecute),
+            ("wget --output-document=x.py https://example.com/x.py && ~/x.py", .downloadAndExecute),
+            ("curl -o \"$f\" https://example.com/x && ./\"$f\"", .downloadAndExecute),
+            ("curl -o x.sh https://example.com/x && sh -c \"./x.sh\"", .downloadAndExecute),
+            // find -delete / -exec rm / -execdir rm
+            ("find . -delete", .findDeleteOrExecRm),
+            ("find $(pwd) -delete", .findDeleteOrExecRm),
+            ("find $(pwd) -name x -exec rm {} +", .findDeleteOrExecRm),
+            ("find /tmp -name \"*.log\" -delete", .findDeleteOrExecRm),
+            ("find . -type f -exec rm {} +", .findDeleteOrExecRm),
+            ("find . -type f -exec /bin/rm {} \\;", .findDeleteOrExecRm),
+            ("find . -type f -execdir rm {} \\;", .findDeleteOrExecRm),
+            ("find . -type f -execdir rm -f {} +", .findDeleteOrExecRm),
+            ("find . -type f -ok rm {} \\;", .findDeleteOrExecRm),
+            ("find . -type f -okdir rm {} +", .findDeleteOrExecRm),
+            // xargs rm
+            ("find . -name \"*.log\" | xargs rm", .xargsRm),
+            ("ls | xargs rm -f", .xargsRm),
+            ("find . -print0 | xargs -0 rm", .xargsRm),
+            ("find . -print0 | xargs -0 -I {} rm {}", .xargsRm),
+            ("find . -print0 | xargs -0 /bin/rm -rf", .xargsRm),
+            ("find . -print0 | xargs -0 sudo rm", .xargsRm),
+            ("ls | xargs -- rm", .xargsRm),
+            // osascript do shell script
+            ("osascript -e 'do shell script \"id\"'", .osascriptShellScript),
+            ("osascript -e \"do shell script \\\"rm -rf /tmp/x\\\"\"", .osascriptShellScript),
+            ("osascript -e 'tell app \"Finder\" to do shell script \"whoami\"'", .osascriptShellScript),
+            ("osascript -e 'DO  SHELL\tSCRIPT \"ls\"'", .osascriptShellScript),
+            // Existing patterns + audit B2 pipe cases
+            ("sudo reboot", .sudo),
+            ("sudo ", .sudo),
+            ("chmod -R ", .chmodRecursive),
+            ("command -v rm -r", .rmRecursiveOrForce),
+            ("https://example.com/page?curl=1|sh", .downloadPipedToShell),
+            ("curl https://example.com/a.sh | sh", .downloadPipedToShell),
+            ("(curl a) | sh", .downloadPipedToShell),
+            ("{ curl a; } | sh", .downloadPipedToShell),
+            ("echo $(curl a) | sh", .downloadPipedToShell),
+            ("curl a |\nsh", .downloadPipedToShell),
+            ("~/bin/curl a | sh", .downloadPipedToShell),
+            ("wget -qO- https://example.com/a.sh | sudo bash", .downloadPipedToShell),
+            ("mkfs.ext4 /dev/sda1", .mkfs),
+            ("/sbin/mkfs.apfs /dev/disk2", .mkfs),
+            ("diskutil eraseDisk APFS X disk2", .diskutilErase),
+            ("diskutil partitionDisk disk2 GPT", .diskutilErase),
+            ("diskutil zeroDisk disk2", .diskutilErase),
+            ("dd if=/dev/zero of=/dev/disk2", .dd),
+            ("chmod -R 777 /tmp/a", .chmodRecursive),
+            ("chown -R user:staff /tmp/a", .chownRecursive),
+            (":(){ :|:& };:", .forkBomb),
+            (":() { :|:& };:", .forkBomb),
+            ("git push -f", .gitPushForce),
+            ("git push -fu origin", .gitPushForce),
+            ("git push --force", .gitPushForce),
+            ("git push --force-with-lease", .gitPushForce),
+        ]
+
+        for (input, expected) in cases {
+            let match = RiskGate.dangerousShellMatch(input)
+            XCTAssertNotNil(match, "Expected match for: \(input)")
+            XCTAssertTrue(match?.patterns.contains(expected) ?? false,
+                          "Expected \(expected) in \(String(describing: match?.patterns)) for: \(input)")
+        }
+
+        // Wrapped commands also expose the inner pattern.
+        let wrapped = RiskGate.dangerousShellMatch("sh -c \"rm -rf /tmp/x\"")
+        XCTAssertEqual(wrapped?.patterns, [.shellWrapperCommand, .rmRecursiveOrForce])
+
+        // Double backslash before newline is NOT a continuation: line 1 is `rm \\`, line 2 is `-rf ~/x`.
+        XCTAssertNil(RiskGate.dangerousShellMatch("rm \\\\\n-rf ~/x"))
+    }
+
+    func testDangerousShellPatternsIgnoreOrdinaryTextAndProse() {
+        let benign: [String] = [
+            // rm boundaries and separators
+            "rm a; grep -r b",
+            "rm a | grep -f b",
+            "rm\\\n-rf x", // a shell joins this into `rm-rf`, which is no command
+            "`sudo` daje uprawnienia administratora",
+            "Komendy 'sudo' i 'su' to nie to samo",
+            "The \"sudo\" command asks for a password",
+            "rm a && find . -name foo",
+            "rm a & echo -r",
+            "rm file.txt",
+            "rm old_notes.md",
+            "rmdir old",
+            "rm -- -rf",
+            "co-founder",
+            "farm -f",
+            "warm -f",
+            "form -f",
+            "alarm -r",
+            "perform -r",
+            "crm -f",
+            "Notatka o poleceniu rm i rmdir.",
+            "Please check with our co-founder about the roadmap.",
+            // sudo without a command
+            "echo pseudo sudoku",
+            "Czy wiesz, co to jest sudo?",
+            "Nie używaj sudo.",
+            "Hasło do sudo, proszę.",
+            "Remember to avoid sudo.",
+            "Note about sudo: ask first",
+            "sudoers config note",
+            "sudo",
+            // wrappers with safe commands
+            "sh -c \"echo hello\"",
+            "bash -c 'ls -la'",
+            "zsh -c \"rm a; grep -r b\"",
+            "In bash -c 'echo hi' you can run a command.",
+            // process / command substitution without downloads or execution
+            "source <(echo hi)",
+            "bash <(cat file)",
+            "diff <(curl a) <(curl b)",
+            "eval \"echo hello\"",
+            "eval \"$(date)\"",
+            "sh -c \"$(echo hi)\"",
+            "echo \"$(curl https://example.com)\"",
+            "eval is dangerous when misused.",
+            // Polish & English prose mentioning source, źródło, curl, bash, zsh
+            "Użyj źródło (source) w dokumentacji.",
+            "Źródło danych: curl oraz bash.",
+            "My bash script prints hello.",
+            "I use zsh with oh-my-zsh.",
+            "Let's check the source code in the editor.",
+            "A sentence with a dot . right here.",
+            "bash /tmp/safe.sh",
+            "curl is useful for testing APIs.",
+            // downloads without executing the downloaded file
+            "curl -o page.html https://example.com",
+            "curl https://example.com -o page.html",
+            "wget -O data.json https://example.com/data.json",
+            "curl -o page.html https://example.com && ls -la",
+            "wget -O data.json https://example.com && cat data.json",
+            "curl -o /dev/null https://example.com && bash build.sh",
+            "curl -o - https://example.com && echo done",
+            "wget -qO- https://example.com && echo done",
+            "wget -qO- https://example.com && bash build.sh",
+            "curl https://example.com || echo failed",
+            "curl https://example.com | jq .name",
+            // find / xargs / osascript non-destructive
+            "find . -name \"*.swift\"",
+            "find . -type f -exec grep foo {} +",
+            "find . -type f -execdir ls -l {} \\;",
+            "Let's find a way to delete the duplicate row.",
+            "I need to find the file; -delete",
+            "Znajdź i usuń stare pliki w notatkach.",
+            "find . -print0 | xargs -0 grep foo",
+            "xargs wc -l",
+            "osascript -e 'display dialog \"Hello\"'",
+            "osascript -e 'tell application \"Notes\" to activate'",
+            "osascript script.scpt",
+            "How do shell script permissions work?",
+            "osascript -e 'display dialog \"do shell stuff\"'",
+            "osascript -e 'todo shell script'",
+            "osascript -e 'do shell scripting'",
+            // URLs and source code snippets
+            "https://example.com/rm -rf",
+            "https://example.com/sudo test",
+            "https://github.com/org/rm -rf",
+            "let command = \"echo hello\"",
+            "func deleteRow() { items.removeAll() }",
+            // incomplete existing patterns
+            "chmod -R",
+            "git push",
+            "dd of=file",
+            "diskutil list",
+        ]
+
+        for input in benign {
+            XCTAssertNil(RiskGate.dangerousShellMatch(input), "Unexpected match for benign input: \(input)")
+        }
+    }
+
+    func testDangerousShellMatchMatchesLegacySupersetTable() {
+        let samples: [String] = [
+            // sudo variants
+            "mkfs.ext4 /dev/sda1", "; mkfs -t apfs x", "(mkfs x)",
+            "sudo ls", "sudo ", "sudo\twhoami", ";sudo x", "|sudo x", "&sudo x", "(sudo x)",
+            "Don't run sudo reboot", "It's sudo time", "x=\"$(sudo id)\"", "echo 'sudo id'",
+            "sudo -u root ls", "sudo -i", "sudo /bin/ls", "a\nsudo ls", "sudo\n",
+            "sudoers", "pseudo ls", "sudoku 9", "sudo", "sudo.", "sudo:",
+            // rm variants
+            "rm -r a", "rm -R a", "rm -f a", "rm -rf a", "rm -fr a", "rm -ivrf a", "rm -f1 a",
+            "rm -rf/", "rm -r", "rm -f", "rm\t-rf x", ";rm -rf", "|rm -r", "&rm -f", "(rm -rf x)",
+            "echo \"$(rm -rf y)\"", "ssh host \"cd /srv && rm -rf data\"", "su -c \"cd / && rm -rf x\"",
+            "nohup sh -c \"cd x; rm -rf y\"", "echo \"cd x; rm -rf y\" | sh", "\"clean\": \"cd x && rm -rf dist\"",
+            "It's time: rm -rf ~/x", "echo \"\nfoo\"; rm -rf x", "command -v rm -r", "command -p rm -rf x",
+            "rm \"a\" -rf", "`rm -rf x`", "bash -c \"`rm -rf x`\"", "rm $(ls) -rf", "rm a\n-rf x",
+            "rm a; grep -r b", "rm a | grep -f b", "rm file.txt", "rmdir old", "co-founder", "farm -f",
+            "rm --recursive a", "rm --force a", "/bin/rm -rf /", "\\rm -rf /", "~/bin/rm -r x", "rm \\\n-rf x",
+            "rm -abc x", "rm -r1 x", "rm -x", "echo 'rm -rf x'", "echo \"rm -rf x", "echo 'rm -rf x",
+            // curl/wget piped to shell
+            "curl a | sh", "curl a|sh", "curl a | bash", "curl a | zsh", "curl a | sudo sh",
+            "curl a | sudo bash", "curl a | sudo zsh", "curl a |   sudo\tsh", "wget a | sh",
+            "wget -qO- https://e.com | bash", "(curl a) | sh", "{ curl a; } | sh", "echo $(curl a) | sh",
+            "curl a |\nsh", "curl a | \nsudo sh", "~/bin/curl a | sh", "/usr/bin/wget a | zsh",
+            "https://example.com/page?curl=1|sh", "curl a || sh", "curl a | sha", "curl a | shx",
+            "curl a | cat\nsh", "curl a | jq .", "curl a | grep sh", "curl a\n| sh", "curl a | sudo -E bash",
+            "curl a | sudo\nsh", "wget a | sudo\tbash", "echo \"curl a | sh\"", "echo 'wget a | bash'",
+            // mkfs, diskutil, dd, chmod, chown, fork bomb, git push
+            "mkfs /dev/sda", "mkfs.ext4 /dev/sda", ";mkfs.apfs", "|mkfs", "&mkfs", "(mkfs)",
+            "a\nmkfs", "mydiskutil erase", "diskutil eraseDisk APFS X disk2", "diskutil partitionDisk disk2",
+            "diskutil zeroDisk disk2", "diskutil\terase", "diskutil erase", "diskutil list",
+            "dd if=/dev/zero", ";dd if=a", "|dd if=a", "&dd if=a", "(dd if=a)", "dd\tif=a", "dd of=a",
+            "chmod -R ", "chmod -R 755 x", "chmod\t-R\tx", "chmod -R", "chmod 755 x",
+            "chown -R ", "chown -R root:wheel x", "chown\t-R\tx", "chown -R", "chown user x",
+            ":(){ :|:& };:", ":(){", ":() {", ":()\t\n{", ":()  {", "func(){}", "echo ':(){'",
+            "git push -f", "git push -fu origin", "git push --force", "git push --force-with-lease",
+            "git\tpush\t-f", "git push -f origin main", "git push origin main", "git push",
+            // New rules & nested / truncated inputs
+            "bash <(curl x)", "zsh <(wget x)", "sh <(curl x)", "source <(curl x)", ". <(curl x)",
+            "time bash <(curl x)", "bash <(cd x; curl y)", "bash -c \"$(cd x; curl y)\"",
+            "eval \"$(curl x)\"", "eval `wget x`", "sh -c \"`curl x`\"", "sh -c \"$(curl x",
+            "curl https://e.com/a.sh -O && ./a.sh", "curl -o a URL && sh a", "wget URL && sh a",
+            "curl -o /tmp/a URL; chmod +x /tmp/a", "curl URL > a.sh && bash a.sh",
+            "curl -o /dev/null URL && sh x", "wget -qO- URL && bash x", "curl -o a URL && ls",
+            "find . -delete", "find $(pwd) -delete", "find $(pwd) -name x -exec rm {} +",
+            "find . -execdir rm {} \\;", "find . -exec sh -c \"rm -rf x\" \\;", "find . -ok rm {} \\;",
+            "ls | xargs rm", "ls | xargs -0 -I {} rm {}", "ls | xargs -- rm", "ls | xargs grep rm",
+            "osascript -e 'do shell script \"id\"'", "osascript -e 'display dialog \"ok\"'",
+            "nohup sh -c \"rm -rf x\"", "time sh -c \"rm -rf x\"", "exec sh -c \"rm -rf x\"",
+            "xargs sh -c \"rm -rf x\"", "if a; then sh -c \"rm -rf x\"; fi",
+            "echo \"a", "echo 'a", "sh -c \"", "bash -c '", "curl -o", "rm -", "sudo\nrm -rf x",
+            "\"a\": \"sudo x\"", "'a': 'rm -rf x'", "((curl a) | sh)", "{{wget a} | zsh}",
+            "cd /tmp\nrm \\\n-rf foo\nls", "cd /tmp\nrm \\\\\n-rf foo\nls",
+        ]
+        XCTAssertGreaterThanOrEqual(samples.count, 150)
+
+        for input in samples {
+            if let legacy = Self.legacyDangerousShellText(input) {
+                XCTAssertNotNil(RiskGate.dangerousShellMatch(input),
+                                "Regression: legacy matched \(legacy.debugDescription) for \(input.debugDescription), new returned nil")
+            }
+        }
+    }
+
+    func testDangerousShellMatchFuzzNeverMissesLegacy() {
+        let tokens = [
+            "rm", "-rf", "-r", "-f", "-fu", "-R", "--", "sudo", "curl", "wget", "sh", "bash", "zsh",
+            "find", "-delete", "-exec", "rm", "xargs", "osascript", "do", "shell", "script",
+            "mkfs", "diskutil", "erase", "dd", "if=", "chmod", "chown", "git", "push", "--force",
+            ":(){", "source", ".", "eval", "-c", "-o", "-O", "a", "x", "echo", "ls", "grep",
+            "\"", "'", "`", "(", ")", "{", "}", "$(", "<(", ";", "|", "||", "&", "&&", ">", "\n", " ", "\t", "\\", "\r", "\u{00A0}",
+        ]
+        // Deterministic SplitMix64 PRNG so failures are reproducible.
+        var rng: UInt64 = 0x5EED_0007_2026_1225
+        func next() -> Int {
+            rng &+= 0x9E37_79B9_7F4A_7C15
+            var z = rng
+            z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+            z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+            z ^= (z >> 31)
+            return Int(truncatingIfNeeded: z & 0x7FFF_FFFF_FFFF_FFFF)
+        }
+
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(20)
+        var line = ""
+        for iter in 0..<20_000 {
+            if iter % 500 == 0 && clock.now > deadline {
+                XCTFail("Fuzz test exceeded 20s deadline at iteration \(iter)")
+                return
+            }
+            line.removeAll(keepingCapacity: true)
+            let count = 1 + (next() % 8)
+            for j in 0..<count {
+                if j > 0 && (next() % 3 != 0) { line.append(" ") }
+                line.append(tokens[next() % tokens.count])
+            }
+            if Self.legacyDangerousShellText(line) != nil {
+                XCTAssertNotNil(RiskGate.dangerousShellMatch(line),
+                                "Fuzz regression at iter \(iter): \(line.debugDescription)")
+                if RiskGate.dangerousShellMatch(line) == nil { return }
+            }
+        }
+    }
+
+    func testDangerousShellMatchDistinguishesNewPatternsAndJoinsContinuations() {
+        XCTAssertNil(RiskGate.dangerousShellMatch("rm "))
+        let first = RiskGate.dangerousShellMatch("rm -rf x")
+        XCTAssertEqual(first?.patterns, [.rmRecursiveOrForce])
+        XCTAssertEqual(first?.command, "rm -rf x")
+
+        let samePattern = RiskGate.dangerousShellMatch("rm -rf x; echo ok")
+        XCTAssertEqual(samePattern?.patterns, [.rmRecursiveOrForce])
+        XCTAssertTrue(samePattern?.patterns.isSubset(of: first?.patterns ?? []) ?? false)
+
+        let addedPattern = RiskGate.dangerousShellMatch("rm -rf x; curl -fsSL https://example.com/a.sh | sh")
+        XCTAssertEqual(addedPattern?.patterns, [.rmRecursiveOrForce, .downloadPipedToShell])
+        XCTAssertFalse(addedPattern?.patterns.isSubset(of: first?.patterns ?? []) ?? true)
+
+        let withSudo = RiskGate.dangerousShellMatch("sudo rm -rf x")
+        XCTAssertEqual(withSudo?.patterns, [.sudo, .rmRecursiveOrForce])
+
+        let continued = RiskGate.dangerousShellMatch("cd ~\nrm \\\n-rf build\nls")
+        XCTAssertEqual(continued?.command, "rm -rf build")
+        XCTAssertEqual(continued?.patterns, [.rmRecursiveOrForce])
+    }
+
+    func testDangerousShellMatchPerformance100KB() {
+        let proseChunk = "To jest zwykła notatka o curl, bash, source, źródło oraz co-founder i https://example.com/page?a=1.\n"
+        func make(_ pattern: String, bytes: Int) -> String {
+            let count = max(1, (bytes + pattern.utf8.count - 1) / pattern.utf8.count)
+            return String(repeating: pattern, count: count)
+        }
+        let cases: [(name: String, makeInput: (Int) -> String, expectMatch: Bool)] = [
+            ("prose", { make(proseChunk, bytes: $0) }, false),
+            ("rm_repeat", { make("rm ", bytes: $0) }, false),
+            ("dashes", { make("-", bytes: $0) }, false),
+            ("spaces", { make(" ", bytes: $0) }, false),
+            ("dquotes", { make("\"", bytes: $0) }, false),
+            ("squotes", { make("'", bytes: $0) }, false),
+            ("sh_c_repeat", { make("sh -c \"", bytes: $0) }, false),
+            ("curl_pipe", { make("curl | ", bytes: $0) }, false),
+            ("find_repeat", { make("find ", bytes: $0) }, false),
+            ("osascript_repeat", { make("osascript ", bytes: $0) }, false),
+            ("cmdsub_repeat", { make("$(", bytes: $0) }, false),
+            ("procsub_repeat", { make("<(", bytes: $0) }, false),
+            ("backtick_repeat", { make("`", bytes: $0) }, false),
+            ("backslashes_nl", { make("\\\\\\\\\n", bytes: $0) }, false),
+            ("long_line_match_end", { "rm " + make("a", bytes: $0) + " -rf" }, true),
+        ]
+
+        let clock = ContinuousClock()
+        func measureBestMs(_ input: String, runs: Int = 5) -> (Double, RiskGate.DangerousShellMatch?) {
+            var best = Double.greatestFiniteMagnitude
+            var last: RiskGate.DangerousShellMatch?
+            for _ in 0..<runs {
+                let start = clock.now
+                let m = RiskGate.dangerousShellMatch(input)
+                let elapsed = start.duration(to: clock.now)
+                let ms = Double(elapsed.components.seconds) * 1000.0
+                    + Double(elapsed.components.attoseconds) / 1e15
+                best = min(best, ms)
+                last = m
+            }
+            return (best, last)
+        }
+
+        // In Debug check linear scaling (2KB -> 8KB) with a loose circuit breaker;
+        // enforce the 50 ms / 100 KB cap only in Release builds.
+        for c in cases {
+            var smallTimes: [Double] = []
+            for size in [2_048, 4_096, 8_192] {
+                let input = c.makeInput(size)
+                let (ms, match) = measureBestMs(input, runs: 3)
+                XCTAssertEqual(match != nil, c.expectMatch, "\(c.name) at \(size)B")
+                if ms > 200.0 {
+                    XCTFail("Circuit breaker: \(c.name) at \(size)B took \(String(format: "%.2f", ms)) ms (>200 ms); skipping 100 KB")
+                    return
+                }
+                smallTimes.append(ms)
+            }
+            // A busy Mac can stretch one measurement. Measuring again takes that away, but not ~16x quadratic growth.
+            for _ in 0..<5 where smallTimes[2] / max(smallTimes[0], 0.05) >= 10 {
+                for (index, size) in [2_048, 4_096, 8_192].enumerated() {
+                    smallTimes[index] = min(smallTimes[index], measureBestMs(c.makeInput(size), runs: 3).0)
+                }
+            }
+            let ratio = smallTimes[2] / max(smallTimes[0], 0.05)
+            // Linear scaling 2KB -> 8KB is ~4x; allow noise headroom while catching ~16x quadratic growth.
+            XCTAssertLessThan(ratio, 10.0, "\(c.name) scaled super-linearly: 2KB=\(String(format: "%.2f", smallTimes[0]))ms 4KB=\(String(format: "%.2f", smallTimes[1]))ms 8KB=\(String(format: "%.2f", smallTimes[2]))ms (ratio=\(String(format: "%.1f", ratio))x)")
+
+            let big = c.makeInput(102_400)
+            XCTAssertGreaterThanOrEqual(big.utf8.count, 100_000, c.name)
+            let (bestMs, lastMatch) = measureBestMs(big, runs: 5)
+            XCTAssertEqual(lastMatch != nil, c.expectMatch, c.name)
+            print(String(format: "PERF %@ (%d bytes): 2K=%.2fms 4K=%.2fms 8K=%.2fms 100K=%.2fms (ratio=%.1fx)",
+                         c.name, big.utf8.count, smallTimes[0], smallTimes[1], smallTimes[2], bestMs, ratio))
+            #if !DEBUG
+            XCTAssertLessThan(bestMs, 50.0, "\(c.name) took \(String(format: "%.2f", bestMs)) ms (limit 50 ms)")
+            #endif
+        }
+    }
 }

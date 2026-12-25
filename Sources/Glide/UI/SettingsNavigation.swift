@@ -82,6 +82,7 @@ enum SettingsAITarget: Equatable, Sendable {
     case overview
     case catalog
     case connections
+    case limit
     case provider(String)
 }
 

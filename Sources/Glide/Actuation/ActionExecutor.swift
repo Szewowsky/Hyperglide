@@ -41,8 +41,8 @@ final class ActionExecutor: ActionExecuting {
 
     var isPaused = false {
         didSet {
-            // The user has taken over and may have edited a terminal line.
-            if isPaused { forgetTerminalLines() } else { resumePauseWaiters() }
+            // The user has taken over and may have edited the current line.
+            if isPaused { markAllLinesUncertain() } else { resumePauseWaiters() }
         }
     }
 
@@ -75,10 +75,15 @@ final class ActionExecutor: ActionExecuting {
 
     private var queue: [QueuedAction] = []
     private var worker: Task<Void, Never>?
-    /// Bumped by `cancelAll`; a worker or action from an older generation must not report back.
+    /// Bumped by `cancelAll` and freeze timeouts; a worker or action from an older generation must not report back.
     private var generation = 0
     private var drainWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     private var pauseWaiters: [CheckedContinuation<Void, Never>] = []
+    private var freezeWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    private var freezeTimeoutTask: Task<Void, Never>?
+    private var activeFreezeID: UUID?
+    private(set) var isFrozen = false
+    private(set) var stepLog = ActionStepLog()
     private var feedback: [String] = []
     /// Drops the rest of the batch after a failure or a "no", until `takeFeedback` or `cancelAll`.
     private var batchDrop = BatchDrop()
@@ -133,10 +138,20 @@ final class ActionExecutor: ActionExecuting {
         var app: (pid: Int32, name: String, bundleID: String?)?
         /// Read only in a terminal, and in a browser for what may send a message. Elsewhere the app is enough.
         var focus: ActuationAX.KeyFocus?
+        /// Focused field element outside known terminals/browsers, kept alongside `focus` for per-field line memory.
+        var fieldElement: AXUIElement?
+        /// Whether the focused field is an embedded terminal (`FieldPaste.isTerminalField`). Nil when nobody looked or it couldn't
+        /// be told.
+        var terminalField: Bool?
+        var isTerminalField: Bool { terminalField == true }
 
         /// The key can choose the marked item of an open menu.
         var mayChooseMenuItem = false
         var isTerminal: Bool { RiskGate.isTerminal(bundleID: app?.bundleID) }
+        /// Either a known terminal app or a field recognized as an embedded terminal.
+        var isAnyTerminal: Bool { isTerminal || isTerminalField }
+        /// Element key for per-field line tracking (`focus?.element` in terminals/browsers, `fieldElement` elsewhere).
+        var lineElement: AXUIElement? { focus?.element ?? fieldElement }
         /// Nil outside a browser.
         var page: FocusedPage.Kind? { focus?.page?.kind }
     }
@@ -147,22 +162,65 @@ final class ActionExecutor: ActionExecuting {
         var isRisky = false
         /// The user's yes, still to be checked against the screen right before the key (`confirmApproval`).
         var approval: ApprovedConsent?
-        /// The clipboard the user approved for a terminal.
+        /// The clipboard the user approved for a terminal or for pasting onto a non-empty line.
         var clipboard: ActuationClipboard?
+        /// Critical `ConsentOperation` (.send / .publish / .pay / .delete / .submit) from live risk/consent evaluation.
+        var criticalOperation: ConsentOperation?
+        /// Focused field associated with line tracking for this key, if read.
+        var lineField: ActuationAX.FocusedField?
+        /// Shell patterns covered by this key's consent approval, if any.
+        var approvedPatterns: Set<RiskGate.DangerousShellPattern>?
     }
 
-    /// What Hyperglide typed in one terminal since the last Return there. `text` is nil once something happened to the line that
-    /// it can't follow. Tabs and windows of one app differ by their element.
-    private struct TerminalLine {
+    /// What Hyperglide typed in one field (in any app) since the last executed line there.
+    /// Tabs, windows and fields of one app differ by their AX element. While the app reports no focused element, one line is kept
+    /// for all fields it doesn't name (`element == nil`).
+    private struct TrackedLine {
         let pid: Int32
         let element: AXUIElement?
-        var text: String?
+        let isTerminalApp: Bool
+        var line: PossibleLines
+        /// The line of a named field without the text typed since the app stopped naming fields: it may have gone elsewhere.
+        var withoutUnnamed: PossibleLines?
+
+        mutating func change(_ edit: (inout PossibleLines) -> Void) {
+            edit(&line)
+            if var other = withoutUnnamed {
+                edit(&other)
+                withoutUnnamed = other
+            }
+        }
     }
-    private var terminalLines: [TerminalLine] = []
+    /// The lines of a process are in the order they were last changed, the latest last.
+    private var terminalLines: [TrackedLine] = []
+    /// Apps (by process) where a dangerous command went in during this task with a yes about its field alone. Until the task ends,
+    /// a Return there that may send something has to read the whole window first, from whichever field it goes.
+    private var commandsByFieldAlone: Set<Int32> = []
+
+    /// Tracks unbroken typing in a process (no Tab, click, window/focus switch, or Return since last typing)
+    /// so apps that mint a fresh AXUIElement handle on every read inherit the last line as uncertain.
+    private struct ContinuousTyping {
+        var role: String?
+        var window: AXUIElement?
+    }
+    private var continuousTyping: [Int32: ContinuousTyping] = [:]
+
+    /// What the model typed in this task, only to keep it out of `stepLog` (`noteTypedText`).
+    private var typedTexts: [String] = []
+
+    /// Cached `FieldPaste.isTerminalField` verdicts per `(pid, element)` so typing never repeats DOM AX queries.
+    private struct TerminalFieldEntry {
+        let pid: Int32
+        let element: AXUIElement
+        let isTerminal: Bool
+    }
+    private var terminalFieldCache: [TerminalFieldEntry] = []
 
     private static let logger = Logger(subsystem: "app.hyperglide", category: "executor")
     /// How long a single live-consent approval stays valid before it expires.
     static let approvalWindow: TimeInterval = 15
+    /// Shared deadline for `freeze()` to wait for the in-flight action before marking it `.unknown`.
+    static let freezeTimeout: Duration = .seconds(15)
     private static let maxFeedbackItems = 20
     private static let maxWait = 15_000
     /// Half the side of the square drawn around a point target.
@@ -226,6 +284,11 @@ final class ActionExecutor: ActionExecuting {
 
     private func enqueue(_ action: Action, instantKeyTarget: (pid: Int32, bundle: String?)?) {
         guard !action.isControl else { return }
+        // While frozen for handoff, no new actions may be queued or started until `unfreeze()`.
+        guard !isFrozen else {
+            Self.logger.info("Ignored \(action.actuationKind, privacy: .public) while executor is frozen")
+            return
+        }
         if batchDrop.isDropping {
             batchDrop.drop(action)
             Self.logger.info("Dropped \(action.actuationKind, privacy: .public) after a failed or declined command")
@@ -251,8 +314,75 @@ final class ActionExecutor: ActionExecuting {
         }
     }
 
+    func freeze() async {
+        isFrozen = true
+        queue.removeAll()
+        owedQuestion = nil
+
+        // Dismiss any open confirmation first so its step records `.notExecuted` rather than `.unknown`.
+        dismissPendingConfirmationForFreeze()
+
+        // If the worker is paused between actions with nothing running, wake it so it exits immediately.
+        if worker != nil, activeStep == nil {
+            resumePauseWaiters()
+        }
+
+        guard worker != nil else { return }
+
+        // Start one shared 15 s deadline across the whole freeze (concurrent callers share it).
+        if freezeTimeoutTask == nil {
+            let freezeID = UUID()
+            activeFreezeID = freezeID
+            let sleep = env.sleepForFreezeTimeout
+            freezeTimeoutTask = Task { @MainActor [weak self] in
+                do {
+                    try await sleep(Self.freezeTimeout)
+                } catch {
+                    return
+                }
+                self?.handleFreezeTimeout(freezeID: freezeID)
+            }
+        }
+
+        let waiterID = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                if Task.isCancelled || worker == nil {
+                    continuation.resume()
+                } else {
+                    freezeWaiters[waiterID] = continuation
+                }
+            }
+        } onCancel: { [weak self] in
+            Task { @MainActor [weak self] in self?.resumeFreezeWaiter(waiterID) }
+        }
+    }
+
+    func unfreeze() {
+        isFrozen = false
+    }
+
+    func resetStepLog() {
+        stepLog.reset()
+        typedTexts = []
+    }
+
+    /// The next AI starts without any yes, and while the card was open the user may have edited the line.
+    func modelHandedOver() {
+        owedQuestion = nil
+        markAllLinesUncertain()
+        for index in terminalLines.indices { terminalLines[index].change { $0.revokeApproval() } }
+    }
+
     func cancelAll() {
+        cancelFreezeTimeout()
+        cancelPendingConfirmation(outcome: .cancelled)
+        if let step = activeStep, !step.isFinalized {
+            let outcome: ActionStepOutcome = step.hasDispatchedToSystem ? .unknown : .notExecuted
+            finalizeActiveStep(outcome: outcome)
+        }
         instantKeyTarget = nil
+        owedQuestion = nil
         generation &+= 1
         queue.removeAll()
         worker?.cancel()
@@ -261,6 +391,7 @@ final class ActionExecutor: ActionExecuting {
         openedAppPID = nil
         resumePauseWaiters() // a paused (now stale) worker wakes up and exits
         resumeDrainWaiters()
+        resumeFreezeWaiters()
     }
 
     func takeFeedback() -> [String] {
@@ -274,7 +405,20 @@ final class ActionExecutor: ActionExecuting {
 
     func taskEnded() {
         focusBeforeKey = nil
-        forgetTerminalLines() // the user may use the terminal before the next task
+        endTaskLines() // drop line contents and risk; terminals stay marked unknown until Return
+        continuousTyping.removeAll()
+        terminalFieldCache.removeAll()
+        resetStepLog()
+        isFrozen = false
+    }
+
+    func taskPausedAtStepLimit() {
+        focusBeforeKey = nil
+        markAllLinesUncertain() // keep line contents across step-limit pause ("keep going" continues the same work)
+        continuousTyping.removeAll()
+        terminalFieldCache.removeAll()
+        resetStepLog()
+        isFrozen = false
     }
 
     // MARK: - Queue
@@ -292,22 +436,51 @@ final class ActionExecutor: ActionExecuting {
 
     private func runQueue(generation gen: Int) async {
         while gen == generation, !Task.isCancelled {
+            if isFrozen || queue.isEmpty { break }
             if isPaused {
                 await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                     pauseWaiters.append(continuation)
                 }
                 continue
             }
-            guard !queue.isEmpty else { break }
+            guard !isFrozen, !queue.isEmpty else { break }
             let next = queue.removeFirst()
             instantKeyTarget = next.instantKeyTarget
             await perform(next.action, byUser: next.instantKeyTarget != nil, generation: gen)
         }
-        // After cancelAll, the new generation owns `worker` and the drainers were already resumed.
+        // After cancelAll or freeze timeout, the new generation owns `worker` and waiters were already resumed.
         guard gen == generation else { return }
         instantKeyTarget = nil
         worker = nil
+        cancelFreezeTimeout()
         resumeDrainWaiters()
+        resumeFreezeWaiters()
+    }
+
+    private func handleFreezeTimeout(freezeID: UUID) {
+        guard activeFreezeID == freezeID else { return }
+        activeFreezeID = nil
+        freezeTimeoutTask = nil
+        guard worker != nil else {
+            resumeFreezeWaiters()
+            return
+        }
+        cancelPendingConfirmation(outcome: .cancelled)
+        finalizeActiveStep(outcome: .unknown)
+        instantKeyTarget = nil
+        owedQuestion = nil
+        generation &+= 1
+        worker?.cancel()
+        worker = nil
+        resumePauseWaiters()
+        resumeDrainWaiters()
+        resumeFreezeWaiters()
+    }
+
+    private func cancelFreezeTimeout() {
+        activeFreezeID = nil
+        freezeTimeoutTask?.cancel()
+        freezeTimeoutTask = nil
     }
 
     private func resumeDrainWaiters() {
@@ -318,6 +491,16 @@ final class ActionExecutor: ActionExecuting {
 
     private func resumeDrainWaiter(_ id: UUID) {
         drainWaiters.removeValue(forKey: id)?.resume()
+    }
+
+    private func resumeFreezeWaiters() {
+        let waiters = freezeWaiters
+        freezeWaiters.removeAll()
+        for waiter in waiters.values { waiter.resume() }
+    }
+
+    private func resumeFreezeWaiter(_ id: UUID) {
+        freezeWaiters.removeValue(forKey: id)?.resume()
     }
 
     private func resumePauseWaiters() {
@@ -338,6 +521,40 @@ final class ActionExecutor: ActionExecuting {
     /// A model's `confirm` that was left to the next action's own question, until one of them is asked.
     private var owedQuestion: (generation: Int, message: String, answer: ConsentAnswer)?
 
+    private enum ConfirmationOutcome {
+        case approved
+        case declined
+        case dismissedForFreeze
+        case cancelled
+    }
+
+    private struct PendingConfirmation {
+        let id: UUID
+        let task: Task<Void, Never>
+        let continuation: CheckedContinuation<ConfirmationOutcome, Never>
+    }
+
+    private var pendingConfirmation: PendingConfirmation?
+
+    /// Live state of the single action currently executing, so timeouts and cancellations record its exact
+    /// privacy-sanitized target, `ConsentOperation`, and whether anything was already dispatched to the system.
+    private struct ActiveStep {
+        let generation: Int
+        let kind: ActionStepKind
+        var target: String?
+        var targetIsField: Bool
+        var targetIsGeneric: Bool
+        var pendingCriticalOperation: ConsentOperation?
+        var dispatchedCriticalOperation: ConsentOperation?
+        var hasDispatchedToSystem = false
+        /// Set when an `AXPress` call returned `.cannotComplete` (no confirmation from macOS).
+        var forceUnknownOutcome = false
+        var skipRecording = false
+        var isFinalized = false
+    }
+
+    private var activeStep: ActiveStep?
+
     private enum ExecutorError: Error {
         /// Reported to the delegate and fed back to the model.
         case failed(String)
@@ -348,6 +565,8 @@ final class ActionExecutor: ActionExecuting {
         /// macOS Accessibility permission is missing or macOS denied control of a specific app (`apiDisabled`).
         /// Stops the task immediately without feeding a retryable error back to the model.
         case missingPermission(PermissionRequirement)
+        /// An open confirmation was dismissed by `freeze()` before the action ran.
+        case frozenNotExecuted
     }
 
     /// `verify` found a button or field disabled; `resolveEnabled` gives it a moment before refusing.
@@ -377,13 +596,20 @@ final class ActionExecutor: ActionExecuting {
         let owed = owedQuestion?.generation
         defer { if owed != nil, owedQuestion?.generation == owed { owedQuestion = nil } } // it was left to this action only
         hasSentText = false
+        if !byUser { noteTypedText(of: action) }
+        activeStep = makeInitialStep(for: action, generation: gen)
         let outcome: String
         do {
             try await execute(action, byUser: byUser, generation: gen)
             outcome = "done"
+            if gen == generation {
+                finalizeActiveStep(outcome: activeStep?.forceUnknownOutcome == true ? .unknown : .succeeded)
+            }
         } catch ExecutorError.failed(let reason) {
             outcome = "failed"
             if gen == generation {
+                let dispatched = activeStep?.hasDispatchedToSystem == true
+                finalizeActiveStep(outcome: dispatched ? .unknown : .failed)
                 let message = [reason, partialTextNote].compactMap { $0 }.joined(separator: "\n")
                 addFeedback(message)
                 if BatchDrop.failureDropsRest(action) {
@@ -398,6 +624,9 @@ final class ActionExecutor: ActionExecuting {
         } catch ExecutorError.declined(_) {
             outcome = "declined"
             if gen == generation {
+                let dispatched = activeStep?.hasDispatchedToSystem == true
+                if dispatched { activeStep?.pendingCriticalOperation = nil }
+                finalizeActiveStep(outcome: dispatched ? .unknown : .notExecuted)
                 addFeedback("User declined")
                 if let partialTextNote { addFeedback(partialTextNote) }
                 batchDrop.start(.declined, dropping: queue.map(\.action))
@@ -407,6 +636,8 @@ final class ActionExecutor: ActionExecuting {
         } catch ExecutorError.consentStopped(let reason) {
             outcome = "consent_stopped"
             if gen == generation {
+                let dispatched = activeStep?.hasDispatchedToSystem == true
+                finalizeActiveStep(outcome: dispatched ? .unknown : .failed)
                 let safeMessage = [ConsentGuard.stopMessage(for: reason), partialTextNote].compactMap { $0 }.joined(separator: "\n")
                 addFeedback(safeMessage)
                 batchDrop.start(.declined, dropping: queue.map(\.action))
@@ -417,13 +648,30 @@ final class ActionExecutor: ActionExecuting {
         } catch ExecutorError.missingPermission(let requirement) {
             outcome = "missing_permission"
             if gen == generation {
+                let dispatched = activeStep?.hasDispatchedToSystem == true
+                finalizeActiveStep(outcome: dispatched ? .unknown : .failed)
                 batchDrop.start(.declined, dropping: queue.map(\.action))
                 queue.removeAll()
                 delegate?.executorDidRequirePermission(requirement)
                 Self.logger.info("\(action.actuationKind, privacy: .public) stopped: missing permission")
             }
+        } catch ExecutorError.frozenNotExecuted {
+            outcome = "frozen_not_executed"
+            if gen == generation {
+                if activeStep?.hasDispatchedToSystem == true {
+                    // Something earlier in the action already went out, while the confirmation-gated part did not.
+                    activeStep?.pendingCriticalOperation = nil
+                    finalizeActiveStep(outcome: .unknown)
+                } else {
+                    finalizeActiveStep(outcome: .notExecuted)
+                }
+                Self.logger.info("\(action.actuationKind, privacy: .public) dismissed by freeze")
+            }
         } catch {
             outcome = "cancelled"
+            if gen == generation {
+                finalizeActiveStep(outcome: activeStep?.hasDispatchedToSystem == true ? .unknown : .notExecuted)
+            }
         }
         let elapsed = (ContinuousClock.now - started).actuationMilliseconds
         Self.logger.debug("\(action.actuationKind, privacy: .public) \(outcome, privacy: .public) in \(elapsed, format: .fixed(precision: 1)) ms")
@@ -511,6 +759,7 @@ final class ActionExecutor: ActionExecuting {
             try await requireControlAccess(targetPID: resolved.element?.pid, point: resolved.point, generation: gen)
             let point = resolved.point
             try await withPointerPassThrough(at: [point]) {
+                markActiveStepDispatched()
                 await glide(to: point)
             }
 
@@ -536,6 +785,9 @@ final class ActionExecutor: ActionExecuting {
             let isRisky = dropsOnTrash || release.isRisky || drop?.isRisky == true
             let landing = drop?.landing.flatMap { $0.info.label.isEmpty || drop?.risk == "menu" ? nil : $0 }
             let landingOperation = landing.map { RiskGate.classifyOperation(label: $0.info.label) } ?? .drag
+            let dragOperation: ConsentOperation = dropsOnTrash ? .delete : (release.isRisky ? release.operation : landingOperation)
+            if isRisky { noteActiveStepCriticalOperation(dragOperation) }
+            updateActiveStepDragTarget(from: start.element?.info, to: end.element?.info, landing: landing?.info ?? release.target, isTrash: dropsOnTrash)
             var approved: ApprovedConsent?
             /// What the question said would be dragged. A list may be sorted anew while it is up.
             var carried: ActuationAX.HitElement?
@@ -545,7 +797,7 @@ final class ActionExecutor: ActionExecuting {
                 carried = await env.hitElement(start.point)
                 let source = start.element == nil ? carried.flatMap { $0.info.label.isEmpty ? nil : "“\($0.info.label.truncatedForDisplay(32))”" } : nil
                 let request = ConsentCaptureRequest(
-                    operation: dropsOnTrash ? .delete : (release.isRisky ? release.operation : landingOperation),
+                    operation: dragOperation,
                     operationDetail: (source ?? phrase(for: from)) + " → "
                         + (landing.map { "“\($0.info.label.truncatedForDisplay(32))”" } ?? phrase(for: to)),
                     rawOperationPayload: "drag:\(phrase(for: from))->\(phrase(for: to))",
@@ -590,6 +842,7 @@ final class ActionExecutor: ActionExecuting {
                 try Task.checkCancellation()
                 let duration = max(0.2, settings.mouseSpeed.glideDuration * 1.5)
                 overlay.moveAgentCursor(to: end.point, duration: duration)
+                markActiveStepDispatched(criticalOperation: isRisky ? dragOperation : nil)
                 var stop: Error?
                 await dragInput(from: start.point, to: end.point, duration: duration) {
                     do {
@@ -604,7 +857,7 @@ final class ActionExecutor: ActionExecuting {
                         return await self.harmlessPoint(near: start.point, selectingIn: drop?.terminal)
                     }
                 }
-                breakTerminalLines(ofApp: env.frontmostApp()?.pid)
+                markAppLinesUncertain(ofApp: env.frontmostApp()?.pid)
                 if let stop { throw stop }
                 await settle(Self.clickSettle)
             }
@@ -643,6 +896,7 @@ final class ActionExecutor: ActionExecuting {
                 if let approved {
                     try await verifyLiveConsent(approved, generation: gen)
                 }
+                markActiveStepDispatched()
                 await scrollInput(at: point, dx: dx, dy: dy)
             }
 
@@ -653,6 +907,7 @@ final class ActionExecutor: ActionExecuting {
             try await requireControlAccess(generation: gen)
             try refuseControlCharacters(in: text, bundleID: env.frontmostApp()?.bundleID)
             let field = try await focusForText(generation: gen)
+            updateActiveStepTarget(safeFocusedFieldTarget(field, knownValues: [text]))
             try refusePassword(field)
             try announce(action, Self.typeDescription(Self.firstPart(of: text), into: field))
             try await typeGuarded(text, firstField: field, action: action, approvedSet: nil, generation: gen)
@@ -716,6 +971,8 @@ final class ActionExecutor: ActionExecuting {
                         break
                     }
                     if approvedOpen != nil { throw ExecutorError.consentStopped(.changed) }
+                    try Task.checkCancellation()
+                    markActiveStepDispatched()
                     let result = try await launcherResult {
                         try await self.openWebPage(url, in: browser)
                     }
@@ -745,12 +1002,14 @@ final class ActionExecutor: ActionExecuting {
                 preapproved = true
             }
             let result = try await launcherResult {
-                try await self.openTarget(target) { prompt in
+                try await self.openTarget(target, approve: { prompt in
                     if preapproved {
                         preapproved = false
                         try requireSameFile()
                         return
                     }
+                    // Confirmation runs before any system launch: clear dispatched flag until approval succeeds.
+                    self.activeStep?.hasDispatchedToSystem = false
                     let request = ConsentCaptureRequest(
                         operation: .open,
                         operationDetail: prompt.truncatedForDisplay(120),
@@ -762,7 +1021,10 @@ final class ActionExecutor: ActionExecuting {
                     let approved = try await self.requestLiveConsent(request, generation: gen) { _ in .opening(runsCode: runsCode) }
                     try await self.verifyLiveConsent(approved, generation: gen)
                     try requireSameFile()
-                }
+                    self.markActiveStepDispatched()
+                }, onDispatch: {
+                    self.markActiveStepDispatched()
+                })
             }
             adoptOpenResult(result, note: nil, generation: gen)
 
@@ -772,14 +1034,18 @@ final class ActionExecutor: ActionExecuting {
 
         case .say(let text):
             try announce(action, text.truncatedForDisplay(60))
+            markActiveStepDispatched()
             delegate?.executorDidSay(text)
 
         case .annotate(let annotation):
             try announce(action, action.uiActivityDescription)
-            overlay.showAnnotation(try resolveAnnotation(annotation))
+            let resolved = try resolveAnnotation(annotation)
+            markActiveStepDispatched()
+            overlay.showAnnotation(resolved)
 
         case .clearAnnotations:
             try announce(action, action.uiActivityDescription)
+            markActiveStepDispatched()
             overlay.clearAnnotations()
 
         case .confirm(let message):
@@ -791,6 +1057,7 @@ final class ActionExecutor: ActionExecuting {
             if shouldCoalesceConfirm(withNext: next) {
                 Self.logger.debug("Coalescing confirm into next action's live consent check")
                 owedQuestion = (gen, message, answer)
+                activeStep?.skipRecording = true
                 return
             }
             try await askUser(message, answer: answer, source: .model, generation: gen)
@@ -813,6 +1080,10 @@ final class ActionExecutor: ActionExecuting {
         var approved: ApprovedConsent?
         let action = Action.click(originalTarget, button: button, count: count, modifiers: modifiers)
         let riskInfo = await liveClickRisk(for: target, originalTarget: originalTarget, button: button)
+        if riskInfo.isRisky { noteActiveStepCriticalOperation(riskInfo.operation) }
+        if let liveInfo = riskInfo.enclosing?.info ?? riskInfo.target ?? target.element?.info {
+            updateActiveStepTarget(safeElementTarget(for: liveInfo))
+        }
         var seen = ClickLook(isRisky: riskInfo.isRisky, hit: riskInfo.hit)
         if let element = target.element {
             seen.risks = Set([clickRisk(element.info), riskInfo.isRisky ? riskInfo.operation.rawValue : nil].compactMap { $0 })
@@ -859,20 +1130,27 @@ final class ActionExecutor: ActionExecuting {
                let element = target.element, let axElement = element.axElement,
                element.info.isMenuBarItem || element.info.role == "AXMenuItem" || element.info.role == "AXMenuBarItem" {
                 try await refuseTerminalPaste(target, hit: nil, button: button)
-                forgetTerminalLines() // before the press: one that times out or is stopped may still have worked
-                let outcome = await ActuationAX.press(axElement)
+                markAllLinesUncertain() // before the press: one that times out or is stopped may still have worked
+                markActiveStepDispatched(criticalOperation: riskInfo.isRisky ? riskInfo.operation : nil)
+                let outcome = await env.pressMenuItem(axElement)
                 try Task.checkCancellation()
-                if outcome == .performed {
+                if outcome == .performed || outcome == .timedOut {
+                    if outcome == .timedOut { activeStep?.forceUnknownOutcome = true }
                     overlay.showClickRipple(at: target.point)
                     await settle(Self.clickSettle)
                     try await settleNoteAfterClick(on: target, button: button, modifiers: modifiers, generation: gen)
                     return
+                }
+                if outcome == .unsupported {
+                    activeStep?.hasDispatchedToSystem = false
+                    activeStep?.dispatchedCriticalOperation = nil
                 }
             }
 
             seen.isWhole = seen.hit.map { !$0.missesControls } ?? false
             // Last, because reading the consent takes a while and moving the pointer can bring up a button.
             var answered = try await confirmClick(target, button: button, isStill: &seen)
+            markActiveStepDispatched(criticalOperation: riskInfo.isRisky ? riskInfo.operation : nil)
             var stop: Error?
             await clickInput(at: target.point, button: button, count: count, modifiers: modifiers) {
                 do {
@@ -886,7 +1164,7 @@ final class ActionExecutor: ActionExecuting {
                     return false
                 }
             }
-            breakTerminalLines(ofApp: env.frontmostApp()?.pid)
+            markAppLinesUncertain(ofApp: env.frontmostApp()?.pid)
             if let stop { throw stop }
             try Task.checkCancellation() // a click cut short by a Stop shows no ripple
             overlay.showClickRipple(at: target.point)
@@ -1403,6 +1681,11 @@ final class ActionExecutor: ActionExecuting {
         let resolved = try await resolveEnabled(target)
         // Before the text is shown, any question or a click: what the target is now, or what is under the point.
         let kindKnown = try await refusePasswordTarget(resolved)
+        if let resolvedInfo = resolved.element?.info {
+            updateActiveStepTarget(safeElementTarget(for: resolvedInfo, isUnknownSecurity: !kindKnown, knownValues: [text]))
+        } else {
+            updateActiveStepTarget(ActionStepSanitizer.TargetDisplay(text: "text field", isField: true, isGeneric: true))
+        }
         let description: String
         if knownSecure {
             description = L10n.format("executor.activity.set_secure", phrase(for: target))
@@ -1418,6 +1701,7 @@ final class ActionExecutor: ActionExecuting {
         let front = env.frontmostApp()
         let isMessagingNewline = text.contains(where: \.isNewline)
             && RiskGate.isMessagingApp(bundleID: front?.bundleID, appName: front?.name)
+        if isMessagingNewline { noteActiveStepCriticalOperation(.send) }
         let setRisky = knownSecure || isShell || isMessagingNewline
 
         // Text after a Tab or Return goes to another field: this question shows only what goes into this one,
@@ -1438,13 +1722,20 @@ final class ActionExecutor: ActionExecuting {
         // This yes also covers the paste, and in a terminal that may run at once.
         let runsLines = runsLines(text)
         func answer(_ snapshot: ConsentSnapshot) -> ConsentAnswer {
-            .text(text, runsInTerminal: runsLines && isTerminal(snapshot.target.pid))
+            .text(text, runsInTerminal: runsLines && isTerminal(snapshot.target.pid), isDangerousCommand: isShell)
         }
 
         // Approve before clicking into a field if known risky or confirmEveryChange is active.
         var approvedSet: ApprovedConsent?
         if ConsentGuard.shouldConfirm(action: action, isRisky: setRisky, confirmEveryChange: settings.confirmEveryChange) {
             let operation: ConsentOperation = knownSecure ? .password : (isMessagingNewline ? .send : .set)
+            let returnFollows = text.contains(where: \.isNewline)
+            var commandField = CommandField()
+            if isShell, operation == .set, kindKnown, let element = resolved.element?.axElement {
+                let described = await env.describeField(element)
+                commandField = await self.commandField(described, app: front, terminalField: await resolveIsTerminalField(described, pid: front?.pid))
+                try Task.checkCancellation()
+            }
             let request = ConsentCaptureRequest(
                 operation: operation,
                 operationDetail: L10n.format("risk.consent.set_value", phrase(for: target)),
@@ -1455,7 +1746,9 @@ final class ActionExecutor: ActionExecuting {
                 axElement: resolved.element?.axElement,
                 point: resolved.element?.axElement == nil ? resolved.point : nil,
                 typedText: shownText,
-                typedTextIsSensitive: knownSecure || !kindKnown
+                typedTextIsSensitive: knownSecure || !kindKnown,
+                scope: commandField.scope(returnFollows: returnFollows),
+                followedByReturn: returnFollows && !willPaste(text)
             )
             await rememberField()
             approvedSet = try await requestLiveConsent(request, generation: gen, answer: answer)
@@ -1492,6 +1785,7 @@ final class ActionExecutor: ActionExecuting {
                     try refusePassword(hit)
                     try Task.checkCancellation()
                 }
+                markActiveStepDispatched()
                 await clickInput(at: resolved.point, button: .left, count: 1, modifiers: [])
                 try Task.checkCancellation()
                 overlay.showClickRipple(at: resolved.point)
@@ -1507,6 +1801,9 @@ final class ActionExecutor: ActionExecuting {
         let place = KeyPlace(app: env.frontmostApp())
 
         // The element list may not have flagged it (e.g. a coordinate target): check what got focus.
+        if field.isPassword || field.security != .notSecure {
+            updateActiveStepTarget(safeFocusedFieldTarget(field, knownValues: [text]))
+        }
         try refusePassword(field)
         let liveSecure = knownSecure || field.security != .notSecure
         if liveSecure && !knownSecure {
@@ -1527,6 +1824,7 @@ final class ActionExecutor: ActionExecuting {
         if let approvedSet { try await verifyLiveConsent(approvedSet, generation: gen) }
         try await requireSameFocus(field)
         try confirmProcess(of: place)
+        markActiveStepDispatched()
         await pressInput([KeyCombo(modifiers: [.command], key: "a")])
         await settle(Self.keySettle)
         try Task.checkCancellation()
@@ -1535,7 +1833,12 @@ final class ActionExecutor: ActionExecuting {
             try await requireSameFocus(field)
             try confirmProcess(of: place)
             await pressInput([KeyCombo(key: "delete")])
-            breakTerminalLines(ofApp: env.frontmostApp()?.pid)
+            breakContinuousTyping(forPID: place.app?.pid)
+            if place.isTerminal {
+                markAppLinesUncertain(ofApp: env.frontmostApp()?.pid)
+            } else if !Self.shouldExcludeFromLineMemory(field) {
+                clearTrackedLine(pid: place.app?.pid, element: field.element)
+            }
             await settle(Self.keySettle)
         } else {
             try await typeGuarded(text, firstField: field, action: action,
@@ -1637,6 +1940,11 @@ final class ActionExecutor: ActionExecuting {
         field.security != .notSecure || field.labels.contains(where: ConsentGuard.hasCodeRules)
     }
 
+    /// Password, code, PIN, card, or unknown-security fields are never stored in line memory or shown on a card.
+    private static func shouldExcludeFromLineMemory(_ field: ActuationAX.FocusedField) -> Bool {
+        field.isPassword || isSensitive(field)
+    }
+
     /// The focus text is about to go to. After a Tab or Return, also one from an earlier action or batch, it
     /// waits for the focus to move: apps report it a little later, and the old field would hide a password
     /// field. The wait happens once; a key that never seemed to land keeps counting for later looks.
@@ -1656,14 +1964,16 @@ final class ActionExecutor: ActionExecuting {
         return field
     }
 
-    /// Notes the focus before `combos` press a Tab or Return.
-    private func noteFocus(before combos: [KeyCombo], generation gen: Int) async throws {
-        guard let key = combos.last(where: { $0.focusMovingKey != nil })?.focusMovingKey else { return }
+    /// Notes the focus before `combos` press a Tab or Return, returning the field read so the caller can reuse it.
+    @discardableResult
+    private func noteFocus(before combos: [KeyCombo], generation gen: Int) async throws -> ActuationAX.FocusedField? {
+        guard let key = combos.last(where: { $0.focusMovingKey != nil })?.focusMovingKey else { return nil }
         let field = try await focusForText(generation: gen)
         var text: ActuationAX.TextState?
         if key == "\t", combos.count == 1 { text = await textBeforeTab(in: field) }
         try checkCurrent(gen)
         focusBeforeKey = FocusNote(field: field, key: key, text: text)
+        return field
     }
 
     // MARK: Tab inside a text area
@@ -1790,11 +2100,20 @@ final class ActionExecutor: ActionExecuting {
     /// `approval` is the yes to this very paste or Return; it is checked once more right before the event. Typed text goes in
     /// pieces that change the field, so its yes is checked before the first one.
     private func typeInput(_ text: String, field: ActuationAX.FocusedField, isBound: Bool, place: KeyPlace,
-                           approval: ApprovedConsent? = nil, generation gen: Int) async throws {
+                           approval: ApprovedConsent? = nil, criticalOperation: ConsentOperation? = nil,
+                           lineCommit: PossibleLines? = nil, generation gen: Int) async throws {
         let pastes = willPaste(text)
-        // Until all of the text is in, the line in a terminal is not known.
-        let line = place.isTerminal ? typedText(at: place, or: "") : nil
-        if place.isTerminal { setTerminalLine(nil, at: place) }
+        let tracksLine = lineCommit != nil && !Self.shouldExcludeFromLineMemory(field)
+        var markedInFlight = false
+        let linesBefore = terminalLines
+        let wasContinuous = place.app.map { continuousTyping[$0.pid] != nil } == true
+        func markLineInFlight() {
+            guard tracksLine, !markedInFlight else { return }
+            markedInFlight = true
+            var inFlight = trackedLine(pid: place.app?.pid, element: place.lineElement, role: field.role, window: place.focus?.window)
+            inFlight.markInterrupted(whileTyping: text)
+            setTrackedLine(inFlight, at: place, role: field.role)
+        }
         if let type = hooks.type {
             if pastes || Self.hasText(text) {
                 try await validateText(into: field, isBound: isBound, pastes: pastes, place: place, generation: gen)
@@ -1802,29 +2121,53 @@ final class ActionExecutor: ActionExecuting {
                 try await confirmPlace(place)
             }
             try await confirmApproval(approval, at: place, generation: gen)
+            try Task.checkCancellation()
+            markLineInFlight()
+            markActiveStepDispatched(criticalOperation: criticalOperation)
             await type(text)
             if Self.hasText(text) { hasSentText = true }
         } else {
             do {
                 try await input.type(text, validate: {
                     try await self.validateText(into: field, isBound: isBound, pastes: pastes, place: place, generation: gen)
+                    try Task.checkCancellation()
+                    // A paste can still be refused before ⌘V (a secret on the clipboard): `validatePaste` marks it.
+                    if !pastes {
+                        markLineInFlight()
+                        self.markActiveStepDispatched(criticalOperation: criticalOperation)
+                    }
                 }, validatePaste: {
                     try await self.validateText(into: field, isBound: isBound, pastes: pastes, place: place, generation: gen)
                     try await self.confirmApproval(approval, at: place, generation: gen)
+                    try Task.checkCancellation()
+                    markLineInFlight()
+                    self.markActiveStepDispatched(criticalOperation: criticalOperation)
                 }, validateKey: {
                     try await self.confirmPlace(place)
                     try await self.confirmApproval(approval, at: place, generation: gen)
+                    try Task.checkCancellation()
+                    markLineInFlight()
+                    self.markActiveStepDispatched(criticalOperation: criticalOperation)
                 }, entered: { self.hasSentText = true })
             } catch is NoteError {
                 throw ExecutorError.consentStopped(.unverifiable)
             }
         }
         try Task.checkCancellation()
-        guard place.isTerminal else { return }
-        if text.allSatisfy(\.isNewline) {
-            endTerminalLine(at: place)
-        } else if let line, !text.contains("\t"), !Self.isSensitive(field) {
-            setTerminalLine(line + text, at: place)
+        guard tracksLine, let committed = lineCommit else { return }
+        if !committed.hasContent && !committed.isUncertain && !committed.hasDetectedRisk && !committed.unknownSinceTaskEnd {
+            if place.lineElement == nil, !wasContinuous {
+                // Judged as before this text was marked as under way: which line its line break ended isn't known.
+                terminalLines = linesBefore
+                breakContinuousTyping(forPID: place.app?.pid)
+            }
+            clearTrackedLine(pid: place.app?.pid, element: place.lineElement)
+            breakContinuousTyping(forPID: place.app?.pid)
+        } else {
+            setTrackedLine(committed, at: place, role: field.role)
+            if text.contains("\t") {
+                breakContinuousTyping(forPID: place.app?.pid)
+            }
         }
     }
     private func pressInput(_ combos: [KeyCombo]) async {
@@ -1832,9 +2175,23 @@ final class ActionExecutor: ActionExecuting {
     }
     private func willPaste(_ text: String) -> Bool { hooks.willPaste?(text) ?? input.willPaste(text) }
     private func unknownKeys(in combos: [KeyCombo]) -> [String] { hooks.unknownKeys?(combos) ?? input.unknownKeys(in: combos) }
-    private func openTarget(_ target: String, approve: (String) async throws -> Void) async throws -> AppLauncher.OpenResult {
-        if let open = hooks.openTarget { return try await open(target, approve) }
-        return try await launcher.open(target, approve: approve)
+    private func openTarget(_ target: String, approve: (String) async throws -> Void,
+                            onDispatch: @MainActor () -> Void) async throws -> AppLauncher.OpenResult {
+        if let open = hooks.openTarget {
+            onDispatch()
+            do {
+                return try await open(target, approve)
+            } catch let error as AppLauncherError {
+                switch error {
+                case .emptyTarget, .notFound:
+                    activeStep?.hasDispatchedToSystem = false
+                case .launchFailed, .openFailed:
+                    break
+                }
+                throw error
+            }
+        }
+        return try await launcher.open(target, approve: approve, onDispatch: onDispatch)
     }
     private func openWebPage(_ url: URL, in browser: AppLauncher.FrontBrowser) async throws -> AppLauncher.OpenResult {
         if let open = hooks.openWebPage { return try await open(url, browser) }
@@ -1906,11 +2263,13 @@ final class ActionExecutor: ActionExecuting {
     /// when it never got there (nothing was typed).
     private func openInCurrentTab(_ url: URL, in browser: AppLauncher.FrontBrowser, generation gen: Int) async throws -> Bool {
         if let custom = hooks.openWebPageInCurrentTab {
+            markActiveStepDispatched()
             return try await custom(url, browser)
         }
         await prepareKeyboard()
         try Task.checkCancellation()
         guard env.frontmostApp()?.pid == browser.pid else { throw ExecutorError.consentStopped(.changed) }
+        markActiveStepDispatched()
         await pressInput([KeyCombo(modifiers: [.command], key: "l")])
         await settle(Self.keySettle)
         let deadline = ContinuousClock.now + Self.focusLandTimeout
@@ -2007,6 +2366,7 @@ final class ActionExecutor: ActionExecuting {
                 RiskGate.isTerminal(bundleID: bundleID) || (pastes && hasNewline && Self.isBrowser(bundleID))
             }
             try Task.checkCancellation()
+            place.fieldElement = field.element
             let front = place.app
             try refuseControlCharacters(in: part, bundleID: front?.bundleID)
             place.mayChooseMenuItem = true // also a space, or a letter and then a Return
@@ -2017,43 +2377,78 @@ final class ActionExecutor: ActionExecuting {
             var isBound = isSet
             // A further Tab or Return on its own puts nothing into a field of unknown kind.
             let isSensitive = field.security != .notSecure && (index == 0 || Self.hasText(part))
-            let isShell = RiskGate.dangerousShellText(part) != nil
+            let excludeMemory = Self.shouldExcludeFromLineMemory(field)
             let isMessagingSend = place.page == .chat
                 || (hasNewline && RiskGate.isMessagingApp(bundleID: front?.bundleID, appName: front?.name))
-            let runsInTerminal = hasNewline && place.isTerminal
-            let isRiskyPart = isSensitive || isShell || isMessagingSend || runsInTerminal || place.page == .unknown
-            if !isRiskyPart, place.focus?.isRead == false { place.focus = nil } // nothing was judged by it
 
             if pastes {
+                let replacesLine = isSet && index == 0 && !place.isTerminal
+                if isSet && index == 0 { breakContinuousTyping(forPID: front?.pid) }
+                let currentLine = excludeMemory ? PossibleLines()
+                    : (replacesLine ? PossibleLines() : trackedLine(pid: front?.pid, element: place.lineElement, role: field.role, window: place.focus?.window))
+                let pasteEval = currentLine.previewPaste(part, replaces: replacesLine)
+                if !place.isTerminal, hasNewline || pasteEval.shouldAskOnPaste {
+                    place.terminalField = await resolveIsTerminalField(field, pid: front?.pid)
+                }
+                let runsInTerminal = hasNewline && place.isAnyTerminal
+                let isShell = place.isAnyTerminal
+                    ? (RiskGate.dangerousShellMatch(part) != nil)
+                    : pasteEval.shouldAskOnPaste
+                let isRiskyPart = isSensitive || isShell || isMessagingSend || runsInTerminal || place.page == .unknown
+                if !isRiskyPart, place.focus?.isRead == false { place.focus = nil } // nothing was judged by it
+                let criticalOperation: ConsentOperation? = isMessagingSend ? .send : (place.page == .unknown ? .submit : nil)
+                noteActiveStepCriticalOperation(criticalOperation)
                 var approval: ApprovedConsent?
-                if let approvedSet, place.page != .chat, place.page != .unknown, !(isSensitive && approvedSet.snapshot.operation != .password) {
+                var didApprove = false
+                let coveredBySet = approvedSet != nil && place.page != .chat && place.page != .unknown
+                    && !(isSensitive && approvedSet?.snapshot.operation != .password)
+                if coveredBySet, let approvedSet {
                     await prepareKeyboard()
                     try await ensureKeyboardTarget()
                     try await verifyLiveAppMatches(approvedSet.snapshot)
                     approval = approvedSet
+                    didApprove = true
                 } else if ConsentGuard.shouldConfirm(action: action, isRisky: isRiskyPart,
                                                      confirmEveryChange: settings.confirmEveryChange) {
                     let op: ConsentOperation = isSensitive ? .password
                         : (isMessagingSend ? .send : (place.page == .unknown ? .submit : .type))
+                    var notes = questionNotes(at: place)
+                    let shownText: String
+                    if !place.isAnyTerminal, !isSensitive, pasteEval.shouldAskOnPaste {
+                        if let certain = pasteEval.certainFullText {
+                            shownText = certain
+                        } else {
+                            shownText = part
+                            notes.append(L10n.tr("risk.consent.note.line_uncertain"))
+                        }
+                    } else {
+                        shownText = part
+                    }
+                    let answerText = pasteEval.certainFullText ?? text
+                    let dangerousFlag = pasteEval.disallowsReturnApproval || RiskGate.dangerousShellMatch(text) != nil
+                    let commandField = isShell && op == .type && pasteEval.certainFullText != nil
+                        ? await commandField(field, app: front, terminalField: place.terminalField) : CommandField()
                     let request = ConsentCaptureRequest(
                         operation: op,
                         operationDetail: L10n.format("risk.consent.type_into", front?.name ?? L10n.tr("risk.app_fallback")),
-                        rawOperationPayload: "paste:\(part)",
+                        rawOperationPayload: "paste:\(answerText)",
                         isRisky: isRiskyPart,
                         salt: ConsentGuard.newSalt(),
                         axElement: field.element,
-                        typedText: part,
+                        typedText: shownText,
                         typedTextIsSensitive: isSensitive,
                         isKeyAction: true,
                         isBrowserChatSend: place.page == .chat && op == .send,
                         replacesFieldText: isSet,
-                        leavesWindowUnread: place.isTerminal,
-                        notes: questionNotes(at: place)
+                        leavesWindowUnread: place.isAnyTerminal,
+                        scope: commandField.scope(returnFollows: hasNewline),
+                        notes: notes
                     )
-                    let approved = try await requestLiveConsent(request, generation: gen) { [isTerminal = place.isTerminal] _ in
-                        .text(text, runsInTerminal: isTerminal)
+                    let approved = try await requestLiveConsent(request, generation: gen) { [isTerminal = place.isAnyTerminal] _ in
+                        .text(answerText, runsInTerminal: isTerminal, isDangerousCommand: dangerousFlag)
                     }
                     isBound = true
+                    didApprove = true
                     await prepareKeyboard()
                     try await ensureKeyboardTarget()
                     try await verifyLiveAppMatches(approved.snapshot)
@@ -2065,7 +2460,12 @@ final class ActionExecutor: ActionExecuting {
                 }
                 try Task.checkCancellation()
                 if isSet, index == 0 { try await requireSameFocus(field) }
-                try await typeInput(part, field: field, isBound: isBound, place: place, approval: approval, generation: gen)
+                var committed = pasteEval.nextLine
+                if didApprove { committed.markApproved(patterns: pasteEval.matchedPatterns) }
+                if place.isAnyTerminal, committed.hasContent { committed.markUncertain() }
+                try await typeInput(part, field: field, isBound: isBound, place: place, approval: approval,
+                                    criticalOperation: criticalOperation, lineCommit: excludeMemory ? nil : committed,
+                                    generation: gen)
                 continue
             }
 
@@ -2074,33 +2474,67 @@ final class ActionExecutor: ActionExecuting {
             if let newline = part.firstIndex(where: { $0 == "\n" || $0 == "\r" || $0 == "\r\n" }) {
                 let before = String(part[..<newline])
                 if !before.isEmpty {
-                    let beforeShell = RiskGate.dangerousShellText(before) != nil
+                    let replacesLine = isSet && index == 0 && !place.isTerminal
+                    if isSet && index == 0 { breakContinuousTyping(forPID: front?.pid) }
+                    let currentLine = excludeMemory ? PossibleLines()
+                        : (replacesLine ? PossibleLines() : trackedLine(pid: front?.pid, element: place.lineElement, role: field.role, window: place.focus?.window))
+                    let beforeEval = currentLine.previewAppend(before)
+                    if !place.isTerminal, beforeEval.shouldAskOnAppend {
+                        place.terminalField = await resolveIsTerminalField(field, pid: front?.pid)
+                    }
+                    let beforeShell = place.isAnyTerminal
+                        ? (RiskGate.dangerousShellMatch(before) != nil)
+                        : beforeEval.shouldAskOnAppend
                     let beforeRisky = isSensitive || beforeShell
+                    if !beforeRisky, place.focus?.isRead == false { place.focus = nil }
                     let coveredBySet = setAlreadyCoveredInitialPart && index == 0
                         && !(isSensitive && approvedSet?.snapshot.operation != .password)
+                    var didApprove = false
                     if coveredBySet, let approvedSet {
                         await prepareKeyboard()
                         try await ensureKeyboardTarget()
                         try await verifyLiveAppMatches(approvedSet.snapshot)
                         try await verifyLiveConsent(approvedSet, generation: gen)
+                        didApprove = true
                     } else if ConsentGuard.shouldConfirm(action: action, isRisky: beforeRisky,
                                                          confirmEveryChange: settings.confirmEveryChange) {
                         let op: ConsentOperation = isSensitive ? .password : .type
+                        var notes = questionNotes(at: place)
+                        let shownText: String
+                        if !place.isAnyTerminal, !isSensitive, beforeEval.shouldAskOnAppend {
+                            if let certain = beforeEval.certainFullText {
+                                shownText = certain
+                            } else {
+                                shownText = before
+                                notes.append(L10n.tr("risk.consent.note.line_uncertain"))
+                            }
+                        } else {
+                            shownText = before
+                        }
+                        let answerText = beforeEval.certainFullText ?? text
+                        let dangerousFlag = beforeEval.disallowsReturnApproval || RiskGate.dangerousShellMatch(text) != nil
+                        let commandField = beforeShell && op == .type && beforeEval.certainFullText != nil
+                            ? await commandField(field, app: front, terminalField: place.terminalField) : CommandField()
                         let request = ConsentCaptureRequest(
                             operation: op,
                             operationDetail: L10n.format("risk.consent.type_into", front?.name ?? L10n.tr("risk.app_fallback")),
-                            rawOperationPayload: "type:\(before)",
+                            rawOperationPayload: "type:\(answerText)",
                             isRisky: beforeRisky,
                             salt: ConsentGuard.newSalt(),
                             axElement: field.element,
-                            typedText: before,
+                            typedText: shownText,
                             typedTextIsSensitive: isSensitive,
                             isKeyAction: true,
-                            leavesWindowUnread: place.isTerminal,
-                            notes: questionNotes(at: place)
+                            leavesWindowUnread: place.isAnyTerminal,
+                            scope: commandField.scope(returnFollows: true),
+                            followedByReturn: true,
+                            notes: notes
                         )
-                        let approved = try await requestLiveConsent(request, generation: gen) { _ in .text(text) }
+                        let approved = try await requestLiveConsent(request, generation: gen) { _ in
+                            .text(answerText, isDangerousCommand: dangerousFlag)
+                        }
                         isBound = true
+                        didApprove = true
                         await prepareKeyboard()
                         try await ensureKeyboardTarget()
                         try await verifyLiveAppMatches(approved.snapshot)
@@ -2111,46 +2545,103 @@ final class ActionExecutor: ActionExecuting {
                     }
                     try Task.checkCancellation()
                     if isSet, index == 0 { try await requireSameFocus(field) }
-                    try await typeInput(before, field: field, isBound: isBound, place: place, generation: gen)
+                    var committed = beforeEval.nextLine
+                    if didApprove { committed.markApproved(patterns: beforeEval.matchedPatterns) }
+                    try await typeInput(before, field: field, isBound: isBound, place: place,
+                                        lineCommit: excludeMemory ? nil : committed, generation: gen)
                     await settle(Self.keySettle)
                 }
                 await prepareKeyboard()
                 try await ensureKeyboardTarget()
                 try Task.checkCancellation()
                 // Live check right before the Return that ends this part (handles messaging send,
-                // newly-enabled default buttons, warning dialogs, and confirmEveryChange).
+                // newly-enabled default buttons, warning dialogs, terminal fields, and incremental commands).
                 for key in part[newline...] {
                     let name = key == "\t" ? "tab" : "return"
-                    let judged = try await approveKey(KeyCombo(key: name), typedTail: String(key), isSensitiveField: isSensitive,
+                    let judged = try await approveKey(KeyCombo(key: name), textField: nil, lineField: field,
+                                                      typedTail: String(key), isSensitiveField: isSensitive,
                                                       runsCommand: RiskGate.dangerousShellText(text) != nil, generation: gen)
                     try Task.checkCancellation()
-                    try await typeInput(String(key), field: field, isBound: isBound, place: judged.place, approval: judged.approval, generation: gen)
+                    let nextLine: PossibleLines?
+                    if excludeMemory {
+                        nextLine = nil
+                    } else if name == "return" {
+                        var afterReturn = trackedLine(pid: judged.place.app?.pid, element: judged.place.lineElement,
+                                                      role: field.role, window: judged.place.focus?.window)
+                        _ = afterReturn.applyReturn()
+                        nextLine = afterReturn
+                    } else {
+                        var afterTab = trackedLine(pid: judged.place.app?.pid, element: judged.place.lineElement,
+                                                   role: field.role, window: judged.place.focus?.window).previewAppend("\t").nextLine
+                        if judged.place.isAnyTerminal { afterTab.markUncertain() }
+                        nextLine = afterTab
+                    }
+                    try await typeInput(String(key), field: field, isBound: isBound, place: judged.place, approval: judged.approval,
+                                        criticalOperation: judged.criticalOperation, lineCommit: nextLine, generation: gen)
                     await settle(Self.keySettle)
                 }
             } else {
+                let replacesLine = isSet && index == 0 && !place.isTerminal
+                if isSet && index == 0 { breakContinuousTyping(forPID: front?.pid) }
+                let currentLine = excludeMemory ? PossibleLines()
+                    : (replacesLine ? PossibleLines() : trackedLine(pid: front?.pid, element: place.lineElement, role: field.role, window: place.focus?.window))
+                let partEval = currentLine.previewAppend(part)
+                if !place.isTerminal, partEval.shouldAskOnAppend {
+                    place.terminalField = await resolveIsTerminalField(field, pid: front?.pid)
+                }
+                let isShell = place.isAnyTerminal
+                    ? (RiskGate.dangerousShellMatch(part) != nil)
+                    : partEval.shouldAskOnAppend
+                let isRiskyPart = isSensitive || isShell || isMessagingSend || place.page == .unknown
+                if !isRiskyPart, place.focus?.isRead == false { place.focus = nil }
                 let coveredBySet = setAlreadyCoveredInitialPart && index == 0
                     && !(isSensitive && approvedSet?.snapshot.operation != .password)
+                var didApprove = false
                 if coveredBySet, let approvedSet {
                     await prepareKeyboard()
                     try await ensureKeyboardTarget()
                     try await verifyLiveAppMatches(approvedSet.snapshot)
                     try await verifyLiveConsent(approvedSet, generation: gen)
+                    didApprove = true
                 } else if ConsentGuard.shouldConfirm(action: action, isRisky: isRiskyPart,
                                                      confirmEveryChange: settings.confirmEveryChange) {
                     let op: ConsentOperation = isSensitive ? .password : .type
+                    var notes: [String] = []
+                    let shownText: String
+                    if !place.isAnyTerminal, !isSensitive, partEval.shouldAskOnAppend {
+                        if let certain = partEval.certainFullText {
+                            shownText = certain
+                        } else {
+                            shownText = part
+                            notes.append(L10n.tr("risk.consent.note.line_uncertain"))
+                        }
+                    } else {
+                        shownText = part
+                    }
+                    let answerText = partEval.certainFullText ?? text
+                    let dangerousFlag = partEval.disallowsReturnApproval || RiskGate.dangerousShellMatch(text) != nil
+                    let returnFollows = parts[index...].contains { $0.contains(where: \.isNewline) } // after a Tab
+                    let commandField = isShell && op == .type && !isMessagingSend && partEval.certainFullText != nil
+                        ? await commandField(field, app: front, terminalField: place.terminalField) : CommandField()
                     let request = ConsentCaptureRequest(
                         operation: op,
                         operationDetail: L10n.format("risk.consent.type_into", front?.name ?? L10n.tr("risk.app_fallback")),
-                        rawOperationPayload: "type:\(part)",
+                        rawOperationPayload: "type:\(answerText)",
                         isRisky: isRiskyPart,
                         salt: ConsentGuard.newSalt(),
                         axElement: field.element,
-                        typedText: part,
+                        typedText: shownText,
                         typedTextIsSensitive: isSensitive,
-                        isKeyAction: true
+                        isKeyAction: true,
+                        scope: commandField.scope(returnFollows: returnFollows),
+                        followedByReturn: returnFollows,
+                        notes: notes
                     )
-                    let approved = try await requestLiveConsent(request, generation: gen) { _ in .text(text) }
+                    let approved = try await requestLiveConsent(request, generation: gen) { _ in
+                        .text(answerText, isDangerousCommand: dangerousFlag)
+                    }
                     isBound = true
+                    didApprove = true
                     await prepareKeyboard()
                     try await ensureKeyboardTarget()
                     try await verifyLiveAppMatches(approved.snapshot)
@@ -2161,7 +2652,11 @@ final class ActionExecutor: ActionExecuting {
                 }
                 try Task.checkCancellation()
                 if isSet, index == 0 { try await requireSameFocus(field) }
-                try await typeInput(part, field: field, isBound: isBound, place: place, generation: gen)
+                var committed = partEval.nextLine
+                if didApprove { committed.markApproved(patterns: partEval.matchedPatterns) }
+                if place.isAnyTerminal, part.contains("\t") { committed.markUncertain() }
+                try await typeInput(part, field: field, isBound: isBound, place: place,
+                                    lineCommit: excludeMemory ? nil : committed, generation: gen)
             }
             // Text went in with the user's yes: that field needs no further question about an earlier Tab.
             if Self.hasText(part), field.security == .unknown { field.security = .notSecure }
@@ -2214,14 +2709,15 @@ final class ActionExecutor: ActionExecuting {
             try await ensureKeyboardTarget()
             try Task.checkCancellation()
             // Before the checks, so that nothing comes between them and the key.
-            try await noteFocus(before: [combo], generation: gen)
+            let movedField = try await noteFocus(before: [combo], generation: gen)
             var textField: ActuationAX.FocusedField?
             if entersText {
                 let field = try await focusForText(generation: gen)
                 try refusePassword(field)
                 textField = field
             }
-            let judged = try await approveKey(combo, textField: textField, byUser: byUser, generation: gen)
+            let judged = try await approveKey(combo, textField: textField, lineField: textField ?? movedField,
+                                              byUser: byUser, generation: gen)
             if let clipboard = judged.clipboard, env.clipboard() != clipboard { throw ExecutorError.consentStopped(.changed) }
             if let textField {
                 try await validateText(into: textField, isBound: judged.approval != nil, pastes: combo.pastes, place: judged.place,
@@ -2235,9 +2731,13 @@ final class ActionExecutor: ActionExecuting {
                 && (judged.isRisky || judged.place.focus?.page != nil || LiveKeyCheck.isGuarded(combo) || entersText || tabs
                     || settings.confirmEveryChange)
             let single = KeyCombo(modifiers: combo.modifiers, key: combo.key, repeatCount: 1)
-            await pressInput([pressesEachRepeat ? single : combo])
+            let pressedCombo = pressesEachRepeat ? single : combo
+            markActiveStepDispatched(criticalOperation: judged.criticalOperation)
+            await pressInput([pressedCombo])
             if entersText, combo.typesCharacter { hasSentText = true }
-            noteTerminalKey(combo, field: textField, at: judged.place)
+            noteLineKey(pressedCombo, byUser: byUser, field: judged.lineField ?? textField, at: judged.place,
+                        approved: judged.approval != nil, evaluatedClipboard: judged.clipboard,
+                        approvedPatterns: judged.approvedPatterns)
             if pressesEachRepeat {
                 for _ in 1..<combo.repeatCount {
                     await settle(Self.keySettle)
@@ -2259,20 +2759,91 @@ final class ActionExecutor: ActionExecuting {
     /// shortcut (quit, log out, Finder delete), goes to a web page without a readable address or a field of unknown kind, or
     /// when `confirmEveryChange` is on. Stops when the live target can't be verified. The key may go only to the returned place,
     /// and only after `confirmPlace` and `confirmApproval`.
-    private func approveKey(_ combo: KeyCombo, textField: ActuationAX.FocusedField? = nil, byUser: Bool = false,
+    private func approveKey(_ combo: KeyCombo, textField: ActuationAX.FocusedField? = nil,
+                            lineField initialLineField: ActuationAX.FocusedField? = nil, byUser: Bool = false,
                             typedTail: String? = nil, isSensitiveField: Bool = false, runsCommand: Bool = false,
                             generation gen: Int) async throws -> JudgedKey {
         var place = await lookAtPlace { bundleID in
             RiskGate.isTerminal(bundleID: bundleID) || (Self.isBrowser(bundleID) && RiskGate.returnSendsInChat(combo))
         }
         try Task.checkCancellation()
+        var resolvedLineField = textField ?? initialLineField
+        let isReturnKey = RiskGate.wouldRunLine(combo)
+        if !byUser, !place.isTerminal {
+            let pid = place.app?.pid
+            if resolvedLineField == nil {
+                // Only read focusedField on Return/Backspace/arrows when this process already has a tracked line
+                // (or for control-Return shortcuts ⌃J/⌃M/⌃O that may run a line in an embedded terminal).
+                let needsFieldForLine = (hasTrackedLine(forPID: pid) && (isReturnKey || combo.key == "delete" || !Self.leavesLineUntouched(combo)))
+                    || (isReturnKey && combo.modifiers.contains(.control))
+                if needsFieldForLine {
+                    resolvedLineField = await env.focusedField()
+                    try Task.checkCancellation()
+                }
+            }
+            place.fieldElement = resolvedLineField?.element
+            if (isReturnKey || combo.pastes), let field = resolvedLineField {
+                place.terminalField = await resolveIsTerminalField(field, pid: pid)
+                try Task.checkCancellation()
+            }
+        } else {
+            place.fieldElement = resolvedLineField?.element
+        }
+
         place.mayChooseMenuItem = !byUser && ["return", "keypadenter", "space"].contains(combo.key)
         try refuseTerminalMenuKey(at: place)
         let bundleID = place.app?.bundleID
         let appName = place.app?.name ?? L10n.tr("risk.app_fallback")
         let kindUnknown = textField?.security == .unknown
-        let runsLine = RiskGate.runsTerminalLine(combo, bundleID: bundleID)
-        let pastesInTerminal = combo.pastes && !byUser && place.isTerminal
+        let excludeMemory = isSensitiveField || (resolvedLineField.map(Self.shouldExcludeFromLineMemory) == true)
+        let currentLine = excludeMemory ? PossibleLines()
+            : trackedLine(pid: place.app?.pid, element: place.lineElement, role: resolvedLineField?.role, window: place.focus?.window)
+
+        var lineEval: PossibleLines.Evaluation?
+        var evaluatedClipboard: ActuationClipboard?
+        var runsDangerousLine = false
+        var keyAppendsDangerousLine = false
+        var pastesDangerousLine = false
+        var backspaceBecomesDangerous = false
+
+        if !byUser, !excludeMemory {
+            if isReturnKey {
+                if !place.isAnyTerminal {
+                    runsDangerousLine = currentLine.shouldAskOnReturn
+                }
+            } else if combo.typesCharacter {
+                if let ch = env.keyCharacter(combo) {
+                    let eval = currentLine.previewAppend(ch)
+                    if !place.isTerminal, eval.shouldAskOnAppend, let field = resolvedLineField {
+                        place.terminalField = await resolveIsTerminalField(field, pid: place.app?.pid)
+                        try Task.checkCancellation()
+                    }
+                    if !place.isAnyTerminal, eval.shouldAskOnAppend {
+                        keyAppendsDangerousLine = true
+                        lineEval = eval
+                    }
+                }
+            } else if combo.pastes, !place.isAnyTerminal, combo.key == "v" {
+                let board = env.clipboard()
+                evaluatedClipboard = board
+                if let clipText = board.textForEvaluation {
+                    let eval = currentLine.previewPaste(clipText)
+                    if eval.shouldAskOnPaste {
+                        pastesDangerousLine = true
+                        lineEval = eval
+                    }
+                }
+            } else if !place.isAnyTerminal, combo.modifiers.isEmpty, combo.key == "delete", currentLine.hasContent {
+                let eval = currentLine.previewBackspace(count: combo.repeatCount)
+                if eval.becameDangerousOrNewPattern {
+                    backspaceBecomesDangerous = true
+                    lineEval = eval
+                }
+            }
+        }
+
+        let runsLine = place.isAnyTerminal && isReturnKey
+        let pastesInTerminal = combo.pastes && !byUser && place.isAnyTerminal
         let riskyOperation = RiskGate.riskyShortcutOperation(combo, bundleID: bundleID, appName: place.app?.name,
                                                              inBrowserChat: place.page == .chat)
         let pageUnknown = place.page == .unknown && !byUser
@@ -2287,24 +2858,51 @@ final class ActionExecutor: ActionExecuting {
             keyTarget = (combo.key, target)
             try Task.checkCancellation()
         }
-        let isRisky = riskyOperation != nil || keyQuestion != nil || kindUnknown || pastesInTerminal || pageUnknown
+        // This Return may send a command that went in with a yes about its field alone, with whatever else is in the form.
+        var maySendEarlierCommand = false
+        if !byUser, isReturnKey, !place.isAnyTerminal, let pid = place.app?.pid, commandsByFieldAlone.contains(pid) {
+            let field = await commandField(resolvedLineField, app: place.app, terminalField: place.terminalField)
+            try Task.checkCancellation()
+            // Searching in an app, as in Notes, sends no form. What a page does with its search field nobody knows.
+            let searches = field.isInPage == false && keyTarget?.target.focused?.subrole == "AXSearchField"
+            if field.returnMaySend {
+                if currentLine.hasDetectedRisk { runsDangerousLine = true } else if !searches { maySendEarlierCommand = true }
+            }
+        }
+        let lineTriggersRisk = runsLine || runsDangerousLine || maySendEarlierCommand || keyAppendsDangerousLine || pastesDangerousLine
+            || backspaceBecomesDangerous
+        let isRisky = riskyOperation != nil || keyQuestion != nil || kindUnknown || pastesInTerminal || pageUnknown || lineTriggersRisk
         if !isRisky, place.focus?.isRead == false { place.focus = nil } // nothing was judged by it
+        // A page whose address can't be read may be a chat; running a dangerous line is a submit too.
+        let criticalOperation = (keyQuestion?.operation ?? riskyOperation
+                                 ?? ((pageUnknown || runsDangerousLine || maySendEarlierCommand) ? .submit : nil))
+            .flatMap { $0.isHandoffCritical ? $0 : nil }
+        noteActiveStepCriticalOperation(criticalOperation)
         // ⌃Y inserts what the terminal itself has cut, not the clipboard.
-        let clipboard = pastesInTerminal && combo.key == "v" ? env.clipboard() : nil
+        let clipboard: ActuationClipboard?
+        if pastesInTerminal && combo.key == "v" {
+            clipboard = env.clipboard()
+        } else if pastesDangerousLine {
+            clipboard = evaluatedClipboard
+        } else {
+            clipboard = nil
+        }
         guard ConsentGuard.shouldConfirm(action: .key([combo]), isRisky: isRisky,
                                          confirmEveryChange: settings.confirmEveryChange) else {
             // Text before its Return does nothing yet, and neither does a Tab in it.
             if !byUser, typedTail != "\t", try await askOwedQuestion(gen) {
                 await prepareKeyboard()
                 try await ensureKeyboardTarget()
-                return try await approveKey(combo, textField: textField, byUser: byUser, typedTail: typedTail,
-                                            isSensitiveField: isSensitiveField, runsCommand: runsCommand, generation: gen)
+                return try await approveKey(combo, textField: textField, lineField: resolvedLineField, byUser: byUser,
+                                            typedTail: typedTail, isSensitiveField: isSensitiveField,
+                                            runsCommand: runsCommand, generation: gen)
             }
-            return JudgedKey(place: place)
+            return JudgedKey(place: place, clipboard: evaluatedClipboard, criticalOperation: criticalOperation, lineField: resolvedLineField)
         }
 
         let operation = keyQuestion?.operation ?? riskyOperation
-            ?? (kindUnknown ? .password : (pastesInTerminal ? .type : (pageUnknown ? .submit : .shortcut)))
+            ?? (kindUnknown ? .password : (pastesInTerminal || keyAppendsDangerousLine || pastesDangerousLine || backspaceBecomesDangerous ? .type
+                : (pageUnknown || runsDangerousLine || maySendEarlierCommand ? .submit : .shortcut)))
         let detail: String
         if kindUnknown, combo.typesCharacter {
             // The character itself may be part of a secret: the question names only the app.
@@ -2313,6 +2911,10 @@ final class ActionExecutor: ActionExecuting {
             detail = L10n.format("risk.consent.terminal_paste", appName)
         } else if runsLine {
             detail = L10n.format("risk.consent.terminal_run", appName)
+        } else if runsDangerousLine {
+            detail = L10n.format("risk.consent.run_command", appName)
+        } else if keyAppendsDangerousLine || backspaceBecomesDangerous {
+            detail = L10n.format("risk.consent.type_into", appName)
         } else {
             detail = L10n.format("risk.consent.shortcut_key", KeyCombo(modifiers: combo.modifiers, key: combo.key).displayName)
         }
@@ -2320,22 +2922,61 @@ final class ActionExecutor: ActionExecuting {
         // terminal's dialog is judged like one anywhere else.
         let leavesWindowUnread = keyQuestion == nil && (runsLine || pastesInTerminal || hasNoFocus)
         var notes = leavesWindowUnread || pageUnknown ? questionNotes(at: place) : []
+        var requestTypedText = typedTail
+        if !place.isAnyTerminal, !excludeMemory {
+            if runsDangerousLine {
+                if let certain = currentLine.certainDisplayText {
+                    requestTypedText = certain
+                } else {
+                    requestTypedText = nil
+                    notes.append(L10n.tr("risk.consent.note.line_uncertain"))
+                }
+            } else if keyAppendsDangerousLine || pastesDangerousLine || backspaceBecomesDangerous {
+                if pastesDangerousLine, clipboard?.isTextHidden == true {
+                    requestTypedText = nil
+                    notes.append(L10n.tr("risk.consent.note.line_uncertain"))
+                } else if let certain = lineEval?.certainFullText {
+                    requestTypedText = certain
+                } else {
+                    requestTypedText = nil
+                    notes.append(L10n.tr("risk.consent.note.line_uncertain"))
+                }
+            }
+        }
+        if maySendEarlierCommand { notes.append(L10n.tr("risk.consent.note.earlier_command")) }
         if let clipboard {
             let hides = textField.map(Self.isSensitive) ?? false
             notes = (hides ? [L10n.tr("risk.consent.note.clipboard_secret")] : clipboard.notes) + notes
         } else if pastesInTerminal {
             notes.insert(L10n.tr("risk.consent.note.yank_unknown"), at: 0)
         }
+        // The key asks only about a line in one known field, and the question shows that line whole. Where Return may send a form,
+        // what else the window shows counts as well.
+        let asksAboutShownLine = (runsDangerousLine || keyAppendsDangerousLine || pastesDangerousLine || backspaceBecomesDangerous)
+            && !excludeMemory && requestTypedText != nil && keyQuestion == nil && riskyOperation == nil && !kindUnknown && !pageUnknown
+        let breaksLine = runsDangerousLine
+            || (pastesDangerousLine && clipboard?.textForEvaluation?.contains(where: \.isNewline) != false)
+        let commandField = asksAboutShownLine
+            ? await commandField(resolvedLineField, app: place.app, terminalField: place.terminalField) : CommandField()
+        let fullLineForAnswer = (pastesDangerousLine && clipboard?.isTextHidden == true)
+            ? nil
+            : (lineEval?.certainFullText ?? currentLine.certainDisplayText)
+        let disallowsReturn = runsCommand
+            || runsDangerousLine
+            || maySendEarlierCommand
+            || currentLine.disallowsReturnApprovalOnReturn
+            || (lineEval?.disallowsReturnApproval == true)
         let modifiers = combo.modifiers.map(\.rawValue).sorted().joined(separator: "+")
+        let lineFingerprint = fullLineForAnswer ?? (pastesDangerousLine ? "hidden-paste" : (currentLine.isUncertain ? "uncertain" : ""))
         let request = ConsentCaptureRequest(
             operation: operation,
             operationDetail: detail,
-            rawOperationPayload: ["key:\(modifiers)+\(combo.key)", typedTail ?? "", typedText(at: place) ?? "",
+            rawOperationPayload: ["key:\(modifiers)+\(combo.key)", typedTail ?? "", lineFingerprint,
                                   clipboard.map { "\($0.changeCount):\($0.digest?.base64EncodedString() ?? "")" } ?? ""].joined(separator: "|"),
             isRisky: isRisky,
             salt: ConsentGuard.newSalt(),
-            axElement: place.focus?.element,
-            typedText: typedTail,
+            axElement: place.lineElement,
+            typedText: requestTypedText,
             typedTextIsSensitive: isSensitiveField,
             isKeyAction: true,
             keyName: combo.key,
@@ -2343,17 +2984,21 @@ final class ActionExecutor: ActionExecuting {
             isBrowserChatSend: place.page == .chat && operation == .send && !isSensitiveField
                 && Set(combo.modifiers).isDisjoint(with: [.command, .control]),
             leavesWindowUnread: leavesWindowUnread,
+            scope: commandField.scope(returnFollows: breaksLine),
             notes: notes
         )
         let approved = try await requestLiveConsent(request, generation: gen, keyTarget: keyTarget) {
-            [keyTarget, inBrowserChat = place.page == .chat] snapshot in
+            [keyTarget, inBrowserChat = place.page == .chat, isTerminalField = place.isTerminalField] snapshot in
             .key(combo, target: keyTarget?.target, bundleID: bundleID, appName: appName, inBrowserChat: inBrowserChat,
-                 runsCommand: runsCommand, snapshot: snapshot)
+                 runsCommand: disallowsReturn, isTerminalField: isTerminalField, lineText: fullLineForAnswer,
+                 snapshot: snapshot)
         }
         await prepareKeyboard()
         try await ensureKeyboardTarget()
         try await verifyLiveAppMatches(approved.snapshot)
-        return JudgedKey(place: place, isRisky: isRisky, approval: approved, clipboard: clipboard)
+        return JudgedKey(place: place, isRisky: isRisky, approval: approved, clipboard: clipboard,
+                         criticalOperation: criticalOperation, lineField: resolvedLineField,
+                         approvedPatterns: lineEval?.matchedPatterns ?? (runsDangerousLine ? currentLine.detectedPatterns : nil))
     }
 
     // MARK: Where the keys go
@@ -2414,60 +3059,329 @@ final class ActionExecutor: ActionExecuting {
     /// What the question says about a terminal line that can't be checked, or a page without a readable address.
     private func questionNotes(at place: KeyPlace) -> [String] {
         if place.page == .unknown { return [L10n.tr("risk.consent.note.page_unknown")] }
-        guard place.isTerminal else { return [] }
-        guard let typed = typedText(at: place) else { return [L10n.tr("risk.consent.note.terminal_unknown")] }
+        guard place.isAnyTerminal else { return [] }
+        let line = trackedLine(pid: place.app?.pid, element: place.lineElement)
+        guard let typed = line.certainDisplayText else { return [L10n.tr("risk.consent.note.terminal_unknown")] }
         return [L10n.format("risk.consent.note.terminal_typed", ConsentGuard.preview(typed)), L10n.tr("risk.consent.note.terminal_rest")]
     }
 
-    // MARK: What Hyperglide typed in a terminal
+    // MARK: Tracked typed lines (all apps, per process and field)
 
-    private func terminalLineIndex(at place: KeyPlace) -> Int? {
-        terminalLines.firstIndex { line in
-            guard line.pid == place.app?.pid else { return false }
-            guard let element = line.element, let other = place.focus?.element else {
-                return line.element == nil && place.focus?.element == nil
+    /// Nil when it couldn't be told: then it is handled as no terminal, but no question is asked about such a field alone.
+    private func resolveIsTerminalField(_ field: ActuationAX.FocusedField, pid: Int32?) async -> Bool? {
+        guard let pid else { return nil }
+        if let element = field.element,
+           let cached = terminalFieldCache.first(where: { $0.pid == pid && CFEqual($0.element, element) }) {
+            return cached.isTerminal
+        }
+        let result = await env.isTerminalField(field)
+        if let result, let element = field.element {
+            terminalFieldCache.append(TerminalFieldEntry(pid: pid, element: element, isTerminal: result))
+            if terminalFieldCache.count > 64 { terminalFieldCache.removeFirst() }
+        }
+        return result
+    }
+
+    /// What a question about a dangerous command has to know of the field the command goes into.
+    private struct CommandField {
+        /// A known field, no password or code, and surely no terminal.
+        var isOrdinary = false
+        /// Return may do more there than break the line: send a form or a message.
+        var returnMaySend = true
+        /// Nil when nobody can tell.
+        var isInPage: Bool?
+
+        /// The field alone will do, if the window can't be read whole, only when no Return follows that may send something: nobody
+        /// would have seen what goes with it.
+        func scope(returnFollows: Bool) -> ConsentCaptureRequest.Scope {
+            isOrdinary && !(returnFollows && returnMaySend) ? .windowOrField : .window
+        }
+    }
+
+    /// Only in a native text area, as in Notes, is Return taken to just break the line. A page and an app built like one (VS Code,
+    /// Claude) decide for themselves what it does, and a list of such apps would never be complete.
+    private func commandField(_ field: ActuationAX.FocusedField?, app: (pid: Int32, name: String, bundleID: String?)?,
+                              terminalField: Bool?) async -> CommandField {
+        guard let field, let element = field.element, !Self.shouldExcludeFromLineMemory(field),
+              terminalField != true, !RiskGate.isTerminal(bundleID: app?.bundleID) else { return CommandField() }
+        let isInPage = await env.isInsideWebArea(element)
+        return CommandField(
+            isOrdinary: terminalField == false || isInPage == false, // only a page has the names that couldn't be read
+            returnMaySend: isInPage != false || field.role != kAXTextAreaRole || Self.isBrowser(app?.bundleID)
+                || RiskGate.isMessagingApp(bundleID: app?.bundleID, appName: app?.name),
+            isInPage: isInPage
+        )
+    }
+
+    private func hasTrackedLine(forPID pid: Int32?) -> Bool {
+        guard let pid else { return false }
+        return terminalLines.contains { $0.pid == pid && ($0.line.hasContent || $0.line.isUncertain || $0.line.hasDetectedRisk) }
+    }
+
+    /// Where the line of `element` is kept, or the one of fields the app doesn't name (nil).
+    private func trackedLineIndex(pid: Int32?, element: AXUIElement?) -> Int? {
+        guard let pid else { return nil }
+        return terminalLines.lastIndex { entry in
+            guard entry.pid == pid else { return false }
+            guard let element, let kept = entry.element else { return element == nil && entry.element == nil }
+            return CFEqual(kept, element)
+        }
+    }
+
+    private func latestNamedLineIndex(pid: Int32?) -> Int? {
+        guard let pid else { return nil }
+        return terminalLines.lastIndex { $0.pid == pid && $0.element != nil }
+    }
+
+    /// What the field with the keyboard may hold. `continuousTyping` says that nothing has moved the focus since the latest line.
+    private func trackedLine(pid: Int32?, element: AXUIElement?, role: String? = nil, window: AXUIElement? = nil) -> PossibleLines {
+        guard let pid else { return PossibleLines() }
+        let continuous = continuousTyping[pid]
+        let unnamed = trackedLineIndex(pid: pid, element: nil)
+        guard element != nil else {
+            let named = latestNamedLineIndex(pid: pid)
+            // Typing goes on in a field the app hasn't named yet.
+            if continuous != nil, let unnamed, unnamed > named ?? -1 { return terminalLines[unnamed].line }
+            // Otherwise it may be a field nobody typed in, or the latest one the app did name. After a key that may have moved the
+            // focus, it may be any of them.
+            var lines = PossibleLines()
+            if let named { lines.add(terminalLines[named].line) }
+            if continuous == nil {
+                for entry in terminalLines.reversed() where entry.pid == pid { lines.add(entry.line) }
             }
-            return CFEqual(element, other)
+            return lines
+        }
+        if let index = trackedLineIndex(pid: pid, element: element) {
+            var lines = terminalLines[index].line
+            // Typed since, while the app named no field or named this one differently.
+            if continuous != nil, let latest = terminalLines.last(where: { $0.pid == pid }), latest.element != terminalLines[index].element {
+                lines.add(latest.line)
+            }
+            return lines
+        }
+        // The app names this field for the first time, or it names its field anew at every read.
+        var lines = PossibleLines()
+        if let continuous {
+            let sameRole = continuous.role == nil || role == nil || continuous.role == role
+            let sameWindow = continuous.window.flatMap { before in window.map { CFEqual(before, $0) } } ?? true
+            if sameRole, sameWindow, let latest = terminalLines.last(where: { $0.pid == pid }) { lines.add(latest.line) }
+        } else if let unnamed {
+            lines.add(terminalLines[unnamed].line) // A key or a click may have moved the focus, or not.
+        }
+        return lines
+    }
+
+    private func setTrackedLine(_ line: PossibleLines, at place: KeyPlace, role: String? = nil) {
+        guard let pid = place.app?.pid else { return }
+        let element = place.lineElement
+        let isContinuous = continuousTyping[pid] != nil
+        let unnamed = trackedLineIndex(pid: pid, element: nil)
+        if element == nil, let named = latestNamedLineIndex(pid: pid) {
+            // It went to that field, or to one the app doesn't name. After a key that may have moved the focus, the line of the
+            // named field without this text stays possible as well.
+            var entry = terminalLines.remove(at: named)
+            if !isContinuous {
+                entry.withoutUnnamed = entry.line
+            } else if unnamed ?? -1 < named {
+                entry.withoutUnnamed = nil
+            }
+            entry.line = line
+            if let without = entry.withoutUnnamed { entry.line.add(without) }
+            terminalLines.append(entry)
+        }
+        if let index = trackedLineIndex(pid: pid, element: element) {
+            var entry = terminalLines.remove(at: index)
+            entry.line = line
+            entry.withoutUnnamed = nil
+            terminalLines.append(entry)
+        } else {
+            // Nothing has moved the focus: the line without a field is this one's (`trackedLine` counted it in). Otherwise it stays
+            // possible for the next field as well.
+            if element != nil, isContinuous, let unnamed, terminalLines.lastIndex(where: { $0.pid == pid }) == unnamed {
+                terminalLines.remove(at: unnamed)
+            }
+            terminalLines.append(TrackedLine(pid: pid, element: element, isTerminalApp: place.isAnyTerminal, line: line))
+        }
+        if line.hasContent || line.isUncertain || line.hasDetectedRisk {
+            continuousTyping[pid] = ContinuousTyping(role: role ?? continuousTyping[pid]?.role,
+                                                     window: place.focus?.window ?? continuousTyping[pid]?.window)
         }
     }
 
-    /// Nil when it isn't known; `fallback` when nothing was typed there since the last Return.
-    private func typedText(at place: KeyPlace, or fallback: String? = nil) -> String? {
-        guard let index = terminalLineIndex(at: place) else { return fallback }
-        return terminalLines[index].text
-    }
-
-    private func setTerminalLine(_ text: String?, at place: KeyPlace) {
-        if let index = terminalLineIndex(at: place) {
-            terminalLines[index].text = text
-        } else if let pid = place.app?.pid {
-            terminalLines.append(TerminalLine(pid: pid, element: place.focus?.element, text: text))
+    /// The line in this field ran.
+    private func clearTrackedLine(pid: Int32?, element: AXUIElement?) {
+        guard let pid else { return }
+        let index = trackedLineIndex(pid: pid, element: element)
+        if element != nil {
+            guard let index else { return }
+            // What was typed here while the app named no field ran with it.
+            if continuousTyping[pid] != nil, let unnamed = trackedLineIndex(pid: pid, element: nil), unnamed > index {
+                terminalLines.remove(at: unnamed)
+            }
+            terminalLines.remove(at: index)
+            return
+        }
+        // Without a name nobody can tell which line ran. After a key that may have moved the focus, each may have ended or be there still.
+        guard continuousTyping[pid] != nil else {
+            for index in terminalLines.indices where terminalLines[index].pid == pid {
+                terminalLines[index].withoutUnnamed = nil
+                terminalLines[index].line.add(PossibleLines())
+            }
+            return
+        }
+        // Text that was typed just before the Return ran in any case.
+        if let index { terminalLines.remove(at: index) }
+        if let named = latestNamedLineIndex(pid: pid) {
+            if let without = terminalLines[named].withoutUnnamed { terminalLines[named].line = without }
+            terminalLines[named].withoutUnnamed = nil
+            terminalLines[named].line.add(PossibleLines())
         }
     }
 
-    private func endTerminalLine(at place: KeyPlace) {
-        if let index = terminalLineIndex(at: place) { terminalLines.remove(at: index) }
+    private func breakContinuousTyping(forPID pid: Int32?) {
+        guard let pid else { return }
+        continuousTyping.removeValue(forKey: pid)
     }
 
-    private func noteTerminalKey(_ combo: KeyCombo, field: ActuationAX.FocusedField?, at place: KeyPlace) {
-        guard place.isTerminal else { return }
-        let isReturn = combo.modifiers.isEmpty && (combo.key == "return" || combo.key == "keypadenter")
-        if isReturn || (combo.modifiers == [.control] && (combo.key == "j" || combo.key == "m")) {
-            endTerminalLine(at: place)
-        } else if combo.modifiers.isEmpty, combo.typesCharacter, let field, !Self.isSensitive(field),
-                  let line = typedText(at: place, or: "") {
-            setTerminalLine(line + (combo.key == "space" ? " " : combo.key), at: place)
-        } else if !(combo.modifiers == [.command] && ["c", "n", "t", "tab", "`"].contains(combo.key)) { // these leave the line alone
-            setTerminalLine(nil, at: place)
+    /// Shortcuts that do not edit the current line (save, find, copy, switch tabs/windows, zoom, hide). Not ⌘L and ⌘G, which
+    /// select text in an editor, and not ⌘R, which clears some terminals.
+    private static func leavesLineUntouched(_ combo: KeyCombo) -> Bool {
+        if combo.modifiers == [.command] {
+            return ["c", "s", "f", "b", "p", "o", "n", "t", "w", ",", "h", "m", "=", "-", "tab", "`", "[", "]"].contains(combo.key)
+                || (combo.key.count == 1 && combo.key.allSatisfy(\.isNumber))
+        }
+        if Set(combo.modifiers) == [.command, .shift] {
+            return ["[", "]", "f", "p", "s", "b", "o"].contains(combo.key)
+        }
+        return false
+    }
+
+    /// Keys after which the same field is surely still the one typed in, besides characters and Backspace: moving in the text and
+    /// editing it (also with the ⌃ letters of macOS fields and shells), and shortcuts that only format, save or zoom. Any other
+    /// key may have opened a panel or moved on, so the next field without a known line starts one of its own.
+    private static func keepsFocus(_ combo: KeyCombo) -> Bool {
+        if ["left", "right", "up", "down", "home", "end", "pageup", "pagedown", "delete", "forwarddelete"].contains(combo.key) { return true }
+        let modifiers = Set(combo.modifiers).subtracting([.shift])
+        if modifiers == [.control] { return combo.key == "space" || (combo.key.count == 1 && combo.key.allSatisfy(\.isLetter)) }
+        return modifiers == [.command] && ["a", "b", "c", "s", "u", "x", "z", "=", "-", "0"].contains(combo.key)
+    }
+
+    private func noteLineKey(_ combo: KeyCombo, byUser: Bool, field: ActuationAX.FocusedField?, at place: KeyPlace,
+                             approved: Bool, evaluatedClipboard: ActuationClipboard?,
+                             approvedPatterns: Set<RiskGate.DangerousShellPattern>?) {
+        if byUser {
+            // Instant commands come from the user, not the model, but can still alter the current line.
+            markAppLinesUncertain(ofApp: place.app?.pid)
+            return
+        }
+        guard field.map(Self.shouldExcludeFromLineMemory) != true else { return }
+        var line = trackedLine(pid: place.app?.pid, element: place.lineElement, role: field?.role, window: place.focus?.window)
+        if RiskGate.wouldRunLine(combo) {
+            let continued = line.applyReturn()
+            if continued {
+                setTrackedLine(line, at: place, role: field?.role)
+            } else {
+                clearTrackedLine(pid: place.app?.pid, element: place.lineElement)
+                breakContinuousTyping(forPID: place.app?.pid)
+            }
+            return
+        }
+        if combo.typesCharacter {
+            if let ch = env.keyCharacter(combo) {
+                let eval = line.previewAppend(ch)
+                var next = eval.nextLine
+                if approved { next.markApproved(patterns: approvedPatterns ?? eval.matchedPatterns) }
+                setTrackedLine(next, at: place, role: field?.role)
+            } else {
+                line.markUncertain()
+                setTrackedLine(line, at: place, role: field?.role)
+            }
+            return
+        }
+        if combo.tabsToAnotherField {
+            defer { breakContinuousTyping(forPID: place.app?.pid) } // last, because noting the line counts as typing
+            if place.isAnyTerminal {
+                var next = line.previewAppend("\t").nextLine
+                next.markUncertain()
+                setTrackedLine(next, at: place, role: field?.role)
+            } else if combo.modifiers.isEmpty {
+                let next = line.previewAppend("\t").nextLine
+                setTrackedLine(next, at: place, role: field?.role)
+            }
+            return
+        }
+        if combo.modifiers.isEmpty, combo.key == "delete" {
+            guard place.isAnyTerminal || line.hasContent || line.isUncertain || line.hasDetectedRisk else { return }
+            let eval = line.previewBackspace(count: combo.repeatCount)
+            var next = eval.nextLine
+            if approved { next.markApproved(patterns: approvedPatterns ?? eval.matchedPatterns) }
+            setTrackedLine(next, at: place, role: field?.role)
+            return
+        }
+        if combo.pastes {
+            if place.isAnyTerminal {
+                line.markUncertain()
+                setTrackedLine(line, at: place, role: field?.role)
+            } else if combo.key == "v" {
+                let board = evaluatedClipboard ?? env.clipboard()
+                if let clipText = board.textForEvaluation, !ConsentGuard.looksSecret(clipText) {
+                    let eval = line.previewPaste(clipText)
+                    var next = eval.nextLine
+                    if board.isTextHidden { next.hideText() } // a single word: `su` counts, but it could be a password
+                    if approved { next.markApproved(patterns: approvedPatterns ?? eval.matchedPatterns) }
+                    if next.hasContent || next.isUncertain || next.hasDetectedRisk {
+                        setTrackedLine(next, at: place, role: field?.role)
+                    } else {
+                        clearTrackedLine(pid: place.app?.pid, element: place.lineElement)
+                        breakContinuousTyping(forPID: place.app?.pid)
+                    }
+                } else {
+                    // A secret, or a clipboard nobody may read. Its text is never kept, also on an empty line: what is there now
+                    // isn't known.
+                    let eval = board.textForEvaluation.map { line.previewPaste($0) }
+                    line.noteHiddenPaste(
+                        hadSuspiciousFragment: board.textForEvaluation.map(TypedLine.containsSuspiciousFragment) ?? false,
+                        matchedPatterns: eval?.matchedPatterns ?? [],
+                        hasDetectedRisk: eval?.hasDetectedRisk ?? false,
+                        approved: approved
+                    )
+                    setTrackedLine(line, at: place, role: field?.role)
+                }
+            } else if combo.key == "y", line.hasContent {
+                line.markUncertain()
+                setTrackedLine(line, at: place, role: field?.role)
+            }
+            return
+        }
+        defer { if !Self.keepsFocus(combo) { breakContinuousTyping(forPID: place.app?.pid) } }
+        if !Self.leavesLineUntouched(combo), place.isAnyTerminal || hasTrackedLine(forPID: place.app?.pid) {
+            line.markUncertain()
+            setTrackedLine(line, at: place, role: field?.role)
         }
     }
 
-    private func breakTerminalLines(ofApp pid: Int32?) {
-        for index in terminalLines.indices where terminalLines[index].pid == pid { terminalLines[index].text = nil }
+    private func markAppLinesUncertain(ofApp pid: Int32?) {
+        guard let pid else { return }
+        continuousTyping.removeValue(forKey: pid)
+        for index in terminalLines.indices where terminalLines[index].pid == pid {
+            terminalLines[index].change { $0.markUncertain() }
+        }
     }
 
-    private func forgetTerminalLines() {
-        for index in terminalLines.indices { terminalLines[index].text = nil }
+    private func markAllLinesUncertain() {
+        continuousTyping.removeAll()
+        for index in terminalLines.indices {
+            terminalLines[index].change { $0.markUncertain() }
+        }
+    }
+
+    private func endTaskLines() {
+        for index in terminalLines.indices {
+            terminalLines[index].withoutUnnamed = nil
+            terminalLines[index].line.taskEnded()
+        }
+        terminalLines.removeAll { !$0.isTerminalApp }
+        commandsByFieldAlone.removeAll()
     }
 
     /// The focus after the Tab or Return in `note`. When the key probably moved focus (a Tab, or Return in
@@ -2818,6 +3732,8 @@ final class ActionExecutor: ActionExecuting {
         try checkCurrent(gen)
         let structured = ConsentGuard.prompt(for: snapshot)
         try await askUser(structured.flatText, answer: answer(snapshot), prompt: structured, generation: gen)
+        // Before anything is typed, so that a command stopped halfway counts, too.
+        if request.scope == .windowOrField, snapshot.leavesWindowUnread { commandsByFieldAlone.insert(snapshot.target.pid) }
         return ApprovedConsent(snapshot: snapshot, request: request, approvedAt: env.uptime(), keyTarget: keyTarget)
     }
 
@@ -2848,6 +3764,8 @@ final class ActionExecutor: ActionExecuting {
         var recheck = approved.request
         recheck.salt = approved.snapshot.salt
         recheck.looksForDialog = false
+        // Read as for the question: a window close to the limit may fit into one read and not into the next.
+        if recheck.scope == .windowOrField { recheck.scope = approved.snapshot.leavesWindowUnread ? .field : .window }
         let live = await env.captureSnapshot(recheck)
         try Task.checkCancellation()
         guard gen == generation else { throw CancellationError() }
@@ -2886,14 +3804,258 @@ final class ActionExecutor: ActionExecuting {
         try await verifyLiveConsent(approved, generation: gen)
     }
 
-    /// Asks the user; throws `.declined` on "no", or `CancellationError` if the queue was
-    /// cancelled while the question was up. Callers never reuse approval across actions.
+    /// Asks the user; throws `.declined` on "no", `.frozenNotExecuted` if `freeze()` dismissed
+    /// the confirmation, or `CancellationError` if the queue was cancelled while the question was up.
+    /// Callers never reuse approval across actions.
     private func askUser(_ message: String, answer: ConsentAnswer, prompt: ConsentPrompt? = nil,
                          source: ConsentSource = .app, generation gen: Int) async throws {
         owedQuestion = nil
-        let approved = await delegate?.executorNeedsConfirmation(message, answer: answer, prompt: prompt, source: source) ?? false
-        guard gen == generation, !Task.isCancelled else { throw CancellationError() }
-        guard approved else { throw ExecutorError.declined(message) }
+        try checkCurrent(gen)
+        if isFrozen { throw ExecutorError.frozenNotExecuted }
+        guard let delegate else { throw ExecutorError.declined(message) }
+        let outcome = await awaitConfirmation(message, answer: answer, prompt: prompt, source: source, delegate: delegate)
+        switch outcome {
+        case .dismissedForFreeze:
+            throw ExecutorError.frozenNotExecuted
+        case .cancelled:
+            throw CancellationError()
+        case .approved:
+            guard gen == generation, !Task.isCancelled else { throw CancellationError() }
+            if isFrozen { throw ExecutorError.frozenNotExecuted }
+            return
+        case .declined:
+            guard gen == generation, !Task.isCancelled else { throw CancellationError() }
+            throw ExecutorError.declined(message)
+        }
+    }
+
+    private func awaitConfirmation(_ message: String, answer: ConsentAnswer, prompt: ConsentPrompt?,
+                                   source: ConsentSource, delegate: ActionExecutorDelegate) async -> ConfirmationOutcome {
+        let id = UUID()
+        return await withCheckedContinuation { continuation in
+            let task = Task { @MainActor [weak self] in
+                guard let self, !Task.isCancelled, self.pendingConfirmation?.id == id, !self.isFrozen else {
+                    self?.resolvePendingConfirmation(id: id, outcome: .cancelled)
+                    return
+                }
+                let approved = await delegate.executorNeedsConfirmation(message, answer: answer, prompt: prompt, source: source)
+                self.resolvePendingConfirmation(id: id, outcome: approved ? .approved : .declined)
+            }
+            pendingConfirmation = PendingConfirmation(id: id, task: task, continuation: continuation)
+        }
+    }
+
+    private func resolvePendingConfirmation(id: UUID, outcome: ConfirmationOutcome) {
+        guard let pending = pendingConfirmation, pending.id == id else { return }
+        pendingConfirmation = nil
+        pending.continuation.resume(returning: outcome)
+    }
+
+    private func dismissPendingConfirmationForFreeze() {
+        guard let pending = pendingConfirmation else { return }
+        pendingConfirmation = nil
+        // Notify delegate first so the confirmation card disappears immediately.
+        delegate?.executorDidDismissConfirmation()
+        pending.task.cancel()
+        pending.continuation.resume(returning: .dismissedForFreeze)
+    }
+
+    private func cancelPendingConfirmation(outcome: ConfirmationOutcome) {
+        guard let pending = pendingConfirmation else { return }
+        pendingConfirmation = nil
+        pending.task.cancel()
+        pending.continuation.resume(returning: outcome)
+    }
+
+    // MARK: - Step log
+
+    private func makeInitialStep(for action: Action, generation gen: Int) -> ActiveStep {
+        switch action {
+        case let .click(target, button, count, _):
+            let kind: ActionStepKind
+            switch (button, count) {
+            case (.right, _): kind = .rightClick
+            case (.middle, _): kind = .middleClick
+            case (.left, 2): kind = .doubleClick
+            case (.left, 3...): kind = .tripleClick
+            default: kind = .click
+            }
+            let display = safeTargetDisplay(for: target)
+            return ActiveStep(generation: gen, kind: kind, target: display.text,
+                              targetIsField: display.isField, targetIsGeneric: display.isGeneric)
+
+        case .move(let target):
+            let display = safeTargetDisplay(for: target)
+            return ActiveStep(generation: gen, kind: .move, target: display.text,
+                              targetIsField: display.isField, targetIsGeneric: display.isGeneric)
+
+        case let .drag(_, to):
+            let toDisplay = safeTargetDisplay(for: to)
+            return ActiveStep(generation: gen, kind: .drag, target: toDisplay.text,
+                              targetIsField: toDisplay.isField, targetIsGeneric: toDisplay.isGeneric)
+
+        case let .scroll(target, dx, dy):
+            let display = target.map { safeTargetDisplay(for: $0) }
+            let text = ActionStepSanitizer.scrollTarget(dx: dx, dy: dy, target: display)
+            return ActiveStep(generation: gen, kind: .scroll, target: text, targetIsField: false, targetIsGeneric: true)
+
+        case .type:
+            return ActiveStep(generation: gen, kind: .type, target: nil, targetIsField: true, targetIsGeneric: true)
+
+        case let .set(target, text):
+            let display = safeTargetDisplay(for: target, knownValues: [text])
+            return ActiveStep(generation: gen, kind: .set, target: display.text,
+                              targetIsField: display.isField, targetIsGeneric: display.isGeneric)
+
+        case .key(let combos):
+            let text = ActionStepSanitizer.sanitizeKeys(combos)
+            return ActiveStep(generation: gen, kind: .key, target: text, targetIsField: false, targetIsGeneric: true)
+
+        case .open(let rawTarget):
+            let display = ActionStepSanitizer.sanitizeOpenTarget(rawTarget)
+            return ActiveStep(generation: gen, kind: .open, target: display.text,
+                              targetIsField: false, targetIsGeneric: display.isGeneric)
+
+        case .wait:
+            return ActiveStep(generation: gen, kind: .wait, target: nil, targetIsField: false, targetIsGeneric: true)
+
+        case .say:
+            return ActiveStep(generation: gen, kind: .say, target: nil, targetIsField: false, targetIsGeneric: true)
+
+        case .annotate:
+            return ActiveStep(generation: gen, kind: .annotate, target: nil, targetIsField: false, targetIsGeneric: true)
+
+        case .clearAnnotations:
+            return ActiveStep(generation: gen, kind: .clearAnnotations, target: nil, targetIsField: false, targetIsGeneric: true)
+
+        case .confirm:
+            return ActiveStep(generation: gen, kind: .confirm, target: nil, targetIsField: false, targetIsGeneric: true)
+
+        case .look, .done:
+            return ActiveStep(generation: gen, kind: .wait, target: nil, targetIsField: false, targetIsGeneric: true, skipRecording: true)
+        }
+    }
+
+    /// Keeps what the model types in this task out of the step log also where an app repeats it, as in a suggestion "Search: …".
+    private func noteTypedText(of action: Action) {
+        let text: String
+        switch action {
+        case .type(let typed): text = typed
+        case .set(_, let typed): text = typed
+        default: return
+        }
+        let pieces = text.split(whereSeparator: { $0.isNewline || $0 == "\t" }).map { $0.trimmingCharacters(in: .whitespaces) }
+        typedTexts += pieces.filter { $0.count >= 3 }
+        if typedTexts.count > 200 { typedTexts.removeFirst(typedTexts.count - 200) }
+    }
+
+    private func safeTargetDisplay(for target: Target, knownValues: [String] = []) -> ActionStepSanitizer.TargetDisplay {
+        switch target {
+        case .element(let id):
+            guard let info = resolver.resolve(elementID: id)?.info else {
+                return ActionStepSanitizer.TargetDisplay(text: nil, isGeneric: true)
+            }
+            return safeElementTarget(for: info, knownValues: knownValues)
+        case .point:
+            return ActionStepSanitizer.TargetDisplay(text: "screen position", isGeneric: true)
+        }
+    }
+
+    private func safeElementTarget(for info: UIElementInfo, isUnknownSecurity: Bool = false,
+                                   knownValues: [String] = []) -> ActionStepSanitizer.TargetDisplay {
+        ActionStepSanitizer.elementTarget(
+            role: info.role,
+            subrole: info.subrole,
+            label: info.label,
+            value: info.value,
+            isSecure: info.isSecure,
+            isUnknownSecurity: isUnknownSecurity,
+            knownValues: knownValues + typedTexts
+        )
+    }
+
+    private func safeFocusedFieldTarget(_ field: ActuationAX.FocusedField,
+                                        knownValues: [String] = []) -> ActionStepSanitizer.TargetDisplay {
+        let observed = resolver.lastObservation?.focusedElement
+        var values = knownValues + typedTexts
+        if let observedValue = observed?.value, !observedValue.isEmpty {
+            values.append(observedValue)
+        }
+        let observedLabels = observed.map { $0.label.isEmpty ? [] : [$0.label] } ?? []
+        let allLabels = field.labels + observedLabels
+        let isSecure = field.isPassword || field.security == .secure || observed?.isSecure == true
+        let isUnknown = field.security == .unknown
+        return ActionStepSanitizer.elementTarget(
+            role: field.role ?? observed?.role ?? "AXTextField",
+            subrole: observed?.subrole,
+            label: allLabels.first,
+            value: observed?.value,
+            isSecure: isSecure,
+            isUnknownSecurity: isUnknown,
+            extraLabels: Array(allLabels.dropFirst()),
+            knownValues: values
+        )
+    }
+
+    private func updateActiveStepTarget(_ display: ActionStepSanitizer.TargetDisplay) {
+        guard activeStep != nil else { return }
+        activeStep?.target = display.text
+        activeStep?.targetIsField = display.isField
+        activeStep?.targetIsGeneric = display.isGeneric
+    }
+
+    private func updateActiveStepDragTarget(from: UIElementInfo?, to: UIElementInfo?, landing: UIElementInfo?, isTrash: Bool) {
+        guard activeStep != nil else { return }
+        let destination: ActionStepSanitizer.TargetDisplay
+        if let destInfo = landing ?? to {
+            destination = safeElementTarget(for: destInfo)
+        } else if isTrash {
+            destination = ActionStepSanitizer.TargetDisplay(text: "Trash", isGeneric: false)
+        } else {
+            destination = ActionStepSanitizer.TargetDisplay(text: "destination", isGeneric: true)
+        }
+        activeStep?.target = destination.text
+        activeStep?.targetIsField = destination.isField
+        activeStep?.targetIsGeneric = destination.isGeneric
+    }
+
+    private func noteActiveStepCriticalOperation(_ operation: ConsentOperation?) {
+        guard let operation, operation.isHandoffCritical, activeStep != nil else { return }
+        activeStep?.pendingCriticalOperation = operation
+    }
+
+    private func markActiveStepDispatched(criticalOperation: ConsentOperation? = nil) {
+        guard activeStep != nil else { return }
+        activeStep?.hasDispatchedToSystem = true
+        if let criticalOperation, criticalOperation.isHandoffCritical {
+            activeStep?.dispatchedCriticalOperation = criticalOperation
+            activeStep?.pendingCriticalOperation = criticalOperation
+        }
+    }
+
+    private func finalizeActiveStep(outcome: ActionStepOutcome) {
+        guard var step = activeStep, !step.isFinalized else { return }
+        step.isFinalized = true
+        activeStep = nil
+        guard !step.skipRecording else { return }
+        let operation: ConsentOperation?
+        if outcome == .unknown {
+            operation = step.dispatchedCriticalOperation ?? (step.hasDispatchedToSystem ? nil : step.pendingCriticalOperation)
+        } else if step.hasDispatchedToSystem {
+            operation = step.dispatchedCriticalOperation
+        } else {
+            operation = step.pendingCriticalOperation
+        }
+        let record = ActionStepRecord(
+            kind: step.kind,
+            target: step.target,
+            targetIsField: step.targetIsField,
+            targetIsGeneric: step.targetIsGeneric,
+            outcome: outcome,
+            consentOperation: operation
+        )
+        stepLog.record(record)
+        delegate?.executorDidRecordStep(record)
     }
 }
 

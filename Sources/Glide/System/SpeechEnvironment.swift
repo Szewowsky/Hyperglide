@@ -14,6 +14,9 @@ struct SpeechEnvironment {
     /// Never asks.
     var microphoneAllowed: () -> Bool
     var openMicrophone: HeldMicrophone.Open
+    /// Optional handoff hook: when standby already has an open microphone on `uid`, returns it
+    /// redirected to `sink` instead of closing and reopening hardware.
+    var takeRunningMicrophone: (@MainActor (_ uid: String, _ sink: SpeechAudioSink) -> (any OpenMicrophone)?)? = nil
     var makeRecognizer: (Locale) async throws -> LiveSpeechEngine
     var makeRecorder: () -> UtteranceRecorder
     var perf: PerfTrace

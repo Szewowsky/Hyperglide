@@ -188,6 +188,12 @@ final class ConsentAnswerTests: XCTestCase {
         }
         XCTAssertEqual(ConsentAnswer.text("Dzień dobry\nAnno"), .plain)
         XCTAssertFalse(ConsentAnswer.text("ls", runsInTerminal: true).allowsReturn)
+        XCTAssertFalse(ConsentAnswer.text("aaaa", isDangerousCommand: true).allowsReturn, "sticky flag after >2000-char truncation")
+        XCTAssertFalse(ConsentAnswer.text("-rf ~/x", isDangerousCommand: true).allowsReturn)
+        XCTAssertFalse(ConsentAnswer.key(enter, target: nil, bundleID: "com.microsoft.VSCode", appName: "Code",
+                                         inBrowserChat: false, isTerminalField: true, snapshot: snapshot()).allowsReturn)
+        XCTAssertFalse(ConsentAnswer.key(enter, target: nil, bundleID: "com.apple.Notes", appName: "Notes",
+                                         inBrowserChat: false, lineText: "rm -rf ~/x", snapshot: snapshot()).allowsReturn)
         XCTAssertEqual(ConsentAnswer.shelfPaste("ls", bundleID: "com.apple.Notes"), ConsentAnswer(button: .paste))
         XCTAssertFalse(ConsentAnswer.shelfPaste("ls", bundleID: "com.apple.Terminal").allowsReturn)
     }

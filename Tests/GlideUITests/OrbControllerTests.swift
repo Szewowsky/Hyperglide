@@ -209,12 +209,12 @@ final class OrbControllerTests: XCTestCase {
 
     func testTheMenu() {
         let menu = orb.makeMenu()
-        XCTAssertEqual(menu.items.filter { !$0.isSeparatorItem }.map(\.title), ["Model i effort…", "Pokaż pasek", "Wróć na miejsce", "Wygląd…", "Ukryj kulkę"])
-        menu.performActionForItem(at: 4)
+        XCTAssertEqual(menu.items.filter { !$0.isSeparatorItem }.map(\.title), ["Model i effort…", "Pokaż pasek", "Włącz czuwanie", "Wróć na miejsce", "Wygląd…", "Ukryj kulkę"])
+        menu.performActionForItem(at: 5)
         XCTAssertEqual(lookOpened, 1)
         menu.performActionForItem(at: 1)
         XCTAssertTrue(bar.isVisible)
-        menu.performActionForItem(at: 5)
+        menu.performActionForItem(at: 6)
         XCTAssertFalse(settings.appearance.showsOrb)
     }
 

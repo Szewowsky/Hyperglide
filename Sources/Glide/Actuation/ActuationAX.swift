@@ -19,6 +19,8 @@ enum ActuationAX {
 
     enum PressOutcome: Sendable {
         case performed
+        /// The press was delivered, but macOS returned `.cannotComplete` (e.g. menu/modal timed out).
+        case timedOut
         case unsupported
         case failed
     }
@@ -243,7 +245,8 @@ enum ActuationAX {
             guard AXUIElementCopyActionNames(box.element, &names) == .success,
                   let actions = names as? [String], actions.contains(kAXPressAction) else { return .unsupported }
             switch AXUIElementPerformAction(box.element, kAXPressAction as CFString) {
-            case .success, .cannotComplete: return .performed
+            case .success: return .performed
+            case .cannotComplete: return .timedOut
             default: return .failed
             }
         }.value
@@ -1087,6 +1090,8 @@ extension ActuationAX {
         isBrowserChatSend: Bool = false,
         replacesFieldText: Bool = false,
         leavesWindowUnread: Bool = false,
+        scope: ConsentCaptureRequest.Scope = .window,
+        followedByReturn: Bool = false,
         notes: [String] = [],
         looksForDialog: Bool = true
     ) async -> ConsentReadResult {
@@ -1094,28 +1099,32 @@ extension ActuationAX {
         let frontApp = expectedApp ?? ActuationConsentEnvironment.frontApp()
         let targetBox = axElement.map(ElementBox.init)
         return await Task.detached(priority: .userInitiated) { () -> ConsentReadResult in
-            readConsentSnapshot(
-                context: context,
-                frontApp: frontApp,
-                operation: operation,
-                operationDetail: operationDetail,
-                rawOperationPayload: rawOperationPayload,
-                isRisky: isRisky,
-                salt: salt,
-                elementID: elementID,
-                targetElement: targetBox?.element,
-                point: point,
-                typedText: typedText,
-                typedTextIsSensitive: typedTextIsSensitive,
-                isKeyAction: isKeyAction,
-                keyName: keyName,
-                allowMissingWindow: allowMissingWindow,
-                isBrowserChatSend: isBrowserChatSend,
-                replacesFieldText: replacesFieldText,
-                leavesWindowUnread: leavesWindowUnread,
-                notes: notes,
-                looksForDialog: looksForDialog
-            )
+            capture(scope) { onlyTheField in
+                readConsentSnapshot(
+                    context: context,
+                    frontApp: frontApp,
+                    operation: operation,
+                    operationDetail: operationDetail,
+                    rawOperationPayload: rawOperationPayload,
+                    isRisky: isRisky,
+                    salt: salt,
+                    elementID: elementID,
+                    targetElement: targetBox?.element,
+                    point: point,
+                    typedText: typedText,
+                    typedTextIsSensitive: typedTextIsSensitive,
+                    isKeyAction: isKeyAction,
+                    keyName: keyName,
+                    allowMissingWindow: allowMissingWindow,
+                    isBrowserChatSend: isBrowserChatSend,
+                    replacesFieldText: replacesFieldText,
+                    leavesWindowUnread: leavesWindowUnread,
+                    onlyTheField: onlyTheField,
+                    followedByReturn: followedByReturn,
+                    notes: notes,
+                    looksForDialog: looksForDialog
+                )
+            }
         }.value
     }
 
@@ -1233,6 +1242,8 @@ extension ActuationAX {
         isBrowserChatSend: Bool,
         replacesFieldText: Bool,
         leavesWindowUnread: Bool,
+        onlyTheField: Bool,
+        followedByReturn: Bool,
         notes: [String],
         looksForDialog: Bool
     ) -> ConsentReadResult {
@@ -1366,6 +1377,14 @@ extension ActuationAX {
             elementIdentifier: elementDetails?.identifier,
             elementIdentityKey: elementIdentityKey
         )
+        if onlyTheField, let field = effectiveElement, let text = readText(of: field),
+           fieldIsEnough(isPlainWindow: container != nil && isPlainWindow, isOutsideDialogs: isOutsideDialogs(layers(around: field))) {
+            return .verified(fieldSnapshot(
+                operation: operation, operationDetail: operationDetail, rawOperationPayload: rawOperationPayload, target: targetIdentity,
+                fieldText: text, typedText: typedText, typedTextIsSensitive: typedTextIsSensitive, followedByReturn: followedByReturn,
+                notes: notes, salt: salt
+            ))
+        }
 
         var fields: [ConsentField] = []
         var staticTexts: [String] = []
@@ -1510,6 +1529,90 @@ extension ActuationAX {
 
     /// How much of the window around the target the question depends on.
     enum WindowReading: Equatable { case whole, identityOnly, refused }
+
+    /// A window that can be read whole is judged as strictly as ever. One that can't (too big, too slow, or with an element that
+    /// gives no answer, as in Notes) falls back to the field, unless a password field is in what was read. Any other control
+    /// without a value (a list button in a toolbar) decides nothing then: the question says that only the field was checked.
+    nonisolated static func capture(_ scope: ConsentCaptureRequest.Scope, read: (_ onlyTheField: Bool) -> ConsentReadResult) -> ConsentReadResult {
+        guard scope != .field else { return read(true) }
+        let whole = read(false)
+        guard scope == .windowOrField, case let .verified(snapshot) = whole, !snapshot.isComplete,
+              !snapshot.fields.contains(where: { $0.isSensitive && !$0.isReadable }) else { return whole }
+        return read(true)
+    }
+
+    /// Whether a question may be about the field alone: only in a plain window. A sheet or a dialog, also one inside a page, is
+    /// read whole.
+    nonisolated static func fieldIsEnough(isPlainWindow: Bool, isOutsideDialogs: Bool) -> Bool { isPlainWindow && isOutsideDialogs }
+
+    /// One of the elements a field stands in, the field first. `subrole` is nil when it has none.
+    struct Layer {
+        var role: String?
+        var subrole: String?
+        var isReadable = true
+    }
+
+    /// Whether a field is surely in no sheet or dialog: every layer up to the window answered, and none is one. The edge of a page
+    /// is no end, because its frame may stand in a dialog of another page.
+    nonisolated static func isOutsideDialogs(_ layers: [Layer]) -> Bool {
+        layers.last?.role == kAXWindowRole && layers.allSatisfy {
+            $0.isReadable && $0.role != nil && !isWarningLayer(role: $0.role, subrole: $0.subrole)
+        }
+    }
+
+    private static func layers(around element: AXUIElement) -> [Layer] {
+        let climb = ReadBudget(nanoseconds: controlsBudget)
+        let attributes = [kAXRoleAttribute, kAXSubroleAttribute, kAXParentAttribute] as CFArray
+        var layers: [Layer] = [], current: AXUIElement? = element
+        while !climb.isSpent, let element = current {
+            AXUIElementSetMessagingTimeout(element, queryTimeout)
+            var values: CFArray?
+            guard AXUIElementCopyMultipleAttributeValues(element, attributes, AXCopyMultipleAttributeOptions(), &values) == .success,
+                  let list = values as? [AnyObject], list.count == 3 else { return layers + [Layer(isReadable: false)] }
+            layers.append(Layer(role: list[0] as? String, subrole: list[1] as? String, isReadable: !list.contains(where: isUnsettledAXError)))
+            if layers.last?.role == kAXWindowRole { break }
+            current = axElement(list[2])
+        }
+        return layers
+    }
+
+    /// The question about the field alone. The yes covers only this app, window, title, field and the text that stands in it, and
+    /// the question says that nothing else was checked.
+    nonisolated static func fieldSnapshot(operation: ConsentOperation, operationDetail: String?, rawOperationPayload: String,
+                                          target: ConsentTargetIdentity, fieldText: String, typedText: String?, typedTextIsSensitive: Bool,
+                                          followedByReturn: Bool, notes: [String], salt: Data) -> ConsentSnapshot {
+        ConsentSnapshot(
+            operation: operation,
+            operationDetail: operationDetail,
+            rawOperationPayload: rawOperationPayload + "|" + fieldText,
+            target: target,
+            fields: typedText.map {
+                [ConsentField.make(kind: .content, label: "", rawValue: $0, isSensitive: typedTextIsSensitive, isReadable: true, salt: salt)]
+            } ?? [],
+            salt: salt,
+            isRisky: true,
+            leavesWindowUnread: true,
+            comparesTitle: true,
+            notes: notes + [L10n.tr("risk.consent.note.field_only")] + (followedByReturn ? [L10n.tr("risk.consent.note.then_return")] : [])
+        )
+    }
+
+    private static func readText(of field: AXUIElement) -> String? {
+        AXUIElementSetMessagingTimeout(field, queryTimeout)
+        var value: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(field, kAXValueAttribute as CFString, &value)
+        return fieldText(status: status, value: value)
+    }
+
+    /// The text of a field: "" when the app says that it has none, and nil when it can't be read, because then nothing would
+    /// show a change and the field alone is not enough.
+    nonisolated static func fieldText(status: AXError, value: CFTypeRef?) -> String? {
+        switch status {
+        case .success: return value as? String ?? (value as? NSAttributedString)?.string
+        case .noValue: return ""
+        default: return nil
+        }
+    }
 
     /// ⌘⌫ in Finder. It deletes the selected files, whatever else the window shows.
     nonisolated static func deletesFinderFiles(operation: ConsentOperation, isKeyAction: Bool, keyName: String?, bundleID: String?) -> Bool {

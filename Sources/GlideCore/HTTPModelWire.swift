@@ -635,6 +635,10 @@ enum HTTPStreamEvent: Sendable, Equatable {
     /// The server rejected the `reasoning_effort` sent; the request was retried with this next step of
     /// `ReasoningEffortLadder`.
     case effortLowered(String)
+    /// Codex reported a plan usage limit; delivered before `account/rateLimits/read` so callers can freeze work immediately.
+    case planLimitDetected
+    /// The reset date read after `planLimitDetected` (nil when unavailable or unreliable).
+    case planLimitReset(Date?)
 }
 
 struct HTTPUsage: Sendable, Equatable {

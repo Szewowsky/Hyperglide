@@ -66,6 +66,7 @@ enum DryRun {
 /// Prints actions instead of performing them.
 @MainActor
 private final class PrintingExecutor: ActionExecuting {
+    func modelHandedOver() {}
     weak var delegate: ActionExecutorDelegate?
     var isPaused = false
     var start = DispatchTime.now()

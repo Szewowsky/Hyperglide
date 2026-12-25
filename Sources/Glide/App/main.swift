@@ -5,6 +5,19 @@ if CommandLine.arguments.contains("--version") {
     exit(0)
 }
 
+if CommandLine.arguments.contains("--limit-demo") {
+    #if DEBUG
+    // Never run SettingsGuard, LegacyDataMigration, Keychain or AppSettings.shared in the demo.
+    MainActor.assumeIsolated { run { LimitDemoDelegate() } }
+    exit(0)
+    #else
+    if let message = DebugOptions.releaseRejection(for: CommandLine.arguments) {
+        FileHandle.standardError.write(Data(message.utf8))
+    }
+    exit(2)
+    #endif
+}
+
 // Nothing may read or write a setting before this check: settings that macOS doesn't return look like a new user's.
 let settingsGuard = SettingsGuard.live
 SettingsGuard.start(settingsGuard, carryOver: { startedFresh in

@@ -1,3 +1,4 @@
+import Accelerate
 import AVFoundation
 import Foundation
 import GlideCore
@@ -11,6 +12,8 @@ final class SpeechAudioSink: @unchecked Sendable {
 
     /// What was heard so far, counted in audio rather than by the clock: a late buffer is not silence.
     struct Activity: Equatable {
+        /// Cumulative audio duration processed on this sink (seconds).
+        var totalSeconds: TimeInterval = 0
         /// Goes up with every window that sounds like speech.
         var voicedWindows = 0
         var voicedSeconds: TimeInterval = 0
@@ -33,6 +36,8 @@ final class SpeechAudioSink: @unchecked Sendable {
     /// The recording this sink belongs to; the recorder ignores it once that was erased.
     private let recording: Int?
     private let maxInitialNoiseFloor: Float
+    private let standbyPreRollSeconds: TimeInterval?
+    private let deliverActivitySynchronously: Bool
     private let perf: PerfTrace
     /// The capture this sink was made for.
     private let capture: PerfTrace.ID?
@@ -44,6 +49,7 @@ final class SpeechAudioSink: @unchecked Sendable {
     private let delivery = NSLock()
     // Guarded by `delivery`.
     private var consumer: Consumer?
+    private var rawPreRoll: RawPreRollRing?
     /// Guards the meter: reads from the main actor never wait for a consumer.
     private let lock = NSLock()
     // Guarded by `lock`.
@@ -52,14 +58,26 @@ final class SpeechAudioSink: @unchecked Sendable {
     private var noiseFloor: Float?
     private var lastVoiceTime: TimeInterval = -.infinity
     private var _activity = Activity()
+    private var standbyCaptureMode: StandbyCaptureMode = .off
+    /// Audio-time countdown during which standby ignores voice energy (prevents the wake-only cue sound from
+    /// feeding back into the open microphone as speech).
+    private var standbyVoiceSuppressionRemaining: TimeInterval = 0
+    private var _levelUpdatesDispatched = 0
     private var receivedAudio = false
     private var closed = false
 
     /// - Parameter maxInitialNoiseFloor: The highest level (0...1) the first window may set the noise floor to.
     ///   Someone already talking when the microphone opens would otherwise pass for the room's noise.
+    /// - Parameter standbyPreRollSeconds: When non-nil, enables standby silence gating: in `.silent` and `.draining`
+    ///   modes only levels are measured, raw audio waits in a small pre-roll ring (no resampling), and 20 Hz level
+    ///   updates stay off.
+    /// - Parameter deliverActivitySynchronously: Calls `activityHandler` inline instead of hopping to the main queue
+    ///   (for deterministic faster-than-real-time tests running on `@MainActor`).
     /// - Parameter activityHandler: Called on the main queue after each buffer, once it is recorded.
     init(recorder: UtteranceRecorder?, maxInitialNoiseFloor: Float = 1, perf: PerfTrace = .shared,
          now: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+         standbyPreRollSeconds: TimeInterval? = nil,
+         deliverActivitySynchronously: Bool = false,
          activityHandler: (@Sendable () -> Void)? = nil,
          levelHandler: @escaping @Sendable (Float) -> Void) {
         self.perf = perf
@@ -68,17 +86,41 @@ final class SpeechAudioSink: @unchecked Sendable {
         self.recorder = recorder
         self.recording = recorder?.recording
         self.maxInitialNoiseFloor = maxInitialNoiseFloor
+        self.standbyPreRollSeconds = standbyPreRollSeconds
+        self.deliverActivitySynchronously = deliverActivitySynchronously
         self.activityHandler = activityHandler
         self.levelHandler = levelHandler
     }
 
     var activity: Activity { lock.withLock { _activity } }
+    /// Total 20 Hz UI level updates dispatched since creation (zero while standby stays silent).
+    var levelUpdatesDispatched: Int { lock.withLock { _levelUpdatesDispatched } }
+    /// True when the raw standby pre-roll ring currently holds any non-zero sample.
+    var preRollContainsNonZeroSamples: Bool { delivery.withLock { rawPreRoll?.containsNonZeroSamples ?? false } }
     func forgetLoudest() { lock.withLock { _activity.loudest = 0 } }
+
+    /// Switches standby gating between silent pre-roll, active recording, and non-wake draining.
+    func setStandbyCaptureMode(_ mode: StandbyCaptureMode) {
+        lock.withLock { standbyCaptureMode = mode }
+    }
+
+    /// Suppresses standby voice detection for `seconds` of incoming audio (e.g. while the wake-only cue plays)
+    /// so speaker feedback can never trigger command capture or enter the utterance buffer.
+    func suppressStandbyVoice(for seconds: TimeInterval) {
+        guard seconds > 0 else { return }
+        lock.withLock { standbyVoiceSuppressionRemaining = max(standbyVoiceSuppressionRemaining, seconds) }
+    }
+
+    /// Zeroes the small standby pre-roll buffer in memory.
+    func clearStandbyPreRoll() {
+        delivery.withLock { rawPreRoll?.clear() }
+    }
 
     /// Ignores every buffer from now on. Waits for a buffer already being handed on.
     func close() {
         // The replaced consumer is released after the lock, so nothing it holds is freed while the tap waits.
         _ = delivery.withLock { () -> Consumer? in
+            rawPreRoll?.clear()
             lock.withLock { closed = true }
             defer { consumer = nil }
             return consumer
@@ -140,6 +182,7 @@ final class SpeechAudioSink: @unchecked Sendable {
         delivery.lock()
         let windows = Self.windowLevels(of: buffer)
         let windowFrames = Self.windowFrames(for: buffer.format)
+        let bufferSeconds = buffer.format.sampleRate > 0 ? Double(buffer.frameLength) / buffer.format.sampleRate : 0
         let now = self.now()
         var updates: [(delay: TimeInterval, level: Float)] = []
         var voicedOffsets: [Int] = []
@@ -153,16 +196,41 @@ final class SpeechAudioSink: @unchecked Sendable {
         let isFirstBuffer = !receivedAudio
         receivedAudio = true
         let consumer = self.consumer
+        _activity.totalSeconds += bufferSeconds
+
+        let isStandby = standbyPreRollSeconds != nil
+        let isCueSuppressed: Bool
+        if isStandby && standbyVoiceSuppressionRemaining > 0 {
+            standbyVoiceSuppressionRemaining = max(0, standbyVoiceSuppressionRemaining - bufferSeconds)
+            isCueSuppressed = true
+        } else {
+            isCueSuppressed = false
+        }
+        let emitLevels: Bool
+        if isStandby {
+            if case .capturing(let emit) = standbyCaptureMode {
+                emitLevels = emit && !isCueSuppressed
+            } else {
+                emitLevels = false
+            }
+        } else {
+            emitLevels = true
+        }
+
         // macOS usually delivers ~100 ms buffers; each is split into 50 ms windows whose levels
         // are spread out over time, so the meter moves at ~20 Hz instead of ~10 Hz.
         for (index, raw) in windows.enumerated() {
+            let offset = index * windowFrames
+            let seconds = Double(min(windowFrames, Int(buffer.frameLength) - offset)) / buffer.format.sampleRate
+            if isCueSuppressed {
+                _activity.silence += seconds
+                continue
+            }
             // The floor follows quiet windows down at once and louder steady noise up slowly.
             let floor = noiseFloor.map { raw < $0 ? raw : $0 + (raw - $0) * Self.noiseFloorRise }
                 ?? min(raw, maxInitialNoiseFloor)
             noiseFloor = floor
             _activity.loudest = max(_activity.loudest, raw - floor)
-            let offset = index * windowFrames
-            let seconds = Double(min(windowFrames, Int(buffer.frameLength) - offset)) / buffer.format.sampleRate
             if raw > floor + Self.voiceMargin {
                 lastVoiceTime = now
                 _activity.voicedWindows += 1
@@ -172,25 +240,94 @@ final class SpeechAudioSink: @unchecked Sendable {
             } else {
                 _activity.silence += seconds
             }
-            // Fast attack, slower release: the meter jumps with speech and settles gently.
-            smoothedLevel += (raw - smoothedLevel) * (raw > smoothedLevel ? 0.6 : 0.25)
-            let due = now + Double(index) * Self.levelInterval
-            if due - lastLevelDue >= Self.levelInterval * 0.9 {
-                lastLevelDue = due
-                updates.append((due - now, smoothedLevel))
+            if emitLevels {
+                // Fast attack, slower release: the meter jumps with speech and settles gently.
+                smoothedLevel += (raw - smoothedLevel) * (raw > smoothedLevel ? 0.6 : 0.25)
+                let due = now + Double(index) * Self.levelInterval
+                if due - lastLevelDue >= Self.levelInterval * 0.9 {
+                    lastLevelDue = due
+                    updates.append((due - now, smoothedLevel))
+                }
             }
+        }
+
+        var standbyAction: StandbyBufferAction = .normal
+        if let preRollSeconds = standbyPreRollSeconds {
+            if standbyCaptureMode == .off {
+                standbyAction = .off
+            } else if isCueSuppressed {
+                // Keep audio-time notifications flowing during follow-up without recording cue speaker bleed.
+                let notify: Bool
+                if case .silent(let notifyActivity) = standbyCaptureMode { notify = notifyActivity } else { notify = false }
+                standbyAction = .cueSuppressed(notifyActivity: notify)
+            } else {
+                switch standbyCaptureMode {
+                case .off:
+                    standbyAction = .off
+                case .silent(let notifyActivity):
+                    if voicedOffsets.isEmpty {
+                        standbyAction = .silentPreRoll(seconds: preRollSeconds, notifyActivity: notifyActivity)
+                    } else {
+                        // Promote to capturing immediately so the next buffer before main-actor runs is not dropped.
+                        standbyCaptureMode = .capturing(emitLevels: false)
+                        standbyAction = .flushPreRollAndRecord
+                    }
+                case .draining:
+                    standbyAction = .draining(seconds: preRollSeconds, hasVoice: !voicedOffsets.isEmpty)
+                case .capturing:
+                    standbyAction = .recordAndNotify
+                }
+            }
+        }
+        if !updates.isEmpty {
+            _levelUpdatesDispatched += updates.count
         }
         lock.unlock()
 
-        if isFirstBuffer {
+        if isFirstBuffer && !isStandby {
             if let capturedAt { perf.mark(.audioFirstSample, in: capture, at: capturedAt) }
             perf.mark(.audioFirstBuffer, in: capture)
         }
         consumer?(buffer)
-        recorder?.record(buffer, voicedFrameOffsets: voicedOffsets, recording: recording)
-        delivery.unlock()
-        if let activityHandler { DispatchQueue.main.async(execute: activityHandler) }
 
+        var shouldNotifyActivity = true
+        switch standbyAction {
+        case .off:
+            rawPreRoll?.clear()
+            shouldNotifyActivity = false
+        case .normal, .recordAndNotify:
+            recorder?.record(buffer, voicedFrameOffsets: voicedOffsets, recording: recording)
+        case .silentPreRoll(let seconds, let notifyActivity):
+            appendRawPreRoll(buffer, maxSeconds: seconds)
+            shouldNotifyActivity = notifyActivity
+        case .flushPreRollAndRecord:
+            if let flushed = rawPreRoll?.takeAsBuffer() {
+                recorder?.record(flushed, voicedFrameOffsets: [], recording: recording)
+            }
+            recorder?.record(buffer, voicedFrameOffsets: voicedOffsets, recording: recording)
+        case .draining(let seconds, let hasVoice):
+            if hasVoice {
+                rawPreRoll?.clear()
+                shouldNotifyActivity = false
+            } else {
+                appendRawPreRoll(buffer, maxSeconds: seconds)
+                shouldNotifyActivity = true
+            }
+        case .cueSuppressed(let notifyActivity):
+            rawPreRoll?.clear()
+            shouldNotifyActivity = notifyActivity
+        }
+        delivery.unlock()
+
+        if shouldNotifyActivity, let activityHandler {
+            if deliverActivitySynchronously {
+                activityHandler()
+            } else {
+                DispatchQueue.main.async(execute: activityHandler)
+            }
+        }
+
+        guard !updates.isEmpty else { return }
         let handler = levelHandler
         for update in updates {
             let level = update.level
@@ -200,6 +337,25 @@ final class SpeechAudioSink: @unchecked Sendable {
                 DispatchQueue.main.asyncAfter(deadline: .now() + update.delay) { handler(level) }
             }
         }
+    }
+
+    private enum StandbyBufferAction {
+        case off
+        case normal
+        case silentPreRoll(seconds: TimeInterval, notifyActivity: Bool)
+        case flushPreRollAndRecord
+        case draining(seconds: TimeInterval, hasVoice: Bool)
+        case recordAndNotify
+        case cueSuppressed(notifyActivity: Bool)
+    }
+
+    // Called with `delivery` held.
+    private func appendRawPreRoll(_ buffer: AVAudioPCMBuffer, maxSeconds: TimeInterval) {
+        if rawPreRoll == nil || rawPreRoll?.matches(format: buffer.format, seconds: maxSeconds) == false {
+            rawPreRoll?.clear()
+            rawPreRoll = RawPreRollRing(format: buffer.format, seconds: maxSeconds)
+        }
+        rawPreRoll?.append(buffer)
     }
 
     private static func windowFrames(for format: AVAudioFormat) -> Int {
@@ -224,16 +380,21 @@ final class SpeechAudioSink: @unchecked Sendable {
             // belong to the window before them.
             if frames - end < windowFrames / 5 { end = frames }
             var peakPower: Float = 0
+            let length = end - start
             for channel in 0..<count {
                 let samples = channels[channel]
                 var power: Float = 0
-                for i in start..<end {
-                    let sample = samples[i * stride]
-                    power += sample * sample
+                if stride == 1 {
+                    vDSP_svesq(samples.advanced(by: start), 1, &power, vDSP_Length(length))
+                } else {
+                    for i in start..<end {
+                        let sample = samples[i * stride]
+                        power += sample * sample
+                    }
                 }
                 peakPower = max(peakPower, power)
             }
-            levels.append(normalizedLevel(rms: (peakPower / Float(end - start)).squareRoot()))
+            levels.append(normalizedLevel(rms: (peakPower / Float(length)).squareRoot()))
             start = end
         }
         return levels
@@ -244,6 +405,109 @@ final class SpeechAudioSink: @unchecked Sendable {
     private static func normalizedLevel(rms: Float) -> Float {
         guard rms > 0 else { return 0 }
         return min(1, max(0, (20 * log10(rms) + 50) / 50))
+    }
+}
+
+/// Fixed-capacity raw PCM ring buffer holding the last ~0.5 s of unconverted audio in standby silence.
+/// Avoids running `AVAudioConverter` on silent buffers and zeroes its backing storage on clear.
+private struct RawPreRollRing {
+    let sampleRate: Double
+    let channelCount: Int
+    let seconds: TimeInterval
+    let capacity: Int
+    private var channels: [[Float]]
+    private var head = 0
+    private var count = 0
+
+    init?(format: AVAudioFormat, seconds: TimeInterval) {
+        guard format.sampleRate > 0, format.channelCount > 0, seconds > 0 else { return nil }
+        self.sampleRate = format.sampleRate
+        self.channelCount = Int(format.channelCount)
+        self.seconds = seconds
+        self.capacity = max(1, Int((format.sampleRate * seconds).rounded(.up)))
+        self.channels = Array(repeating: [Float](repeating: 0, count: capacity), count: channelCount)
+    }
+
+    func matches(format: AVAudioFormat, seconds: TimeInterval) -> Bool {
+        format.sampleRate == sampleRate && Int(format.channelCount) == channelCount && seconds == self.seconds
+    }
+
+    var containsNonZeroSamples: Bool {
+        channels.contains { $0.contains { $0 != 0 } }
+    }
+
+    mutating func append(_ buffer: AVAudioPCMBuffer) {
+        guard let data = buffer.floatChannelData else { return }
+        let frames = Int(buffer.frameLength)
+        guard frames > 0 else { return }
+        let stride = buffer.stride
+        let skip = max(0, frames - capacity)
+        let copyCount = frames - skip
+        let startHead = head
+
+        for ch in 0..<min(channelCount, Int(buffer.format.channelCount)) {
+            let src = data[ch]
+            var dstIndex = startHead
+            channels[ch].withUnsafeMutableBufferPointer { dst in
+                if stride == 1, let base = dst.baseAddress {
+                    let firstPart = min(copyCount, capacity - dstIndex)
+                    if firstPart > 0 {
+                        base.advanced(by: dstIndex).update(from: src.advanced(by: skip), count: firstPart)
+                    }
+                    let remainder = copyCount - firstPart
+                    if remainder > 0 {
+                        base.update(from: src.advanced(by: skip + firstPart), count: remainder)
+                    }
+                } else {
+                    for i in 0..<copyCount {
+                        dst[dstIndex] = src[(skip + i) * stride]
+                        dstIndex += 1
+                        if dstIndex == capacity { dstIndex = 0 }
+                    }
+                }
+            }
+        }
+
+        head = (startHead + copyCount) % capacity
+        count = min(capacity, count + copyCount)
+    }
+
+    /// Materializes stored pre-roll as a non-interleaved Float32 buffer and immediately zeroes the ring.
+    mutating func takeAsBuffer() -> AVAudioPCMBuffer? {
+        guard count > 0,
+              let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate,
+                                         channels: AVAudioChannelCount(channelCount), interleaved: false),
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)),
+              let dstChannels = buffer.floatChannelData else {
+            clear()
+            return nil
+        }
+        buffer.frameLength = AVAudioFrameCount(count)
+        let start = (head - count + capacity) % capacity
+        let firstPart = min(count, capacity - start)
+        let remainder = count - firstPart
+
+        for ch in 0..<channelCount {
+            channels[ch].withUnsafeBufferPointer { src in
+                let dst = dstChannels[ch]
+                if firstPart > 0, let base = src.baseAddress {
+                    dst.update(from: base.advanced(by: start), count: firstPart)
+                }
+                if remainder > 0, let base = src.baseAddress {
+                    dst.advanced(by: firstPart).update(from: base, count: remainder)
+                }
+            }
+        }
+        clear()
+        return buffer
+    }
+
+    mutating func clear() {
+        for ch in 0..<channelCount {
+            channels[ch].withUnsafeMutableBufferPointer { $0.update(repeating: 0) }
+        }
+        head = 0
+        count = 0
     }
 }
 
@@ -311,13 +575,25 @@ final class UtteranceRecorder: @unchecked Sendable {
     private var peekEnd: Int64?
     private var firstVoiceAfterPeek: Int64?
     private var _recording = 0
+    private var _conversionsPerformed = 0
 
     /// Identifies what is being recorded now; `erase` changes it.
     var recording: Int { lock.withLock { _recording } }
     var isErased: Bool { lock.withLock { ring.totalWritten == 0 } }
+    /// True when any sample slot in the 35 s ring is non-zero (used to verify zeroing).
+    var containsNonZeroSamples: Bool { lock.withLock { ring.containsNonZeroSamples } }
+    /// Number of buffers resampled through `AVAudioConverter` (stays zero during standby silence).
+    var conversionsPerformed: Int { lock.withLock { _conversionsPerformed } }
     /// Length of the current utterance so far.
     var utteranceSeconds: Double {
         lock.withLock { Double(ring.totalWritten - utteranceStart) / Double(Self.sampleRate) }
+    }
+    /// Seconds of audio recorded since the first voiced window in this utterance, or nil if none.
+    var secondsSinceFirstVoice: Double? {
+        lock.withLock {
+            guard let firstVoice else { return nil }
+            return max(0, Double(ring.totalWritten - firstVoice) / Double(Self.sampleRate))
+        }
     }
     /// Whether any voiced window was recorded in the current utterance.
     var hasDetectedVoice: Bool {
@@ -337,12 +613,26 @@ final class UtteranceRecorder: @unchecked Sendable {
         }
     }
 
+    /// Overwrites all buffered samples with zeros and resets utterance boundaries without changing `recording`,
+    /// so an open `SpeechAudioSink` continues writing future utterances on the same stream.
+    func clearSamples() {
+        lock.withLock {
+            ring.clear()
+            converter.reset()
+            utteranceStart = 0
+            firstVoice = nil
+            peekEnd = nil
+            firstVoiceAfterPeek = nil
+        }
+    }
+
     /// Appends a captured buffer. `voicedFrameOffsets`: frame offsets (in the buffer's own rate) of
     /// the windows that sounded like speech. `recording`: the one it belongs to (nil: the current one).
     func record(_ buffer: AVAudioPCMBuffer, voicedFrameOffsets: [Int], recording: Int? = nil) {
         lock.lock()
         defer { lock.unlock() }
         guard recording == nil || recording == _recording else { return }
+        _conversionsPerformed += 1
         guard let converted = converter.convert(buffer), let data = converted.floatChannelData else { return }
         let position = ring.totalWritten
         if let offset = voicedFrameOffsets.first {
@@ -356,21 +646,42 @@ final class UtteranceRecorder: @unchecked Sendable {
 
     /// The audio of the utterance that just ended (nil if it is longer than the model's window or its
     /// start is no longer held); the next utterance starts here.
-    func takeUtterance() -> [Float]? {
+    func takeUtterance(preRollSeconds: Double = UtteranceAudioWindow.preRollSeconds) -> [Float]? {
         lock.lock()
         defer { lock.unlock() }
-        let audio = utteranceSoFar()
+        let audio = utteranceSoFar(preRollSeconds: preRollSeconds)
         begin(at: ring.totalWritten, firstVoice: nil)
         return audio
     }
 
     /// The audio of the current utterance up to now, without ending it (nil as in `takeUtterance`).
-    func peekUtterance() -> [Float]? {
+    func peekUtterance(preRollSeconds: Double = UtteranceAudioWindow.preRollSeconds) -> [Float]? {
         lock.lock()
         defer { lock.unlock() }
         peekEnd = ring.totalWritten
         firstVoiceAfterPeek = nil
-        return utteranceSoFar()
+        return utteranceSoFar(preRollSeconds: preRollSeconds)
+    }
+
+    /// Extracts up to `maxSeconds` starting up to `preRollSeconds` before `firstVoice`, without changing
+    /// the utterance start (used for standby wake-phrase prefix checks).
+    func prefixSamples(preRollSeconds: Double, maxSeconds: Double) -> [Float]? {
+        lock.lock()
+        defer { lock.unlock() }
+        let end = ring.totalWritten
+        guard end > utteranceStart else { return nil }
+        let earliest = max(utteranceStart, ring.oldestAvailable)
+        let preRoll = Int64((preRollSeconds * Double(Self.sampleRate)).rounded())
+        let maxSamples = Int64((maxSeconds * Double(Self.sampleRate)).rounded(.down))
+        let start: Int64
+        if let firstVoice {
+            start = max(earliest, firstVoice - preRoll)
+        } else {
+            start = max(earliest, end - maxSamples)
+        }
+        let cappedEnd = min(end, start + maxSamples)
+        guard cappedEnd > start else { return nil }
+        return ring.samples(in: start..<cappedEnd)
     }
 
     /// The utterance was what `peekUtterance` last returned: the next one starts where that stopped, so a voice
@@ -382,10 +693,10 @@ final class UtteranceRecorder: @unchecked Sendable {
     }
 
     // Both: with `lock` held.
-    private func utteranceSoFar() -> [Float]? {
+    private func utteranceSoFar(preRollSeconds: Double = UtteranceAudioWindow.preRollSeconds) -> [Float]? {
         let selection = UtteranceAudioWindow.select(utteranceStart: utteranceStart, firstVoice: firstVoice,
                                                     end: ring.totalWritten, oldestAvailable: ring.oldestAvailable,
-                                                    sampleRate: Self.sampleRate)
+                                                    sampleRate: Self.sampleRate, preRollSeconds: preRollSeconds)
         guard case .samples(let range) = selection else { return nil }
         return ring.samples(in: range)
     }

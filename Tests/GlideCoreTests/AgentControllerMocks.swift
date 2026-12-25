@@ -166,6 +166,9 @@ final class MockPerception: Perceiving {
 
 @MainActor
 final class MockExecutor: ActionExecuting {
+    /// How often another AI took over the task.
+    private(set) var handedOverCount = 0
+    func modelHandedOver() { handedOverCount += 1 }
     weak var delegate: ActionExecutorDelegate?
     var isPaused = false
     /// Every action ever enqueued, in order.
@@ -175,6 +178,15 @@ final class MockExecutor: ActionExecuting {
     private(set) var cancelCount = 0
     private var queue: [Action] = []
     var isIdle: Bool { queue.isEmpty }
+    var isFrozen = false
+    var stepLog = ActionStepLog()
+    private(set) var freezeCount = 0
+    private(set) var unfreezeCount = 0
+    private(set) var resetStepLogCount = 0
+    /// When set, `freeze()` suspends on this gate until opened.
+    var freezeGate: AsyncGate?
+    /// Optional hook called when `freeze()` starts (e.g. to simulate dismissing an open confirmation).
+    var onFreezeStarted: (() -> Void)?
     var pendingFeedback: [String] = []
     /// What the executor reports as the app its last `open` brought forward.
     var openedAppPID: Int32?
@@ -193,6 +205,7 @@ final class MockExecutor: ActionExecuting {
     }
 
     func enqueue(_ action: Action) {
+        guard !isFrozen else { return }
         enqueued.append(action)
         if batchDrop.isDropping {
             batchDrop.drop(action)
@@ -238,8 +251,32 @@ final class MockExecutor: ActionExecuting {
         batchDrop = BatchDrop()
     }
 
+    func freeze() async {
+        freezeCount += 1
+        isFrozen = true
+        queue.removeAll()
+        onFreezeStarted?()
+        if let gate = freezeGate {
+            await gate.wait()
+        }
+    }
+
+    func unfreeze() {
+        unfreezeCount += 1
+        isFrozen = false
+    }
+
+    func resetStepLog() {
+        resetStepLogCount += 1
+        stepLog.reset()
+    }
+
     private(set) var taskEndedCount = 0
-    func taskEnded() { taskEndedCount += 1 }
+    func taskEnded() {
+        taskEndedCount += 1
+        isFrozen = false
+        stepLog.reset()
+    }
 
     func takeFeedback() -> [String] {
         if let note = batchDrop.takeNote() { pendingFeedback.append(note) }
@@ -281,18 +318,54 @@ final class MockUI: AgentUI {
     func agentError(_ text: String) { errors.append(text) }
     /// Called while a question is up.
     var onConfirm: (() -> Void)?
+    var onConfirmAsync: ((String) async -> Bool)?
     func agentConfirm(_ question: String) async -> Bool {
         questions.append(question)
         onConfirm?()
+        if let onConfirmAsync { return await onConfirmAsync(question) }
         return confirmAnswer
     }
     func agentMetrics(_ metrics: TurnMetrics) { self.metrics.append(metrics) }
     func agentTaskStarted(_ instruction: String) { tasks.append(instruction) }
     private(set) var notSent: [String] = []
     func agentInstructionNotSent(_ instruction: String) { notSent.append(instruction) }
+    private(set) var missingPermissions: [(requirement: PermissionRequirement, instruction: String?)] = []
+    func agentMissingPermission(_ requirement: PermissionRequirement, instruction: String?) {
+        missingPermissions.append((requirement, instruction))
+    }
     /// `unsent` of every `agentConnectionChanged`.
     private(set) var connectionChanges: [String?] = []
     func agentConnectionChanged(unsent: String?) { connectionChanges.append(unsent) }
+
+    private(set) var handoverOffers: [HandoverOffer] = []
+    private(set) var handoverReadinessUpdates: [HandoverReadinessState] = []
+    private(set) var handoverNotices: [HandoverNotice] = []
+    private(set) var handoverSubstitutions: [HandoverSubstitution?] = []
+    private(set) var dismissedConfirmations = 0
+    var handoverChoice: HandoverChoice = .stop
+    var onAskHandover: ((HandoverOffer) async -> HandoverChoice)?
+
+    func agentAskHandover(_ offer: HandoverOffer) async -> HandoverChoice {
+        handoverOffers.append(offer)
+        if let onAskHandover { return await onAskHandover(offer) }
+        return handoverChoice
+    }
+
+    func agentHandoverReadinessChanged(_ state: HandoverReadinessState) {
+        handoverReadinessUpdates.append(state)
+    }
+
+    func agentHandoverStatus(_ notice: HandoverNotice) {
+        handoverNotices.append(notice)
+    }
+
+    func agentHandoverSubstitutionChanged(_ substitution: HandoverSubstitution?) {
+        handoverSubstitutions.append(substitution)
+    }
+
+    func agentDismissConfirmation() {
+        dismissedConfirmations += 1
+    }
 }
 
 /// Holds whoever waits until a test opens it.

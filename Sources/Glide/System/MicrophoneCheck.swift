@@ -10,8 +10,12 @@ final class MicrophoneCheck: ObservableObject {
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var level: Float = 0
     @Published private(set) var message = ""
+    /// Called before acquiring audio hardware so the microphone arbiter preempts standby.
+    /// Returns a release closure invoked once capture ends (or nil when no arbiter is attached).
+    var onClaimMicrophone: (@MainActor () -> (@MainActor () -> Void))?
     private var engine: AVAudioEngine?
     private var recorder: UtteranceRecorder?
+    private var releaseMicrophone: (@MainActor () -> Void)?
     private var work: Task<Void, Never>?
     private var generation = 0
     private var peak: Float = 0
@@ -21,15 +25,21 @@ final class MicrophoneCheck: ObservableObject {
         cancel()
         let token = generation
         phase = .starting
+        releaseMicrophone = onClaimMicrophone?()
         work = Task {
             let status = await SystemAuthorization.requestMicrophone()
-            guard token == generation, !model.capturing else { return }
+            guard token == generation, !model.capturing else {
+                if token == generation { releaseClaim() }
+                return
+            }
             guard status == .authorized else {
+                releaseClaim()
                 message = L10n.tr("mic_check.denied")
                 phase = .idle
                 return
             }
             do {
+                HeldMicrophone.queue.sync {} // Wait for any closing standby/PTT hardware before opening.
                 let audio = UtteranceRecorder()
                 let sink = SpeechAudioSink(recorder: audio, levelHandler: Self.meter(self, token: token))
                 let input = try SpeechListener.openInput(uid: settings.voiceInputDeviceUID, sink: sink)
@@ -98,9 +108,16 @@ final class MicrophoneCheck: ObservableObject {
         if let engine { SpeechListener.closeInput(engine) }
         engine = nil
         recorder = nil
+        releaseClaim()
         message = ""
         level = 0
         peak = 0
         phase = .idle
+    }
+
+    private func releaseClaim() {
+        let release = releaseMicrophone
+        releaseMicrophone = nil
+        release?()
     }
 }

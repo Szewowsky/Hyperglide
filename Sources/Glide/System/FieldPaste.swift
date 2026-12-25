@@ -505,6 +505,19 @@ enum FieldPaste {
         return try T3AttachmentScan.checked(status, value)
     }
 
+    /// Checks whether `field` names itself a terminal (e.g. an xterm inside a code editor or browser).
+    /// Avoids AX DOM reads when the field's labels already identify a terminal.
+    static func isTerminalField(for field: ActuationAX.FocusedField) async -> Bool? {
+        if T3PromptFieldClassifier.isTerminal(T3FocusedFieldMetadata(description: field.labels.joined(separator: " "))) {
+            return true
+        }
+        guard let element = field.element else { return false }
+        let labels = field.labels
+        return await Task.detached(priority: .userInitiated) {
+            isTerminalField(labels: labels) { try domAttribute($0, of: element) }
+        }.value
+    }
+
     /// By the names of the field and of its web element. `read` gives nil for an attribute the element doesn't have. Nil
     /// when one of them couldn't be read or came as something else than names.
     nonisolated static func isTerminalField(labels: [String], read: (_ attribute: String) throws -> CFTypeRef?) -> Bool? {

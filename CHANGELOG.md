@@ -6,6 +6,37 @@ All notable changes to Hyperglide, and to Glide before the fork took its own nam
 
 This version is being delivered as a series of Preview builds for testing.
 
+### Preview 10 - 2026-12-25 (build 39)
+
+#### Added
+
+- **Another AI can finish when your plan runs out:** Claude and Codex plans have usage limits. When one runs out in the middle of a task, Hyperglide asks whether another AI you have connected should finish it. The card names that AI and its model, says when your plan is back and what the other AI gets: your instructions from this task, the list of completed steps and the screen. **Finish this task** covers this task, **Use Codex until 2:00 PM** also the next ones until the limit resets, and **Stop** ends the task.
+- **You choose who takes over:** **Settings → AI → When a limit runs out** has **Ask me** (the default), **Take over automatically** and **Stop the task**, and a choice of the AI, with its model, that takes over from Claude and from Codex. The model in the bar stays as it is. Until you choose someone, the task stops at the limit as before, now with a **Choose who takes over** button.
+- **Back to your model by itself:** Your choice of model stays. The bar says who is standing in and until when, and after the reset new tasks go to your model again.
+- **Nothing goes on by accident:** Return never approves the card about a limit, your voice can only say no, and without an answer the task stops after 60 seconds. If Hyperglide can't tell whether the last step went through, such as sending a message, it stops and asks you to check instead of handing the task over. If the address, key or account of the other AI changes while Hyperglide runs, it asks again.
+- **Standby, “Hey Hyperglide, open Notes”:** Give a command without a shortcut. Turn standby on by voice (**Turn on standby**), in the orb's menu, in the menu-bar menu or in **Settings → Voice**. It is off by default and lasts until you turn it off or quit. The first time, a card says what it means, and the microphone opens only after you click **Turn on**. From then on the microphone stays open, and the orb says **On standby**. After the phrase alone you hear a short sound and have 8 seconds for the command.
+- **What standby hears:** Only the Parakeet model on this Mac listens for the phrase, whichever model you use for dictation. Sentences without the phrase are discarded at once: they are not saved, logged or sent anywhere. Standby pauses while your Mac is locked, its screen is off, or Hyperglide speaks.
+- **Standby can only say no:** To an open question, “Hey Hyperglide, no”, “cancel” or “stop” declines. Anything else, also “yes”, leaves the question open and says **Approve with a click**.
+
+#### Changed
+
+- **Dangerous commands in parts:** Hyperglide now remembers what the AI has typed on a line, in every app. A command such as `rm -rf` that comes in parts, from the clipboard or after a correction is recognized as a whole: Hyperglide asks before the line becomes dangerous, and again before Return if the line has changed since. Before, outside a terminal each part was judged on its own.
+- **More dangerous commands are recognized:** `rm` with its options anywhere in the command, commands inside `sh -c` and `bash -c`, a download that is run right away, `find` with `-delete` or `-exec rm`, and `osascript` that runs shell commands.
+- **Terminals inside other apps:** When an app such as a code editor reports that a field is a terminal, every Return and paste there asks, as in Terminal.
+- **A few more questions:** When the AI writes text that mentions commands such as `rm` or `sudo`, expect a question more often. In our 25 ordinary tasks there were 19 questions instead of 13.
+
+#### Fixed
+
+- **Dangerous commands in Notes and other windows that can't be read whole:** Hyperglide stopped there with **Stopped before acting: could not verify target details** instead of asking whether to type a command such as `rm -rf`. Now it asks, and the question says that only the field was checked. Your yes covers only that command, in that app, window and field. Where Return may send something (a web page, an app built like one, such as VS Code or Claude, a one-line field or a messaging app), it still stops before the Return, or before typing when the command comes with one.
+
+#### Known limits
+
+- **Real plan limits:** Taking over a task has been tested only with a simulated Claude and Codex, not with a real limit.
+- **Standby doesn't know your voice:** Anyone it can hear can give a command, also a voice from speakers. The phrase was tested on computer-made recordings (19 of 20 in Polish, 20 of 20 in English) and only briefly with one person's voice.
+- **A new conversation:** The AI that takes over gets your instructions and the completed steps, not the earlier conversation.
+- **macOS 27.3:** Not tested yet when you let Hyperglide control only chosen apps.
+- **Recordings:** Hyperglide can only ask macOS to hide its windows. Check your recorder's preview before you record or stream.
+
 ### Preview 9 - 2026-12-24 (build 37)
 
 If you finished or skipped setup before, it won't open again after this update.

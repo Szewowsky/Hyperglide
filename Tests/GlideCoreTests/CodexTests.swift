@@ -461,6 +461,60 @@ final class CodexProtocolTests: XCTestCase {
         let end = try await queue.next(timeout: .seconds(1))
         XCTAssertNil(end)
     }
+
+    func testRateLimitsReadDateSelectionAndBounds() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let in2h = now.addingTimeInterval(7200)
+        let in5d = now.addingTimeInterval(5 * 86_400)
+        let past = now.addingTimeInterval(-60)
+        let tooFar = now.addingTimeInterval(9 * 86_400)
+
+        func read(_ object: [String: Any]) -> Date? {
+            CodexAppServer.planLimitResetDate(inRateLimitsRead: object, now: now)
+        }
+
+        // Only primary exhausted.
+        XCTAssertEqual(read(["rateLimits": [
+            "primary": ["usedPercent": 100, "resetsAt": in2h.timeIntervalSince1970],
+            "secondary": ["usedPercent": 50, "resetsAt": in5d.timeIntervalSince1970],
+        ]]), in2h)
+
+        // Only secondary exhausted.
+        XCTAssertEqual(read(["rateLimits": [
+            "primary": ["usedPercent": 99.9, "resetsAt": in2h.timeIntervalSince1970],
+            "secondary": ["usedPercent": 100.0, "resetsAt": in5d.timeIntervalSince1970],
+        ]]), in5d)
+
+        // Both exhausted -> later date wins.
+        XCTAssertEqual(read(["rateLimits": [
+            "primary": ["usedPercent": 100, "resetsAt": in2h.timeIntervalSince1970],
+            "secondary": ["usedPercent": 100, "resetsAt": in5d.timeIntervalSince1970],
+        ]]), in5d)
+
+        // Exhausted window without a trusted date must not borrow the non-exhausted window's date.
+        XCTAssertNil(read(["rateLimits": [
+            "primary": ["usedPercent": 100, "resetsAt": past.timeIntervalSince1970],
+            "secondary": ["usedPercent": 40, "resetsAt": in5d.timeIntervalSince1970],
+        ]]))
+
+        // Both exhausted, one without a reliable date: the other must not promise an earlier return.
+        XCTAssertNil(read(["rateLimits": [
+            "primary": ["usedPercent": 100, "resetsAt": in2h.timeIntervalSince1970],
+            "secondary": ["usedPercent": 100],
+        ]]))
+
+        // Out-of-bounds dates rejected.
+        XCTAssertNil(read(["rateLimits": ["primary": ["usedPercent": 100, "resetsAt": tooFar.timeIntervalSince1970]]]))
+        XCTAssertNil(read(["rateLimits": ["primary": ["usedPercent": 100, "resetsAt": past.timeIntervalSince1970]]]))
+
+        // Alternate shapes and malformed values.
+        XCTAssertEqual(read(["rate_limits": ["primary": ["used_percent": 100, "resets_at": in2h.timeIntervalSince1970]]]), in2h)
+        XCTAssertEqual(read(["primary": ["usedPercent": 100, "resetsAt": in2h.timeIntervalSince1970]]), in2h)
+        XCTAssertEqual(read(["rateLimitsByLimitId": ["codex": ["secondary": ["usedPercent": 100, "resetsAt": in5d.timeIntervalSince1970]]]]), in5d)
+        XCTAssertNil(read(["rateLimits": NSNull()]))
+        XCTAssertNil(read(["rateLimits": ["primary": ["usedPercent": true, "resetsAt": in2h.timeIntervalSince1970]]]))
+        XCTAssertNil(read([:]))
+    }
 }
 
 // MARK: - Turns
@@ -738,6 +792,150 @@ final class CodexTransportTests: XCTestCase {
         XCTAssertTrue(events.contains(.finished))
         XCTAssertEqual(server.params(of: "thread/start")?["baseInstructions"] as? String, "S")
     }
+
+    func testUsageLimitSignalsImmediatelyBeforeReadingRateLimitsOnSameConnection() async {
+        XCTAssertEqual(CodexTransport.rateLimitsReadLimit, .seconds(5))
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let reset = now.addingTimeInterval(3600)
+        let tracker = CodexAccountTracker()
+        let server = FakeCodexServer(turnScript: [
+            FakeCodexServer.completed(status: "failed", error: ["message": "Limit reached.", "codexErrorInfo": "usageLimitExceeded"]),
+        ])
+        server.results[CodexAppServer.rateLimitsReadMethod] = [
+            "rateLimits": [
+                "primary": ["usedPercent": 100, "resetsAt": reset.timeIntervalSince1970],
+                "secondary": ["usedPercent": 20, "resetsAt": now.addingTimeInterval(5 * 86_400).timeIntervalSince1970],
+            ],
+        ]
+        var rateLimitsSeenAtSignal = false
+        var events: [HTTPStreamEvent] = []
+        do {
+            try await CodexTransport.runTurn(request(), launcher: FakeCodexLauncher(server: server),
+                                             tracker: tracker, rateLimitsLimit: .seconds(2), now: { now }) { event in
+                if event == .planLimitDetected {
+                    rateLimitsSeenAtSignal = server.sentMethods.contains(CodexAppServer.rateLimitsReadMethod)
+                }
+                events.append(event)
+            }
+            XCTFail("expected usageLimit")
+        } catch let failure as CodexFailure {
+            XCTAssertEqual(failure, .usageLimit("Limit reached."))
+        } catch {
+            XCTFail("unexpected \(error)")
+        }
+        XCTAssertFalse(rateLimitsSeenAtSignal, "planLimitDetected fires before account/rateLimits/read is sent")
+        XCTAssertEqual(events, [.planLimitDetected, .planLimitReset(reset)])
+        XCTAssertEqual(server.sentMethods.filter { $0 == CodexAppServer.rateLimitsReadMethod }.count, 1)
+        XCTAssertTrue(server.isClosed)
+    }
+
+    func testUsageLimitMissingMethodAndHungReadYieldNilResetWithoutUpdateRequired() async {
+        for (code, message) in [(-32601, "method not found"),
+                                (-32600, "unknown variant `account/rateLimits/read`")] {
+            let tracker = CodexAccountTracker()
+            let server = FakeCodexServer(turnScript: [
+                FakeCodexServer.completed(status: "failed", error: ["message": "Limit reached.", "codexErrorInfo": "usageLimitExceeded"]),
+            ])
+            server.errors[CodexAppServer.rateLimitsReadMethod] = message
+            server.errorCodes[CodexAppServer.rateLimitsReadMethod] = code
+            var events: [HTTPStreamEvent] = []
+            do {
+                try await CodexTransport.runTurn(request(), launcher: FakeCodexLauncher(server: server),
+                                                 tracker: tracker, rateLimitsLimit: .seconds(1)) { events.append($0) }
+                XCTFail("expected usageLimit")
+            } catch let failure as CodexFailure {
+                XCTAssertEqual(failure, .usageLimit("Limit reached."))
+            } catch {
+                XCTFail("unexpected \(error)")
+            }
+            XCTAssertEqual(events, [.planLimitDetected, .planLimitReset(nil)])
+            XCTAssertEqual(tracker.snapshot.status, .chatGPT, "missing optional method must not mark CLI outdated")
+            XCTAssertTrue(server.isClosed)
+        }
+
+        // Hung account/rateLimits/read stops at rateLimitsLimit and yields nil.
+        let hung = FakeCodexServer(turnScript: [
+            FakeCodexServer.completed(status: "failed", error: ["message": "Limit reached.", "codexErrorInfo": "usageLimitExceeded"]),
+        ])
+        hung.silentMethods.insert(CodexAppServer.rateLimitsReadMethod)
+        var events: [HTTPStreamEvent] = []
+        let started = ContinuousClock.now
+        do {
+            // The turn's own limits are far away, so only the limit of this read can end it.
+            try await CodexTransport.runTurn(request(idle: .seconds(60), total: .seconds(120)),
+                                             launcher: FakeCodexLauncher(server: hung),
+                                             tracker: CodexAccountTracker(), rateLimitsLimit: .milliseconds(80)) {
+                events.append($0)
+            }
+            XCTFail("expected usageLimit")
+        } catch let failure as CodexFailure {
+            XCTAssertEqual(failure, .usageLimit("Limit reached."))
+        } catch {
+            XCTFail("unexpected \(error)")
+        }
+        XCTAssertLessThan(started.duration(to: .now), .seconds(30), "ended by the read's own limit")
+        XCTAssertEqual(events, [.planLimitDetected, .planLimitReset(nil)])
+        XCTAssertTrue(hung.isClosed)
+
+        // An analysis that nothing takes over fails at once, without the read.
+        let plain = FakeCodexServer(turnScript: [
+            FakeCodexServer.completed(status: "failed", error: ["message": "Limit reached.", "codexErrorInfo": "usageLimitExceeded"]),
+        ])
+        plain.silentMethods.insert(CodexAppServer.rateLimitsReadMethod)
+        events = []
+        do {
+            try await CodexTransport.runTurn(request(), launcher: FakeCodexLauncher(server: plain),
+                                             tracker: CodexAccountTracker(), readsPlanLimitReset: false) { events.append($0) }
+            XCTFail("expected usageLimit")
+        } catch let failure as CodexFailure {
+            XCTAssertEqual(failure, .usageLimit("Limit reached."))
+        } catch {
+            XCTFail("unexpected \(error)")
+        }
+        XCTAssertEqual(events, [])
+        XCTAssertTrue(plain.isClosed)
+    }
+
+    func testAccountChangeDuringRateLimitsReadBecomesAccountError() async {
+        // 1. Server sends account/updated before answering account/rateLimits/read.
+        let tracker = CodexAccountTracker()
+        let server = FakeCodexServer(turnScript: [
+            FakeCodexServer.completed(status: "failed", error: ["message": "Limit reached.", "codexErrorInfo": "usageLimitExceeded"]),
+        ])
+        server.stepsBefore[CodexAppServer.rateLimitsReadMethod] = [.notify(CodexAppServer.accountUpdatedMethod, [:])]
+        var events: [HTTPStreamEvent] = []
+        do {
+            try await CodexTransport.runTurn(request(), launcher: FakeCodexLauncher(server: server),
+                                             tracker: tracker, rateLimitsLimit: .seconds(1)) { events.append($0) }
+            XCTFail("expected accountChangedDuringTurn")
+        } catch let failure as CodexFailure {
+            XCTAssertEqual(failure, .accountChangedDuringTurn)
+        } catch {
+            XCTFail("unexpected \(error)")
+        }
+        XCTAssertEqual(events, [.planLimitDetected], "no planLimitReset emitted after account change")
+        XCTAssertEqual(tracker.snapshot.continuity, .changed)
+        XCTAssertTrue(server.isClosed)
+
+        // 2. Concurrent account revision change noticed when account/rateLimits/read runs.
+        let concurrentTracker = CodexAccountTracker()
+        let server2 = FakeCodexServer(turnScript: [
+            FakeCodexServer.completed(status: "failed", error: ["message": "Limit reached.", "codexErrorInfo": "usageLimitExceeded"]),
+        ])
+        server2.onMethod[CodexAppServer.rateLimitsReadMethod] = { concurrentTracker.endAccount() }
+        events = []
+        do {
+            try await CodexTransport.runTurn(request(), launcher: FakeCodexLauncher(server: server2),
+                                             tracker: concurrentTracker, rateLimitsLimit: .seconds(1)) { events.append($0) }
+            XCTFail("expected accountChangedDuringTurn")
+        } catch let failure as CodexFailure {
+            XCTAssertEqual(failure, .accountChangedDuringTurn)
+        } catch {
+            XCTFail("unexpected \(error)")
+        }
+        XCTAssertEqual(events, [.planLimitDetected])
+        XCTAssertTrue(server2.isClosed)
+    }
 }
 
 /// Polls `condition` (off the main actor).
@@ -872,6 +1070,81 @@ final class CodexSessionTests: XCTestCase {
             XCTAssertTrue(error.message.contains("Codex CLI"))
         }
     }
+
+    func testUsageLimitDeliversPlanLimitDetectedAndTypedTurnResult() async throws {
+        let reset = Date(timeIntervalSince1970: (Date().timeIntervalSince1970 + 3600).rounded())
+        let server = FakeCodexServer(turnScript: [
+            FakeCodexServer.completed(status: "failed", error: ["message": "Quota hit.", "codexErrorInfo": "usageLimitExceeded"]),
+        ])
+        server.results[CodexAppServer.rateLimitsReadMethod] = [
+            "rateLimits": ["primary": ["usedPercent": 100, "resetsAt": reset.timeIntervalSince1970]],
+        ]
+        let factory = SingleServerCodexLauncher(server: server)
+        CodexTransport.setLauncherForTesting(factory)
+        events = []
+        let config = ModelPreset.codex.makeConfig(systemPrompt: "S")
+        let session = HTTPModelSession(configProvider: { config }, effortStore: .inMemoryOnly)
+        session.eventHandler = { [unowned self] in self.events.append($0) }
+        self.session = session
+
+        try session.send(text: "go", imageJPEG: nil, priority: nil)
+        await waitUntil("result") { !self.results.isEmpty }
+        let detectedIndex = try XCTUnwrap(events.firstIndex { if case .planLimitDetected = $0 { return true } else { return false } })
+        let resultIndex = try XCTUnwrap(events.firstIndex { if case .result = $0 { return true } else { return false } })
+        XCTAssertLessThan(detectedIndex, resultIndex, "planLimitDetected arrives before result")
+        XCTAssertEqual(results.first?.errorKind, .planLimit(resetsAt: reset))
+        XCTAssertEqual(results.first?.terminalReason, TurnResult.modelAPIErrorReason)
+        XCTAssertEqual(results.first?.text, CodexFailure.usageLimit("Quota hit.").errorDescription,
+                       "existing error message must not change")
+    }
+
+    func testOtherCodexFailuresAreNotPlanLimits() async throws {
+        let failures: [[String: Any]] = [
+            ["message": "401", "codexErrorInfo": "unauthorized"],
+            ["message": "boom", "codexErrorInfo": ["httpConnectionFailed": ["httpStatusCode": 502]]],
+            ["message": "Usage limit words in a plain failure"],
+            ["message": "too long", "codexErrorInfo": "contextWindowExceeded"],
+        ]
+        for failure in failures {
+            let server = FakeCodexServer(turnScript: [FakeCodexServer.completed(status: "failed", error: failure)])
+            CodexTransport.setLauncherForTesting(SingleServerCodexLauncher(server: server))
+            events = []
+            let config = ModelPreset.codex.makeConfig(systemPrompt: "S")
+            let session = HTTPModelSession(configProvider: { config }, effortStore: .inMemoryOnly)
+            session.eventHandler = { [unowned self] in self.events.append($0) }
+            self.session = session
+
+            try session.send(text: "go", imageJPEG: nil, priority: nil)
+            await waitUntil("result") { !self.results.isEmpty }
+            XCTAssertEqual(results.first?.isError, true, "\(failure)")
+            XCTAssertNil(results.first?.errorKind, "\(failure)")
+            XCTAssertFalse(events.contains { if case .planLimitDetected = $0 { true } else { false } }, "\(failure)")
+        }
+    }
+
+    func testAccountChangeDuringRateLimitsReadProducesConnectionLostNotPlanLimit() async throws {
+        let server = FakeCodexServer(turnScript: [
+            FakeCodexServer.completed(status: "failed", error: ["message": "Quota hit.", "codexErrorInfo": "usageLimitExceeded"]),
+        ])
+        server.stepsBefore[CodexAppServer.rateLimitsReadMethod] = [.notify(CodexAppServer.accountUpdatedMethod, [:])]
+        let factory = SingleServerCodexLauncher(server: server)
+        CodexTransport.setLauncherForTesting(factory)
+        events = []
+        let config = ModelPreset.codex.makeConfig(systemPrompt: "S")
+        let session = HTTPModelSession(configProvider: { config }, effortStore: .inMemoryOnly)
+        session.eventHandler = { [unowned self] in self.events.append($0) }
+        self.session = session
+
+        try session.send(text: "go", imageJPEG: nil, priority: nil)
+        await waitUntil("result") { !self.results.isEmpty }
+        XCTAssertEqual(results.first?.terminalReason, TurnResult.connectionLostReason)
+        XCTAssertNil(results.first?.errorKind, "account change must not be reported as a plan limit")
+    }
+}
+
+private struct SingleServerCodexLauncher: CodexLauncher {
+    let server: FakeCodexServer
+    func launch() throws -> CodexChannel { server }
 }
 
 // MARK: - Clip analysis

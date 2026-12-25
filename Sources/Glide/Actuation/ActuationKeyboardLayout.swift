@@ -21,8 +21,10 @@ final class ActuationKeyboardLayout {
     ]
     private static let commandState = UInt32((cmdKey >> 8) & 0xFF)
     private static let shiftState = UInt32((shiftKey >> 8) & 0xFF)
+    private static let optionState = UInt32((optionKey >> 8) & 0xFF)
 
     private var layoutID: String?
+    private var layoutData: Data?
     /// Character produced with no modifiers → key code.
     private var plain: [String: CGKeyCode] = [:]
     /// Character produced while ⌘ is held (layouts like "Dvorak – QWERTY ⌘" or Cyrillic
@@ -71,10 +73,34 @@ final class ActuationKeyboardLayout {
         return KeyCodes.keyCode(for: key).map { (CGKeyCode($0), false) }
     }
 
+    /// The printable character `combo` produces on the current keyboard layout (including Shift and Option),
+    /// or `nil` when it does not type a known single character (e.g. dead key or unmapped key).
+    func character(for combo: KeyCombo) -> String? {
+        guard combo.typesCharacter else { return nil }
+        if combo.key == "space" {
+            return combo.modifiers.contains(.option) ? "\u{00A0}" : " "
+        }
+        refreshIfNeeded()
+        guard let resolved = keyCode(for: combo) else { return KeyCodes.usCharacter(for: combo) }
+        guard let layoutData, !layoutData.isEmpty else { return KeyCodes.usCharacter(for: combo) }
+        var modifiers = combo.modifiers
+        if resolved.addShift, !modifiers.contains(.shift) { modifiers.append(.shift) }
+        var state: UInt32 = 0
+        if modifiers.contains(.shift) { state |= Self.shiftState }
+        if modifiers.contains(.option) { state |= Self.optionState }
+        let keyboardType = UInt32(LMGetKbdType())
+        return layoutData.withUnsafeBytes { rawBuffer -> String? in
+            guard let base = rawBuffer.baseAddress else { return nil }
+            let layout = base.assumingMemoryBound(to: UCKeyboardLayout.self)
+            return Self.translate(layout, resolved.code, modifierState: state, keyboardType: keyboardType)
+        }
+    }
+
     // MARK: - Building
 
     private func reset() {
         layoutID = nil
+        layoutData = nil
         plain = [:]
         command = [:]
         shifted = [:]
@@ -85,7 +111,9 @@ final class ActuationKeyboardLayout {
         var plain: [String: CGKeyCode] = [:]
         var command: [String: CGKeyCode] = [:]
         var shifted: [String: CGKeyCode] = [:]
+        var capturedData: Data?
         defer {
+            self.layoutData = capturedData
             self.plain = plain
             self.command = command
             self.shifted = shifted
@@ -93,6 +121,8 @@ final class ActuationKeyboardLayout {
         guard let raw = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return }
         let data = Unmanaged<CFData>.fromOpaque(raw).takeUnretainedValue()
         guard let bytes = CFDataGetBytePtr(data) else { return }
+        let length = CFDataGetLength(data)
+        if length > 0 { capturedData = Data(bytes: bytes, count: length) }
         let keyboardType = UInt32(LMGetKbdType())
 
         withExtendedLifetime(source) {

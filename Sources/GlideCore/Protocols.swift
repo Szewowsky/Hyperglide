@@ -189,20 +189,47 @@ public protocol ActionExecuting: AnyObject {
     func takeFeedback() -> [String]
     /// The task is over: nothing it noted about the focus applies to the next one.
     func taskEnded()
+    /// The task paused at the step limit: focus notes and step log reset, while remembered typed lines
+    /// stay as uncertain because "keep going" continues the same work.
+    func taskPausedAtStepLimit()
     /// The pid of the app the batch's last `open` brought (or was bringing) to the front, until
     /// `takeFeedback` or `cancelAll`; nil when no `open` ran or it opened nothing with a pid.
     var openedAppPID: Int32? { get }
     /// Nothing is queued or running: everything enqueued so far has taken effect. A reply is only shown while
     /// it is being written when this is true, so it never gets ahead of the commands before it.
     var isIdle: Bool { get }
+    /// True after `freeze()` has been called and until `unfreeze()` (or `taskEnded()`).
+    /// While frozen, newly enqueued actions are ignored and never start.
+    var isFrozen: Bool { get }
+    /// Freezes the executor for a model handoff: dismisses any open confirmation (marking its step
+    /// `.notExecuted`), drops all waiting queued actions, lets an already-started action finish normally
+    /// up to a shared 15 s deadline (marking it `.unknown` on timeout), and keeps new actions blocked
+    /// until `unfreeze()`.
+    func freeze() async
+    /// Allows new actions to be enqueued and run again (for a successor model after handoff).
+    func unfreeze()
+    /// Privacy-sanitized log of steps recorded during the current task (at most 40 entries, preserving
+    /// any unknown send/publish/pay/delete outcome). Reset on new task, preserved across `freeze()`.
+    var stepLog: ActionStepLog { get }
+    /// Explicitly resets the task's step log for a new task.
+    func resetStepLog()
+    /// Another AI goes on with this task: nothing the user approved for the first one counts for it. No default: an executor that
+    /// forgot this would let the next AI act on an old yes.
+    func modelHandedOver()
 }
 
 extension ActionExecuting {
     public func enqueueInstant(_ action: Action) { enqueue(action) }
     public func taskEnded() {}
+    public func taskPausedAtStepLimit() { taskEnded() }
     public var openedAppPID: Int32? { nil }
     /// Unknown: replies wait for their turn in the queue.
     public var isIdle: Bool { false }
+    public var isFrozen: Bool { false }
+    public func freeze() async { cancelAll() }
+    public func unfreeze() {}
+    public var stepLog: ActionStepLog { ActionStepLog() }
+    public func resetStepLog() {}
 }
 
 /// A macOS privacy permission needed to continue a task or command.
@@ -230,6 +257,10 @@ public protocol ActionExecutorDelegate: AnyObject {
     /// Control was refused because macOS permission is missing or denied for a specific app.
     /// The task must stop immediately without retrying via another method.
     func executorDidRequirePermission(_ requirement: PermissionRequirement)
+    /// Called by `freeze()` before dismissing an open confirmation prompt so the UI hides it immediately.
+    func executorDidDismissConfirmation()
+    /// Called whenever a step reaches its final outcome (succeeded, failed, unknown, or not executed).
+    func executorDidRecordStep(_ record: ActionStepRecord)
 }
 
 extension ActionExecutorDelegate {
@@ -247,6 +278,8 @@ extension ActionExecutorDelegate {
     }
 
     public func executorDidRequirePermission(_ requirement: PermissionRequirement) {}
+    public func executorDidDismissConfirmation() {}
+    public func executorDidRecordStep(_ record: ActionStepRecord) {}
 }
 
 /// The user-facing surface the agent loop reports to (the command panel).
@@ -282,6 +315,17 @@ public protocol AgentUI: AnyObject {
     /// A task stopped because a required macOS permission is missing or macOS denied control of a specific app.
     /// `instruction` is kept in the bar field and never resumed automatically.
     func agentMissingPermission(_ requirement: PermissionRequirement, instruction: String?)
+    /// Asks the user whether to hand off the task to a configured successor after a plan limit.
+    /// Default implementation returns `.stop` so nothing is sent without an explicit UI card.
+    func agentAskHandover(_ offer: HandoverOffer) async -> HandoverChoice
+    /// Live readiness update for the successor while the handover card is open.
+    func agentHandoverReadinessChanged(_ state: HandoverReadinessState)
+    /// Typed handover lifecycle notice (finishing step, taking over, choose on card, failure reasons).
+    func agentHandoverStatus(_ notice: HandoverNotice)
+    /// Reports who is currently substituting for a limited provider (and until when), or nil when none.
+    func agentHandoverSubstitutionChanged(_ substitution: HandoverSubstitution?)
+    /// Hides an open action confirmation card immediately when `freeze()` dismisses it before handover.
+    func agentDismissConfirmation()
 }
 
 extension AgentUI {
@@ -298,6 +342,11 @@ extension AgentUI {
     public func agentInstructionNotSent(_ instruction: String) {}
     public func agentConnectionChanged(unsent: String?) {}
     public func agentMissingPermission(_ requirement: PermissionRequirement, instruction: String?) {}
+    public func agentAskHandover(_ offer: HandoverOffer) async -> HandoverChoice { .stop }
+    public func agentHandoverReadinessChanged(_ state: HandoverReadinessState) {}
+    public func agentHandoverStatus(_ notice: HandoverNotice) {}
+    public func agentHandoverSubstitutionChanged(_ substitution: HandoverSubstitution?) {}
+    public func agentDismissConfirmation() {}
 }
 
 /// The model backend: a long-lived `claude -p --input-format stream-json` process.

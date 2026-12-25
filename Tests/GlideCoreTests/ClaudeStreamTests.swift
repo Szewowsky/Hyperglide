@@ -88,6 +88,68 @@ final class ClaudeStreamDecoderTests: XCTestCase {
         XCTAssertEqual(ClaudeStreamDecoder.decode(line: #"{"type":"rate_limit_event"}"#), .other(type: "rate_limit_event"))
         XCTAssertEqual(ClaudeStreamDecoder.decode(line: #"{"type":"system","subtype":"status"}"#), .other(type: "system/status"))
     }
+
+    func testRateLimitEventAndResultErrorMetadata() {
+        let ts = 1_800_003_600
+        let rejected = #"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":\#(ts),"rateLimitType":"five_hour"}}"#
+        XCTAssertEqual(ClaudeStreamDecoder.decode(line: rejected),
+                       .rateLimit(ClaudeRateLimitInfo(status: "rejected",
+                                                      resetsAt: Date(timeIntervalSince1970: TimeInterval(ts)),
+                                                      rateLimitType: "five_hour")))
+
+        let snakeCase = #"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","resets_at":\#(ts),"rate_limit_type":"seven_day"}}"#
+        XCTAssertEqual(ClaudeStreamDecoder.decode(line: snakeCase),
+                       .rateLimit(ClaudeRateLimitInfo(status: "allowed_warning",
+                                                      resetsAt: Date(timeIntervalSince1970: TimeInterval(ts)),
+                                                      rateLimitType: "seven_day")))
+
+        // Malformed payloads degrade safely to `.other` or nil reset date.
+        XCTAssertEqual(ClaudeStreamDecoder.decode(line: #"{"type":"rate_limit_event","rate_limit_info":{}}"#),
+                       .other(type: "rate_limit_event"))
+        XCTAssertEqual(ClaudeStreamDecoder.decode(line: #"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":true}}"#),
+                       .rateLimit(ClaudeRateLimitInfo(status: "rejected", resetsAt: nil, rateLimitType: nil)))
+        XCTAssertEqual(ClaudeStreamDecoder.decode(line: #"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":0}}"#),
+                       .rateLimit(ClaudeRateLimitInfo(status: "rejected", resetsAt: nil, rateLimitType: nil)))
+
+        let assistant = #"{"type":"assistant","error":"rate_limit","api_error_status":429,"message":{"id":"x","model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"Limit reached"}]}}"#
+        let decodedAssistant = ClaudeStreamDecoder.decodeLine(assistant)
+        XCTAssertEqual(decodedAssistant?.event, .assistant(text: "Limit reached", synthetic: true))
+        XCTAssertEqual(decodedAssistant?.assistantErrorCode, "rate_limit")
+        XCTAssertEqual(decodedAssistant?.assistantAPIErrorStatus, 429)
+
+        let resultLine = #"{"type":"result","subtype":"error_during_execution","is_error":true,"error":"rate_limit","api_error_status":429,"result":"Some message","terminal_reason":"api_error"}"#
+        guard case let .result(result)? = ClaudeStreamDecoder.decode(line: resultLine) else {
+            return XCTFail("expected result")
+        }
+        XCTAssertEqual(result.errorCode, "rate_limit")
+        XCTAssertEqual(result.apiErrorStatus, 429)
+        XCTAssertNil(result.errorKind, "single-line decoding carries no session state")
+
+        let boolStatus = #"{"type":"result","subtype":"error_during_execution","is_error":true,"api_error_status":true,"error":{"nested":1}}"#
+        guard case let .result(bad)? = ClaudeStreamDecoder.decode(line: boolStatus) else {
+            return XCTFail("expected result")
+        }
+        XCTAssertNil(bad.apiErrorStatus)
+        XCTAssertNil(bad.errorCode)
+    }
+
+    func testPlanLimitResetBoundsAndFallback() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        XCTAssertNil(PlanLimitReset.trustedDate(nil, now: now))
+        XCTAssertNil(PlanLimitReset.trustedDate(now, now: now))
+        XCTAssertNil(PlanLimitReset.trustedDate(now.addingTimeInterval(-1), now: now))
+        XCTAssertEqual(PlanLimitReset.trustedDate(now.addingTimeInterval(1), now: now), now.addingTimeInterval(1))
+        let maxDate = now.addingTimeInterval(PlanLimitReset.maxInterval)
+        XCTAssertEqual(PlanLimitReset.trustedDate(maxDate, now: now), maxDate)
+        XCTAssertNil(PlanLimitReset.trustedDate(maxDate.addingTimeInterval(1), now: now))
+
+        XCTAssertEqual(PlanLimitReset.effectiveDate(nil, now: now), now.addingTimeInterval(PlanLimitReset.fallbackInterval))
+        XCTAssertEqual(PlanLimitReset.effectiveDate(now.addingTimeInterval(-60), now: now),
+                       now.addingTimeInterval(PlanLimitReset.fallbackInterval))
+        XCTAssertEqual(PlanLimitReset.effectiveDate(maxDate.addingTimeInterval(60), now: now),
+                       now.addingTimeInterval(PlanLimitReset.fallbackInterval))
+        XCTAssertEqual(PlanLimitReset.effectiveDate(now.addingTimeInterval(120), now: now), now.addingTimeInterval(120))
+    }
 }
 
 final class ClaudeStreamEncoderTests: XCTestCase {

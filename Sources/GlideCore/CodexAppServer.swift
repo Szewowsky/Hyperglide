@@ -245,10 +245,35 @@ public enum CodexAppServer {
 
     static let configReadMethod = "config/read"
     static let accountReadMethod = "account/read"
+    static let rateLimitsReadMethod = "account/rateLimits/read"
     static let accountUpdatedMethod = "account/updated"
     static let loginStartMethod = "account/login/start"
     static let loginCompletedMethod = "account/login/completed"
     static let loginCancelMethod = "account/login/cancel"
+
+    /// Extracts the trusted reset date from an `account/rateLimits/read` result.
+    /// Considers only exhausted `primary` / `secondary` windows (`usedPercent >= 100`), picking the later
+    /// date when both are exhausted. Returns nil when the shape is missing or any exhausted window has no
+    /// reliable date: the other one's could promise a return that comes too early.
+    static func planLimitResetDate(inRateLimitsRead result: [String: Any], now: Date) -> Date? {
+        let bucket = (result["rateLimits"] as? [String: Any])
+            ?? (result["rate_limits"] as? [String: Any])
+            ?? ((result["primary"] != nil || result["secondary"] != nil) ? result : nil)
+            ?? ((result["rateLimitsByLimitId"] as? [String: Any])?["codex"] as? [String: Any])
+            ?? ((result["rate_limits_by_limit_id"] as? [String: Any])?["codex"] as? [String: Any])
+        guard let bucket else { return nil }
+        var candidates: [Date] = []
+        for key in ["primary", "secondary"] {
+            guard let window = bucket[key] as? [String: Any],
+                  let used = PlanLimitReset.finiteDouble(window["usedPercent"] ?? window["used_percent"]),
+                  used >= 100
+            else { continue }
+            guard let trusted = PlanLimitReset.trustedDate(
+                PlanLimitReset.unixSecondsDate(window["resetsAt"] ?? window["resets_at"]), now: now) else { return nil }
+            candidates.append(trusted)
+        }
+        return candidates.max()
+    }
 
     /// Checks an `account/read` result before anything is sent: only a ChatGPT sign-in passes. No account,
     /// or an API key, Amazon Bedrock or Google Cloud account (whatever `requiresOpenaiAuth` says), throws.

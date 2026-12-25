@@ -348,6 +348,24 @@ enum AppleSpeechChoice: Equatable {
     case localOnly
 }
 
+/// The three answers of the standby first-enable card (C1). Each action that enables standby or downloads a model
+/// requires a deliberate click or Space on the button after the minimum age (`DeliberateDecisionInput.admits`).
+enum StandbyConsentChoice: Equatable {
+    case turnOn
+    case notNow
+    case downloadModel
+}
+
+/// Model state for the standby first-enable card shown on `.confirming` (classic and hybrid bar).
+struct StandbyConsentCard: Equatable {
+    let id: UUID
+    var modelStatus: StandbyModelStatus
+    var unsupportedLanguageName: String?
+    var downloadSize: String
+    var attemptRefused = false
+    var voiceRefusal: String?
+}
+
 /// What answered an action-confirmation card (issue 11): only the operator's conscious input on the current card,
 /// after it has been on screen long enough to read (`minimumAge`) and before its reading window (`timeout`) expires.
 ///
@@ -514,11 +532,33 @@ struct CommandBarPermissionNotice: Equatable, Sendable {
 /// The confirmation card's buttons, in the order of Tab.
 enum ConfirmationButton: CaseIterable, Hashable { case cancel, approve }
 
+/// The handover card's buttons, in the order of Tab.
+enum HandoverButton: CaseIterable, Hashable { case stop, untilReset, thisTask }
+
+/// Temporary inline notice shown in the handover card's reserved instruction slot.
+enum HandoverCardNotice: Equatable {
+    case none
+    case chooseOnCard
+    case attemptRefused
+    case approveByClick
+}
+
+/// Visual presentation and button policy for the newest error card.
+enum CommandBarErrorKind: Equatable {
+    case standard
+    /// Plan limit reached with no successor configured: offers "Choose who takes over" (prominent) and "Try again".
+    case limitNoSuccessor
+    /// Both primary and successor failed: two-line error body with "Settings…" and "Try again" (new connection).
+    case bothFailed
+    /// Critical action (send/publish/pay/delete/submit) had an unknown outcome: notice icon and NO buttons.
+    case unknownCritical(operations: [ConsentOperation], successorName: String)
+}
+
 /// State behind the command panel's SwiftUI content. Owned and driven by `CommandPanelController`.
 @MainActor
 final class CommandPanelModel: ObservableObject {
     struct Message: Identifiable, Equatable {
-        enum Role: Equatable { case user, agent, error }
+        enum Role: Equatable { case user, agent, error, handover }
         var id = UUID()
         let role: Role
         var text: String
@@ -530,6 +570,7 @@ final class CommandPanelModel: ObservableObject {
         var sourceTitle: String {
             if role == .user { return L10n.tr("bar.message.you") }
             if role == .error { return L10n.tr("bar.message.error") }
+            if role == .handover { return "" }
             return source == .described ? L10n.tr("bar.message.astra_clip") : "Hyperglide"
         }
 
@@ -538,7 +579,7 @@ final class CommandPanelModel: ObservableObject {
         }
 
         func answers(_ previous: Message?) -> Bool {
-            role != .user && source == nil && previous?.role == .user
+            role != .user && role != .handover && source == nil && previous?.role == .user
         }
     }
 
@@ -579,6 +620,7 @@ final class CommandPanelModel: ObservableObject {
     @Published var panelIsKey = false {
         didSet {
             if !panelIsKey, confirmationFocus != nil { confirmationFocus = nil }
+            if !panelIsKey, handoverFocus != nil { handoverFocus = nil }
             refreshSurface()
         }
     }
@@ -636,8 +678,36 @@ final class CommandPanelModel: ObservableObject {
     @Published var appleSpeechRequestID: UUID? { didSet { refreshSurface() } }
     /// The last press on one of the card's buttons was not a deliberate click or key: the card stays and may say so.
     @Published var appleSpeechAttemptRefused = false
+    /// Voice attempt while Apple Speech card is open ("Zatwierdź kliknięciem" / "Approve with a click").
+    @Published var appleSpeechVoiceRefusal: String?
     /// The card's three buttons only, with the card's `appleSpeechRequestID`. Never Return, never `onConfirm`.
     var onAppleSpeechAnswer: (UUID, AppleSpeechChoice) -> Void = { _, _ in }
+
+    /// Voice attempt while an action confirmation card is open ("Zatwierdź kliknięciem" / "Approve with a click").
+    @Published var confirmationVoiceRefusal: String?
+
+    /// First-enable standby consent card (C1). Never persisted; microphone opens only after "Turn on".
+    @Published var standbyConsentCard: StandbyConsentCard? { didSet { refreshSurface() } }
+    var onStandbyConsentAnswer: (UUID, StandbyConsentChoice) -> Void = { _, _ in }
+
+    // MARK: Plan-limit handover (Preview 10)
+
+    /// Active handover card offer (`.confirming` surface, no text field, Return never approves).
+    @Published var handoverOffer: HandoverOffer? { didSet { refreshSurface() } }
+    @Published var handoverRequestID: UUID? { didSet { refreshSurface() } }
+    @Published var handoverNotice: HandoverCardNotice = .none
+    @Published var handoverFocus: HandoverButton?
+    /// Displayed countdown bucket (60, 50, 40, 30, 20, 10, or 0 for "under 10 s").
+    @Published var handoverCountdownBucket: Int = 60
+    @Published var handoverPrivateInCapture = false
+    @Published var handoverShownAtDate: Date = Date()
+    /// Active substitution shown in the bar footer and orb model card.
+    @Published var activeSubstitution: HandoverSubstitution?
+    /// Specific headline shown when a handover card was declined or timed out.
+    @Published var stoppedHeadlineOverride: String?
+    /// Presentation kind of the newest error message (no-successor button, both failed, or unknown critical outcome).
+    @Published var errorKind: CommandBarErrorKind = .standard
+    var onHandoverAnswer: (UUID, HandoverChoice) -> Void = { _, _ in }
 
     /// A stop was requested during the current task (it ends as Stopped, not Done).
     var stopRequested = false
@@ -696,6 +766,27 @@ final class CommandPanelModel: ObservableObject {
             messages.removeFirst(messages.count - Self.messageLimit)
         }
         if role == .error { errorDismissed = false }
+    }
+
+    /// Appends a "Continuing with: <successor>" divider line to the conversation history.
+    func appendHandoverLine(successorName: String) {
+        let trimmed = successorName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if messages.last?.role == .handover && messages.last?.text == trimmed { return }
+        messages.append(Message(role: .handover, text: trimmed))
+        if messages.count > Self.messageLimit {
+            messages.removeFirst(messages.count - Self.messageLimit)
+        }
+    }
+
+    /// Formatted substitution text for the bar and orb model card, or nil once expired or inactive.
+    func substitutionText(now: Date = Date()) -> String? {
+        guard let activeSubstitution else { return nil }
+        if activeSubstitution.scope == .untilReset,
+           now >= activeSubstitution.resetsAt.addingTimeInterval(AgentHandoverStore.returnBufferInterval) {
+            return nil
+        }
+        return HandoverLimitFormatting.substitutionText(activeSubstitution, now: now, language: L10n.currentLanguage)
     }
 
     /// Adds a reply to the one right before it, when a task says several things in a row.
@@ -809,10 +900,13 @@ final class CommandPanelModel: ObservableObject {
         case .confirming:
             return (L10n.tr("bar.headline.confirm"), true)
         case .error:
+            if case let .unknownCritical(operations, _) = errorKind {
+                return (HandoverLimitFormatting.unknownCriticalHeadline(for: operations, language: L10n.currentLanguage), true)
+            }
             return (L10n.tr(newestError?.id == taskErrorID && taskErrorID != nil ? "bar.headline.error_task" : "bar.headline.error_attention"), true)
         case .finished:
             switch outcome {
-            case .stopped: return (L10n.tr("bar.headline.stopped"), true)
+            case .stopped: return (stoppedHeadlineOverride ?? L10n.tr("bar.headline.stopped"), true)
             case .described: return (L10n.tr("bar.message.astra_clip"), true)
             case .local: return (Brand.name, true)
             default: return (latestReply == nil ? L10n.tr("bar.headline.done") : "Hyperglide", true)
@@ -899,7 +993,7 @@ final class CommandPanelModel: ObservableObject {
 
     private func refreshSurface() {
         let next = CommandBarSurface.resolve(.init(
-            confirming: confirmation != nil || appleSpeechRequestID != nil,
+            confirming: confirmation != nil || appleSpeechRequestID != nil || standbyConsentCard != nil || handoverOffer != nil,
             listening: isListening,
             settling: settlingTranscript != nil,
             busy: phase.isBusy,

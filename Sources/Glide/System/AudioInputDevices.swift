@@ -58,6 +58,20 @@ enum AudioInputDevices {
         deviceID(forUID: uid)
     }
 
+    /// True when the requested input device can be opened without silently falling back to a different microphone.
+    /// An empty UID means the system default (available whenever any input device is connected); a non-empty UID
+    /// is available only while that specific device is connected.
+    static func isInputDeviceAvailable(
+        uid: String,
+        in devices: [AudioInputDevice] = availableInputDevices()
+    ) -> Bool {
+        let trimmed = uid.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return !devices.isEmpty
+        }
+        return devices.contains { $0.uid == trimmed }
+    }
+
     private static func defaultInputDeviceID() -> AudioDeviceID {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDefaultInputDevice,

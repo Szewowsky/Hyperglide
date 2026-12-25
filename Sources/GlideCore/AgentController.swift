@@ -13,7 +13,7 @@ private let agentLog = Logger(subsystem: "app.hyperglide", category: "agent")
 public final class AgentController: ActionExecutorDelegate {
 
     /// Every change is reported to `ui.agentPhaseChanged` and `onPhaseChange`.
-    public private(set) var phase: AgentPhase = .idle {
+    public internal(set) var phase: AgentPhase = .idle {
         didSet {
             guard phase != oldValue else { return }
             ui.agentPhaseChanged(phase)
@@ -24,61 +24,65 @@ public final class AgentController: ActionExecutorDelegate {
     public var onPhaseChange: ((AgentPhase) -> Void)?
     public private(set) var lastMetrics: TurnMetrics?
 
-    private let session: ClaudeSessioning
-    private let perception: Perceiving
-    private let executor: ActionExecuting
-    private let ui: AgentUI
-    private let settings: @MainActor () -> AgentSettings
+    let session: ClaudeSessioning
+    let perception: Perceiving
+    let executor: ActionExecuting
+    let ui: AgentUI
+    let settings: @MainActor () -> AgentSettings
 
     // MARK: Task state
 
-    private var generation = 0
-    private var stepCount = 0
-    private var formatRetries = 0
+    var generation = 0
+    var stepCount = 0
+    var formatRetries = 0
     /// Progress tracking within a task: the screen the last commands acted on, those commands, and how many
     /// batches in a row repeated the previous one without changing the screen.
-    private var lastScreenFingerprint: Int?
-    private var lastBatch: [Action] = []
-    private var pendingBatch: [Action] = []
-    private var repeatStreak = 0
+    var lastScreenFingerprint: Int?
+    var lastBatch: [Action] = []
+    var pendingBatch: [Action] = []
+    var repeatStreak = 0
     /// The task's first message, until it has been sent (a steer before then folds into it).
-    private var unsentTaskInstruction: String?
+    var unsentTaskInstruction: String?
     /// Ordered instructions of the running task (original prompt followed by every steer), kept so the bar can
     /// preserve all of them line-by-line when a missing permission stops the task.
-    private var currentTaskInstructions: [String] = []
-    private var pendingSteer: String?
+    var currentTaskInstructions: [String] = []
+    var pendingSteer: String?
     /// A steer is waiting for the interrupted turn's `result` before it is sent.
-    private var steerAwaitsInterruptedResult = false
-    private var steerTimeoutTask: Task<Void, Never>?
-    private var phaseBeforeConfirm: AgentPhase?
+    var steerAwaitsInterruptedResult = false
+    var steerTimeoutTask: Task<Void, Never>?
+    var phaseBeforeConfirm: AgentPhase?
+    /// Tracks the active action confirmation so `executorDidDismissConfirmation()` can invalidate it without calling `stop()`.
+    private var nextConfirmationID: UInt64 = 0
+    private var activeConfirmationID: UInt64?
+    private var dismissedConfirmationID: UInt64?
     /// An off-main lookup for the CLI (login shell) is running.
-    private var resolvingCLI = false
+    var resolvingCLI = false
     /// The task's first message waits for that lookup.
-    private var taskAwaitsCLI = false
+    var taskAwaitsCLI = false
     /// The screen the live turn's commands refer to (for the risk gate; no screenshot kept).
-    private var screenForGate: ScreenObservation?
+    var screenForGate: ScreenObservation?
     /// The first command of the live turn that failed or was refused before it ran, and why. The rest of
     /// the batch is dropped (by the executor, see `BatchDrop`, or here for refused lines), and a `done`
     /// in that turn doesn't count. Reset when the next message goes out.
-    private var batchFailure: (command: String, error: String)?
+    var batchFailure: (command: String, error: String)?
     /// Turns in a row that had a failure and made no progress (the same failure as the turn before, or a
     /// screen that didn't change); the task stops at `maxFailedTurns`.
-    private var consecutiveFailedTurns = 0
+    var consecutiveFailedTurns = 0
     /// The failure of the last turn that had one, to tell a repeat from a new problem.
-    private var lastFailure: (command: String, error: String)?
+    var lastFailure: (command: String, error: String)?
     /// The failure of the batch whose continuation is being prepared; judged once its screen is read.
-    private var drainedFailure: (command: String, error: String)?
+    var drainedFailure: (command: String, error: String)?
     /// The look (and settle) after a batch, a done check, or the first look of a task or steer. Cancelled
     /// whenever the task is abandoned, so its in-flight walk frees the perception queue for the next look.
-    private var lookTask: Task<Void, Never>?
+    var lookTask: Task<Void, Never>?
     /// How often a `done` was refused in this task (see `DoneCheck`); a second refusal ends the task.
-    private var doneRefusals = 0
+    var doneRefusals = 0
     /// The last instant scroll, so "again" can repeat it.
-    private var lastInstantScroll: (at: Date, dy: Int)?
+    var lastInstantScroll: (at: Date, dy: Int)?
     /// The full element list the model last saw, so later screens can go out as change lists.
-    private var screenLists = ScreenListMemory()
+    var screenLists = ScreenListMemory()
     /// The next screen goes out with its full element list (after the user took over).
-    private var nextScreenInFull = false
+    var nextScreenInFull = false
 
     // MARK: CLI turn bookkeeping
     //
@@ -86,50 +90,91 @@ public final class AgentController: ActionExecutorDelegate {
     // that has no `result` yet. Interrupted turns stay counted until their result arrives; while the
     // oldest outstanding turn is an ignored one, every stream event is dropped.
 
-    private var outstandingTurns = 0
-    private var ignoredTurns = 0
+    var outstandingTurns = 0
+    var ignoredTurns = 0
     /// A turn whose output we act on is running.
-    private var turnInFlight: Bool { outstandingTurns > ignoredTurns }
+    var turnInFlight: Bool { outstandingTurns > ignoredTurns }
     /// Stream events currently belong to the live turn.
-    private var acceptingStream: Bool { outstandingTurns > 0 && ignoredTurns == 0 }
+    var acceptingStream: Bool { outstandingTurns > 0 && ignoredTurns == 0 }
 
-    private var parser = StreamingActionParser()
-    private var turn = TurnState()
+    var parser = StreamingActionParser()
+    var turn = TurnState()
     /// The `say` line being written, and whether its text is on show.
-    private var openSay = (text: "", isShown: false)
+    var openSay = (text: "", isShown: false)
     /// A `say` shown while it was written hasn't run yet (`executorDidSay`).
-    private var saidEarly = false
+    var saidEarly = false
 
     // MARK: Conversation state
 
-    private var conversationTurns = 0
+    var conversationTurns = 0
     /// Size of the conversation after the latest turn, from the CLI's usage report (0 if unknown).
-    private var contextTokens = 0
+    var contextTokens = 0
     /// The last task stopped at the step limit, so the next one is probably "keep going".
-    private var lastTaskHitStepLimit = false
-    private var lastActivity: Date?
+    var lastTaskHitStepLimit = false
+    var lastActivity: Date?
     /// Launch-relevant settings changed while busy; restart before the next task.
-    private var needsRestart = false
+    var needsRestart = false
     /// The settings the current CLI process was launched with (nil if unknown).
-    private var launchSettings: AgentSettings?
+    var launchSettings: AgentSettings?
     /// The user's words in the newest message handed to the session: if it refuses them because the account changed,
     /// the user gets the text back. They are never sent to the new account by themselves.
-    private var returnableInstruction: String?
+    var returnableInstruction: String?
     /// The connection there was when the task started, the one its instruction was meant for.
-    private var taskConnection: ConnectionIdentity?
+    var taskConnection: ConnectionIdentity?
     /// What the UI still shows of the conversation was said on `connection`; nil once there is nothing. `isForeign`: that
     /// account is gone, or its process is and nothing proves whose the next one will be, whatever the identity says.
-    private var shown: (connection: ConnectionIdentity?, isForeign: Bool)?
+    var shown: (connection: ConnectionIdentity?, isForeign: Bool)?
     /// The last task's instruction, when it ended with an error before that was sent, and the connection it was meant
     /// for. `isProven`: a later change of account would be noticed. `mayReturn`: they haven't been given back yet and
     /// weren't seen meant for an account that is gone; they come back to the user at most once (`mayRepeatWhatIsShown`).
-    private var lastUnsent: (text: String, connection: ConnectionIdentity?, isProven: Bool, mayReturn: Bool)?
+    var lastUnsent: (text: String, connection: ConnectionIdentity?, isProven: Bool, mayReturn: Bool)?
     /// How often the session's process ended by itself.
-    private var processLosses = 0
+    var processLosses = 0
     /// The executor still holds the last batch's results for "keep going" (the step limit).
-    private var keepsFeedback = false
+    var keepsFeedback = false
     /// The commands of a request that needed no model are running: the model's connection has no part in it.
-    private var runsInstantly = false
+    var runsInstantly = false
+
+    // MARK: Plan-limit handover state & hooks
+
+    /// Active substitution (for the command bar pill, model card, and Shelf disabling).
+    public internal(set) var activeSubstitution: HandoverSubstitution?
+    /// Policy returning mode (`ask`/`auto`/`stop`) and optional successor for a rate-limited provider.
+    /// Defaults to `.none` (`ask`, no successor), preserving existing behavior until settings UI configures one.
+    public var handoverPolicy: @MainActor (LimitedProvider) -> HandoverPolicy = { _ in .none }
+    /// Reads the current verified identity (connection + account mark) of a candidate successor synchronously.
+    public var handoverSuccessorIdentity: @MainActor (HandoverSuccessor) -> HandoverIdentity? = { _ in nil }
+    /// Runs the successor's readiness check (same rule as manual selection, without activating the model).
+    public var handoverCheckReadiness: @MainActor (HandoverSuccessor) async throws -> String? = { _ in nil }
+    /// True when another feature (such as an Astra clip) currently holds `providerID`'s connection.
+    public var handoverIsConnectionBusyElsewhere: @MainActor (String) -> Bool = { _ in false }
+    /// Updates the single source of truth for the active agent model in memory (never mutates `settings.model`).
+    public var onHandoverModelOverrideChanged: @MainActor (String?) -> Void = { _ in }
+    /// Returns the user's configured model ID in Settings (distinct from the temporary substitute).
+    public var handoverConfiguredModelID: @MainActor () -> String? = { nil }
+    /// Optional check for whether the successor's settings and capabilities allow sending screenshots.
+    public var handoverSuccessorAllowsScreenshots: (@MainActor (HandoverSuccessor) -> Bool)?
+    /// Reads the non-secret account mark of a limited primary provider (Claude / Codex) to invalidate its limit on account switch.
+    public var handoverPrimaryAccountMark: @MainActor (LimitedProvider) -> HandoverAccountMark? = { _ in nil }
+    /// True while a quick model selection check (`checkingModelID`) is running, blocking new tasks even under handover consent.
+    public var handoverIsModelSelectionInProgress: @MainActor () -> Bool = { false }
+
+    public var now: @Sendable () -> Date = { Date() } {
+        didSet {
+            handoverStore = AgentHandoverStore(now: now)
+        }
+    }
+    var handoverStore = AgentHandoverStore()
+    var handoverLastPrimaryReasons: [LimitedProvider: String] = [:]
+    var handoverState: HandoverPhaseState = .idle
+    var pausedHandover: PausedHandover?
+    var handoverUnsentAdditions: [String] = []
+    var activeHandoverModelOverride: String?
+    var handoverFreezeTask: Task<Void, Never>?
+    var handoverFlowTask: Task<Void, Never>?
+    var handoverCardTimeout: Duration = .seconds(60)
+    var handoverReadinessTimeout: Duration = .seconds(20)
+    var sleepForHandover: @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
 
     /// The connection a running task was started with; its key and address must not change until it ends.
     public var connectionInUse: ConnectionIdentity? { phase.isBusy ? launchSettings?.connection : nil }
@@ -199,9 +244,11 @@ public final class AgentController: ActionExecutorDelegate {
 
     /// Spawns the CLI ahead of the first task (costs no tokens).
     public func prewarm() {
-        guard modelMayStart(settings()) else { return }
-        // Never under a running task: one whose process just died must not go on in a new one.
-        guard !phase.isBusy, !session.isRunning else { return }
+        // Never under a running task or active handover/pause: one whose process just died must not go on in a new one.
+        guard !phase.isBusy, pausedHandover == nil, isHandoverTransitionIdle else { return }
+        // Also with a running session: once the limit is over, the bar names the user's own model again.
+        reconcileSubstitutionWhenIdle(keepUntilResetOverride: true)
+        guard !session.isRunning, modelMayStart(settings()) else { return }
         do {
             try startPrewarmed()
         } catch ClaudeSessionError.cliNotFound {
@@ -224,6 +271,7 @@ public final class AgentController: ActionExecutorDelegate {
     public func submit(_ instruction: String, source: InputSource) {
         let text = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
+        if handleSubmitDuringHandover(text, source: source) { return }
         perf.agentAccepted(voice: source == .voice, characters: text.count)
         if phase.isBusy {
             steer(text)
@@ -233,7 +281,16 @@ public final class AgentController: ActionExecutorDelegate {
     }
 
     public func stop() {
+        stop(emitDeclinedForOpenCard: true, returnUnsentHandover: true)
+    }
+
+    func stop(emitDeclinedForOpenCard: Bool, returnUnsentHandover: Bool = true) {
+        let unsentHandover = returnUnsentHandover ? collectUnsentHandoverInstruction() : nil
+        if emitDeclinedForOpenCard, case let .awaitingDecision(pending) = handoverState, !pending.isAutomatic {
+            ui.agentHandoverStatus(.declined(successor: pending.successor, reason: .user))
+        }
         generation += 1
+        abortHandoverTransition(keepUntilResetOverride: true)
         cancelLook()
         dropSayPreview()
         executor.cancelAll()
@@ -254,6 +311,9 @@ public final class AgentController: ActionExecutorDelegate {
         }
         phase = .idle
         ui.agentActivity(nil)
+        if let unsentHandover {
+            ui.agentInstructionNotSent(unsentHandover)
+        }
         perf.finishAgent(.stopped)
     }
 
@@ -287,13 +347,15 @@ public final class AgentController: ActionExecutorDelegate {
     public func userTookOver() {
         guard phase.isBusy, phase != .paused, phase != .confirming else { return }
         generation += 1
+        let handoverPause = pauseHandoverIfNeeded()
         cancelLook()
         dropSayPreview()
         executor.cancelAll()
+        if executor.isFrozen { executor.unfreeze() }
         executor.isPaused = true
         batchFailure = nil
         drainedFailure = nil
-        if turnInFlight {
+        if turnInFlight && !handoverPause.preserveInFlightTurn {
             ignoredTurns += 1
             session.interrupt()
         }
@@ -310,6 +372,10 @@ public final class AgentController: ActionExecutorDelegate {
     public func userResumed() {
         guard phase == .paused else { return }
         executor.isPaused = false
+        if executor.isFrozen { executor.unfreeze() }
+        if resumePausedHandoverIfNeeded() {
+            return
+        }
         guard !runsInstantly else {
             finishTask() // Its commands were dropped, and the model's conversation is about something else.
             return
@@ -335,6 +401,7 @@ public final class AgentController: ActionExecutorDelegate {
     /// Settings that don't affect the CLI process (steps, screenshots…) take effect on the next turn
     /// without dropping the conversation.
     public func settingsChanged() {
+        reconcileSubstitutionAfterSettingsChange()
         let current = settings()
         if let launched = launchSettings, Self.sameLaunchSettings(launched, current) {
             needsRestart = false
@@ -405,14 +472,33 @@ public final class AgentController: ActionExecutorDelegate {
         await executorNeedsConfirmation(message, answer: answer, prompt: prompt, source: .app)
     }
 
+    public func executorDidDismissConfirmation() {
+        dismissedConfirmationID = activeConfirmationID
+        if phase == .confirming {
+            phase = phaseBeforeConfirm ?? .acting
+            phaseBeforeConfirm = nil
+        }
+        ui.agentDismissConfirmation()
+    }
+
     public func executorNeedsConfirmation(_ message: String, answer: ConsentAnswer, prompt: ConsentPrompt?, source: ConsentSource) async -> Bool {
         guard phase.isBusy else { return false } // The task ended as the question came up.
         // Unknown effects are always blocked, before and after waiting for the user's answer.
         guard !refuseIfBlocked(.confirm(message)) else { return false }
         let gen = generation
+        nextConfirmationID &+= 1
+        let confirmationID = nextConfirmationID
+        activeConfirmationID = confirmationID
         if phase != .confirming { phaseBeforeConfirm = phase }
         phase = .confirming
         let approved = await ui.agentConfirm(message, answer: answer, prompt: prompt, source: source)
+        if activeConfirmationID == confirmationID { activeConfirmationID = nil }
+        // `freeze()` dismissed this question before handover: return false without calling `stop()` or clearing `stepLog`.
+        if dismissedConfirmationID == confirmationID {
+            dismissedConfirmationID = nil
+            phaseBeforeConfirm = nil
+            return false
+        }
         guard gen == generation else { return false }
         let restored = phaseBeforeConfirm ?? .acting
         phaseBeforeConfirm = nil
@@ -433,7 +519,7 @@ public final class AgentController: ActionExecutorDelegate {
         stopForMissingPermission(requirement)
     }
 
-    private func stopForMissingPermission(_ requirement: PermissionRequirement) {
+    func stopForMissingPermission(_ requirement: PermissionRequirement) {
         let lines = currentTaskInstructions
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
@@ -443,7 +529,7 @@ public final class AgentController: ActionExecutorDelegate {
             unsentTaskInstruction ?? pendingSteer
         }
         instantRunFailed = false
-        stop()
+        stop(emitDeclinedForOpenCard: false, returnUnsentHandover: false)
         ui.agentMissingPermission(requirement, instruction: instruction)
     }
 
@@ -470,8 +556,10 @@ public final class AgentController: ActionExecutorDelegate {
         clearSteer()
         phaseBeforeConfirm = nil
         executor.isPaused = false
+        if executor.isFrozen { executor.unfreeze() }
         instantRunFailed = false
         runsInstantly = true
+        executor.resetStepLog()
         currentTaskInstructions = [instruction]
         // Ends any dropping left from a task that ended on a failure, so these commands run. From here on the
         // feedback is about this request alone: if a command fails, that is all the model hears of it.
@@ -539,6 +627,21 @@ public final class AgentController: ActionExecutorDelegate {
         }
         lastInstantScroll = nil // "again" after a model task is not about the old scroll.
         runsInstantly = false
+        if executor.isFrozen { executor.unfreeze() }
+        // Check common start gates (`aiActivated` and in-progress model selection) BEFORE handover interception.
+        guard settings().aiActivated, !handoverIsModelSelectionInProgress() else {
+            refuseModelRequest(instruction)
+            return
+        }
+        let substituteForTask: ActiveTaskHandover?
+        switch interceptNewTaskForPlanLimit(instruction, isInstantFallback: !allowInstant) {
+        case .handled:
+            return
+        case let .continueNormalTaskOnSubstitute(active):
+            substituteForTask = active
+        case .continueNormalTask:
+            substituteForTask = nil
+        }
         let current = settings()
         guard modelMayStart(current) else {
             refuseModelRequest(instruction)
@@ -554,6 +657,10 @@ public final class AgentController: ActionExecutorDelegate {
         phaseBeforeConfirm = nil
         taskAwaitsCLI = false
         executor.isPaused = false
+        if allowInstant { executor.resetStepLog() }
+        if let substituteForTask {
+            handoverState = .runningSuccessor(substituteForTask)
+        }
         unsentTaskInstruction = instruction
         currentTaskInstructions = [instruction]
         returnableInstruction = nil
@@ -629,13 +736,13 @@ public final class AgentController: ActionExecutorDelegate {
 
     // MARK: A model that may not start
 
-    private func modelMayStart(_ current: AgentSettings) -> Bool {
+    func modelMayStart(_ current: AgentSettings) -> Bool {
         current.aiActivated && mayStartAI(current)
     }
 
     /// Nothing of a request was sent because the model may not start. `agentNeedsAISetup` comes before the phase leaves a
     /// request under way, so its end can't read as done; the app keeps the words. What another connection said goes.
-    private func refuseModelRequest(_ instruction: String) {
+    func refuseModelRequest(_ instruction: String) {
         if phase.isBusy {
             generation += 1
             cancelLook()
@@ -645,10 +752,12 @@ public final class AgentController: ActionExecutorDelegate {
             executor.isPaused = false
             clearSteer()
             unsentTaskInstruction = nil
+            currentTaskInstructions = []
             returnableInstruction = nil
             taskAwaitsCLI = false
             phaseBeforeConfirm = nil
         }
+        abortHandoverTransition(keepUntilResetOverride: true)
         _ = executor.takeFeedback()
         let connection = settings().connection
         if shownIsForeign(to: connection) || unsentIsForeign(to: connection) {
@@ -692,8 +801,10 @@ public final class AgentController: ActionExecutorDelegate {
     /// never when they were meant for an account known to be another one than there is now. true does not let the
     /// repeat past anything: it goes through `submit`, local and instant commands, and `mayStartAI` like new words.
     public func mayRepeatWhatIsShown() -> Bool {
+        guard !phase.isBusy else { return true }
+        reconcileSubstitutionWhenIdle(keepUntilResetOverride: true)
         let connection = settings().connection
-        guard !phase.isBusy, shownIsForeign(to: connection) || unsentIsForeign(to: connection) else { return true }
+        guard shownIsForeign(to: connection) || unsentIsForeign(to: connection) else { return true }
         shown = nil
         let unsent = lastUnsent.flatMap {
             $0.mayReturn && !session.accountHasChanged && !Self.isAnotherAccount($0.connection, connection) ? $0.text : nil
@@ -709,7 +820,7 @@ public final class AgentController: ActionExecutorDelegate {
     ///
     /// - Parameter beforeSending: something is about to be added to the conversation, which takes more than no sign of
     ///   a change: without any way to tell the account, nothing may follow the first message.
-    private func connectionHasChanged(beforeSending: Bool) -> Bool {
+    func connectionHasChanged(beforeSending: Bool) -> Bool {
         guard !runsInstantly, let launched = launchSettings else { return false }
         if beforeSending ? session.accountMayHaveChanged : session.accountHasChanged { return true }
         guard let before = launched.connection, var now = settings().connection else {
@@ -735,9 +846,18 @@ public final class AgentController: ActionExecutorDelegate {
     ///
     /// - Parameter saysSo: `message` tells the user that the connection changed, so that Try again is their decision
     ///   about the current one. Not when the process just died.
-    private func endTaskAfterConnectionChange(_ message: String = ConnectionIdentity.changedMessage, refused: String? = nil,
-                                              saysSo: Bool = true) {
-        let unsent = unsentTaskInstruction ?? pendingSteer ?? refused
+    func endTaskAfterConnectionChange(_ message: String = ConnectionIdentity.changedMessage, refused: String? = nil,
+                                      saysSo: Bool = true) {
+        let handoverAdditions = takeUnsentHandoverAdditions()
+        let unsent: String?
+        if let unsentTask = unsentTaskInstruction {
+            unsent = unsentTask
+        } else if let base = pendingSteer ?? refused {
+            unsent = handoverAdditions.map { "\(base)\n\($0)" } ?? base
+        } else {
+            unsent = handoverAdditions
+        }
+        abortHandoverTransition(keepUntilResetOverride: false)
         session.shutdown()
         launchSettings = nil
         needsRestart = false
@@ -807,7 +927,7 @@ public final class AgentController: ActionExecutorDelegate {
         lookTask = Task { [weak self] in await self?.observeAndSend(.task, wantScreenshot: false, generation: gen) }
     }
 
-    private func resetProgressTracking() {
+    func resetProgressTracking() {
         lastScreenFingerprint = nil
         lastBatch = []
         pendingBatch = []
@@ -855,6 +975,15 @@ public final class AgentController: ActionExecutorDelegate {
     }
 
     private func steer(_ instruction: String) {
+        // Never steer while a handover transition is paused: keep stop words stopping and other words queued for resume.
+        guard pausedHandover == nil else {
+            if HandoverVoiceCommand.classify(instruction) == .stop {
+                stop()
+            } else {
+                appendWordsDuringHandoverTransition(instruction)
+            }
+            return
+        }
         cancelLook()
         dropSayPreview()
         executor.cancelAll()
@@ -924,12 +1053,12 @@ public final class AgentController: ActionExecutorDelegate {
         lookTask = Task { [weak self] in await self?.observeAndSend(.steer, wantScreenshot: false, generation: gen) }
     }
 
-    private func cancelLook() {
+    func cancelLook() {
         lookTask?.cancel()
         lookTask = nil
     }
 
-    private func clearSteer() {
+    func clearSteer() {
         pendingSteer = nil
         steerAwaitsInterruptedResult = false
         steerTimeoutTask?.cancel()
@@ -987,7 +1116,7 @@ public final class AgentController: ActionExecutorDelegate {
     /// One observation under the screenshot policy. nil when a stop or steer abandoned the task meanwhile.
     /// A screenshot the model asked for covers the whole display (not just the front window): what it looks
     /// for may be outside the window.
-    private func observeOnce(_ current: AgentSettings, modelAsked: Bool, generation gen: Int) async -> ScreenObservation? {
+    func observeOnce(_ current: AgentSettings, modelAsked: Bool, generation gen: Int) async -> ScreenObservation? {
         let upFront = Self.screenshotUpFront(policy: current.screenshotPolicy, modelAsked: modelAsked)
         var observation: ScreenObservation
         if upFront || current.screenshotPolicy == .never {
@@ -1064,7 +1193,7 @@ public final class AgentController: ActionExecutorDelegate {
     /// The `<screen>` block for `observation`: the full element list, or a change list against the full list
     /// the model last saw (see `ScreenListMemory`). A new task or instruction, a format reminder and the
     /// screen after a failed or refused step (`forceFull`) always carry the full list.
-    private func screenText(_ observation: ScreenObservation, feedback: [String], forceFull: Bool) -> String {
+    func screenText(_ observation: ScreenObservation, feedback: [String], forceFull: Bool) -> String {
         let full = forceFull || nextScreenInFull
         nextScreenInFull = false
         let visible = session.keepsEarlierScreens && contextTokens < Self.changeListTokenLimit
@@ -1079,13 +1208,18 @@ public final class AgentController: ActionExecutorDelegate {
         case .task:
             guard let instruction = unsentTaskInstruction else { return }
             // Nothing has gone out yet: the model may have stopped being ready while the screen was read.
-            guard modelMayStart(settings()) else {
+            guard modelMayStart(settings()), !handoverIsModelSelectionInProgress() else {
                 refuseModelRequest(instruction)
                 return
             }
+            guard verifySubstituteBeforeNormalTaskSend() else { return }
             lastScreenFingerprint = ScreenFingerprint.of(observation)
             let screen = screenText(observation, feedback: executor.takeFeedback(), forceFull: true)
-            text = TurnMessage.task(instruction, observation: screen)
+            if case .runningSuccessor = handoverState {
+                text = HandoverPromptBuilder.buildNewTaskForSuccessor(instruction: instruction, freshScreen: screen)
+            } else {
+                text = TurnMessage.task(instruction, observation: screen)
+            }
         case .steer:
             guard let instruction = pendingSteer else { return }
             lastScreenFingerprint = ScreenFingerprint.of(observation)
@@ -1179,7 +1313,7 @@ public final class AgentController: ActionExecutorDelegate {
 
     // MARK: Stream events
 
-    private struct TurnState {
+    struct TurnState {
         var sentAt: ContinuousClock.Instant?
         var perceptionMs: Int?
         /// Time spent looking again after the first look, until the screen showed the last batch's effect.
@@ -1259,7 +1393,9 @@ public final class AgentController: ActionExecutorDelegate {
         case .thinkingDelta, .blockStart(type: "thinking"), .blockStart(type: "redacted_thinking"):
             // The block's start counts too: a model may send a thinking block without showing any of it.
             if acceptingStream { perf.mark(.firstThinking) }
-        case .initialized, .blockStart, .controlResponse, .controlRequest, .other:
+        case .planLimitDetected:
+            handlePlanLimitDetected()
+        case .initialized, .blockStart, .controlResponse, .controlRequest, .rateLimit, .other:
             break
         }
     }
@@ -1292,7 +1428,7 @@ public final class AgentController: ActionExecutorDelegate {
     }
 
     /// Nothing more of this turn runs: takes a reply that only showed early off the screen.
-    private func dropSayPreview() {
+    func dropSayPreview() {
         dropOpenSay()
         if saidEarly {
             saidEarly = false
@@ -1443,7 +1579,13 @@ public final class AgentController: ActionExecutorDelegate {
         // A CLI notice (e.g. "API Error: …") instead of any model output is a failure even if the
         // result isn't flagged as one.
         let onlyCLINotice = !(finished.syntheticText ?? "").isEmpty && !finished.hadValidOutput && finished.invalid.isEmpty
+        if handleResultWhileHandoverPaused(result, syntheticText: finished.syntheticText) {
+            return
+        }
         if result.isError || onlyCLINotice {
+            if handleHandoverTurnResult(result, syntheticText: finished.syntheticText) {
+                return
+            }
             if result.endedWithTheConnection {
                 let refused = result.terminalReason == TurnResult.connectionLostReason ? nil : returnableInstruction
                 endTaskAfterConnectionChange(result.text ?? ConnectionIdentity.changedMessage, refused: refused,
@@ -1452,6 +1594,10 @@ public final class AgentController: ActionExecutorDelegate {
             }
             failTurn(result, syntheticText: finished.syntheticText)
             return
+        }
+        // If we had started freezing after `.planLimitDetected` and a non-error result arrived instead, unfreeze.
+        if case .freezing = handoverState {
+            _ = handleHandoverTurnResult(result, syntheticText: finished.syntheticText)
         }
 
         let metrics = TurnMetrics(firstTokenMs: finished.firstTokenMs, firstActionMs: finished.firstActionMs,
@@ -1609,47 +1755,50 @@ public final class AgentController: ActionExecutorDelegate {
     /// Ends the task. The executor's leftover feedback (results, failures, skip notes) is dropped so it can't
     /// reach an unrelated next task's first screen, unless `keepFeedback` (the step-limit pause, where
     /// "keep going" continues the same work).
-    private func finishTask(keepFeedback: Bool = false) {
+    func finishTask(keepFeedback: Bool = false) {
+        let unsentAdditions = takeUnsentHandoverAdditions()
         if !keepFeedback { _ = executor.takeFeedback() }
-        executor.taskEnded()
+        if keepFeedback { executor.taskPausedAtStepLimit() } else { executor.taskEnded() }
         keepsFeedback = keepFeedback
         executor.isPaused = false
         currentTaskInstructions = []
+        abortHandoverTransition(keepUntilResetOverride: true)
         phase = .idle
         ui.agentActivity(nil)
+        if let unsentAdditions {
+            ui.agentInstructionNotSent(unsentAdditions)
+        }
         perf.finishAgent(.done)
     }
 
     // MARK: Failures
 
-    private func failTurn(_ result: TurnResult, syntheticText: String?) {
+    func resolvedTurnErrorMessage(_ result: TurnResult, syntheticText: String?) -> String {
         let synthetic = syntheticText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        // An API model (HTTPModelSession): its message names the provider and what to fix. Provider details
-        // in it ("requested 140123 tokens", "authorization") must not turn it into a Claude Code sign-in error.
         if result.terminalReason == TurnResult.modelAPIErrorReason
             || result.terminalReason == TurnResult.dataRetentionRefusalReason {
             let text = (result.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            endTaskWithError(text.isEmpty ? (synthetic.isEmpty ? L10n.tr("agent.error.generic_model") : synthetic) : text)
-            return
+            return text.isEmpty ? (synthetic.isEmpty ? L10n.tr("agent.error.generic_model") : synthetic) : text
         }
         let lowered = synthetic.lowercased()
         let isAuth = result.looksLikeAuthError || lowered.contains("login") || lowered.contains("log in")
             || lowered.contains("auth")
-        let message: String
         let apiKeyText = [result.text ?? "", synthetic].first { $0.localizedCaseInsensitiveContains("api key") }
         if isAuth, let apiKeyText, !apiKeyText.isEmpty {
-            // An API model (MiniMax, …): its own message names the provider and where to fix the key.
-            message = apiKeyText.trimmingCharacters(in: .whitespacesAndNewlines)
+            return apiKeyText.trimmingCharacters(in: .whitespacesAndNewlines)
         } else if isAuth {
-            message = L10n.tr("agent.error.claude_auth")
+            return L10n.tr("agent.error.claude_auth")
         } else if let text = result.text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
-            message = text
+            return text
         } else if !synthetic.isEmpty {
-            message = synthetic
+            return synthetic
         } else {
-            message = L10n.tr("agent.error.claude_generic")
+            return L10n.tr("agent.error.claude_generic")
         }
-        endTaskWithError(message)
+    }
+
+    func failTurn(_ result: TurnResult, syntheticText: String?) {
+        endTaskWithError(resolvedTurnErrorMessage(result, syntheticText: syntheticText))
     }
 
     private func fail(with error: Error) {
@@ -1657,8 +1806,10 @@ public final class AgentController: ActionExecutorDelegate {
         endTaskWithError(message)
     }
 
-    private func endTaskWithError(_ message: String) {
+    func endTaskWithError(_ message: String) {
+        let unsentAdditions = unsentTaskInstruction == nil ? takeUnsentHandoverAdditions() : nil
         generation += 1
+        abortHandoverTransition(keepUntilResetOverride: true)
         cancelLook()
         dropSayPreview()
         executor.cancelAll()
@@ -1677,6 +1828,9 @@ public final class AgentController: ActionExecutorDelegate {
         ui.agentError(message)
         phase = .error(message)
         ui.agentActivity(nil)
+        if let unsentAdditions {
+            ui.agentInstructionNotSent(unsentAdditions)
+        }
         perf.finishAgent(.error)
     }
 
@@ -1697,7 +1851,7 @@ public final class AgentController: ActionExecutorDelegate {
 
     /// Forget the turn counters of the previous CLI process (after a restart or exit). Callers only
     /// do this while no task is mid-flight (it is ending, or a new one is starting).
-    private func resetConversation() {
+    func resetConversation() {
         if keepsFeedback {
             // Results of the conversation that ended: a new one must not hear them.
             _ = executor.takeFeedback()
@@ -1715,7 +1869,7 @@ public final class AgentController: ActionExecutorDelegate {
 
     /// Sets a working phase, or records it to restore after a confirmation. A pause stays until
     /// `userResumed()` (or a steer) moves on.
-    private func setWorkingPhase(_ newPhase: AgentPhase) {
+    func setWorkingPhase(_ newPhase: AgentPhase) {
         switch phase {
         case .paused: break
         case .confirming: phaseBeforeConfirm = newPhase
@@ -1733,7 +1887,7 @@ public final class AgentController: ActionExecutorDelegate {
         start.map { milliseconds($0.duration(to: ContinuousClock.now)) }
     }
 
-    private static func milliseconds(_ duration: Duration) -> Int {
+    static func milliseconds(_ duration: Duration) -> Int {
         let parts = duration.components
         return Int(parts.seconds) * 1000 + Int(parts.attoseconds / 1_000_000_000_000_000)
     }

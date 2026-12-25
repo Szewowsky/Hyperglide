@@ -65,9 +65,10 @@ final class ModelStartGate {
             return Refusal(message: L10n.tr("settings.claude.checking"), repair: .waitForCheck)
         }
         guard current.aiActivated else { return nil } // The agent asks for an AI itself.
-        if let preset = settings.apiPreset {
-            if let problem = settings.apiSetupProblem(keys: keys, menubarHint: true) {
-                return Refusal(message: problem, repair: settings.apiKeyRepair(keys: keys)
+        if let preset = ModelChoice.apiPreset(for: current.model) {
+            let modelName = ModelChoice.apiModel(for: current.model)
+            if let problem = settings.setupProblem(preset, model: modelName, keys: keys, menubarHint: true) {
+                return Refusal(message: problem, repair: settings.apiKeyRepair(keys: keys, for: preset)
                     .map { .key($0, provider: preset.id) } ?? .provider(preset.id))
             }
             if preset.backend == .codex {
@@ -78,7 +79,8 @@ final class ModelStartGate {
             }
         }
         if let lastProblem, lastProblem.target == Target(current) {
-            return Refusal(message: lastProblem.message, repair: .recheck(settings.providerID))
+            let providerID = ModelChoice.apiPreset(for: current.model)?.id ?? AppSettings.claudeProviderID
+            return Refusal(message: lastProblem.message, repair: .recheck(providerID))
         }
         return nil
     }
@@ -95,10 +97,12 @@ final class ModelStartGate {
     }
 
     /// `AppSettings.isConnectionInUse` and `APIKeyStore.isInUse`: the service a task or pause runs on (its pinned
-    /// connection, else the active one: also while it looks for the CLI or before anything was launched), and Codex
-    /// while a clip holds it (`AstraClipController.isConnectionInUse`). Any other service may be saved.
+    /// connection, else the active one: also while it looks for the CLI or before anything was launched), any provider
+    /// held by an active handover (predecessor until the card closes; successor from the card until the task ends),
+    /// and Codex while a clip holds it (`AstraClipController.isConnectionInUse`). Any other service may be saved.
     static func isInUse(_ providerID: String, agentBusy: Bool, taskProvider: String?, activeProvider: String?,
-                        clipHoldsConnection: Bool) -> Bool {
+                        clipHoldsConnection: Bool, handoverProviders: Set<String> = []) -> Bool {
+        if handoverProviders.contains(providerID) { return true }
         if agentBusy, providerID == taskProvider || providerID == activeProvider { return true }
         return clipHoldsConnection && providerID == ModelPreset.codex.id
     }

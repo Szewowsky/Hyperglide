@@ -96,6 +96,7 @@ final class AIProviderCenterState: ObservableObject {
     @Published private(set) var inspectedProviderID: String?
     @Published var isCatalogExpanded: Bool
     @Published var focusedPath: ProviderCatalogPath?
+    @Published var scrollToLimitCounter: UInt64 = 0
     @Published var pendingDiscardAction: AIProviderDiscardAction?
     /// Why the last save or use stopped, in the interface language of now: a language change shows it again in the
     /// new one without a restart. nil after a success, a discard or another provider.
@@ -812,6 +813,9 @@ final class AIProviderCenterState: ObservableObject {
             discardToHub()
             isCatalogExpanded = false
             focusedPath = nil
+        case .limit:
+            discardToHub()
+            scrollToLimitCounter &+= 1
         case .provider(let id):
             applyInspectProvider(id)
         }

@@ -524,6 +524,16 @@ public enum ClaudeCLI {
             DispatchQueue.global(qos: .userInitiated).async { continuation.resume(returning: work()) }
         }
     }
+
+    @MainActor
+    private static let sharedHandoverAccountReader = ClaudeAccountReader()
+
+    /// Opaque, in-memory-only Claude Code account mark for handover identity verification.
+    /// Never exposes any raw account identifier outside `GlideCore`.
+    @MainActor
+    public static func currentHandoverAccountMark() -> HandoverAccountMark {
+        HandoverAccountMark(storage: .claude(sharedHandoverAccountReader.read()))
+    }
 }
 
 /// Whom Claude Code is signed in as, as far as can be told without its credentials. In memory only.

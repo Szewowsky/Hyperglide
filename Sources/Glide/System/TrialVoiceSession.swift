@@ -22,7 +22,8 @@ struct TrialVoiceEnvironment {
     static func live(voiceModel: VoiceModelStore) -> TrialVoiceEnvironment {
         TrialVoiceEnvironment(
             openMicrophone: { uid, sink in
-                try EngineMicrophone(uid: uid, sink: sink, stillWanted: { true })
+                HeldMicrophone.queue.sync {} // Wait for any closing standby/PTT hardware before opening.
+                return try EngineMicrophone(uid: uid, sink: sink, stillWanted: { true })
             },
             makeAppleRecognizer: { locale in
                 try await SpeechEnvironment.live.makeRecognizer(locale)
@@ -618,16 +619,21 @@ final class TrialShortcutGate {
 
 // MARK: - Unified Microphone Status Indicator
 
-/// Single source of truth for whether any Hyperglide microphone (command bar or setup trial) is live.
-/// Combines both into one `isListening` stream for `StatusItemController` so no second switch exists.
+/// Single source of truth for whether any Hyperglide microphone (command bar, setup trial, standby,
+/// or Settings microphone check) is live. Combines all sources into one `isListening` stream for
+/// `StatusItemController` so the menu bar icon always shows an open microphone, even with the orb hidden.
 @MainActor
 final class ActiveMicrophoneIndicator {
     @Published private(set) var isListening = false
 
     private var barListening = false
     private var trialListening = false
+    private var standbyListening = false
+    private var microphoneCheckListening = false
     private var barCancellable: AnyCancellable?
     private var trialCancellable: AnyCancellable?
+    private var standbyCancellable: AnyCancellable?
+    private var microphoneCheckCancellable: AnyCancellable?
 
     func observeBar(_ publisher: AnyPublisher<Bool, Never>) {
         barCancellable = publisher
@@ -660,8 +666,46 @@ final class ActiveMicrophoneIndicator {
             }
     }
 
+    func observeStandby(_ publisher: AnyPublisher<Bool, Never>?) {
+        standbyCancellable?.cancel()
+        standbyCancellable = nil
+        guard let publisher else {
+            standbyListening = false
+            publish()
+            return
+        }
+        standbyCancellable = publisher
+            .removeDuplicates()
+            .sink { [weak self] active in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.standbyListening = active
+                    self.publish()
+                }
+            }
+    }
+
+    func observeMicrophoneCheck(_ publisher: AnyPublisher<Bool, Never>?) {
+        microphoneCheckCancellable?.cancel()
+        microphoneCheckCancellable = nil
+        guard let publisher else {
+            microphoneCheckListening = false
+            publish()
+            return
+        }
+        microphoneCheckCancellable = publisher
+            .removeDuplicates()
+            .sink { [weak self] active in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.microphoneCheckListening = active
+                    self.publish()
+                }
+            }
+    }
+
     private func publish() {
-        let next = barListening || trialListening
+        let next = barListening || trialListening || standbyListening || microphoneCheckListening
         if isListening != next {
             isListening = next
         }

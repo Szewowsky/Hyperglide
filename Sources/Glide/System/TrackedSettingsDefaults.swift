@@ -88,6 +88,17 @@ final class TrackedSettingsDefaults: UserDefaults, @unchecked Sendable {
         if key == "localPushToTalk" {
             return entries.contains(where: { $0.setting == "localPushToTalk" }) ? true : nil
         }
+        if key == "handoverMode" {
+            let markerModes = entries.compactMap { $0.setting == "handoverMode" ? $0.handoverMode : nil }
+            guard let strictest = markerModes.max(by: {
+                PrivacyMarkers.handoverModeRank($0) < PrivacyMarkers.handoverModeRank($1)
+            }) else { return nil }
+            let stored = backing.string(forKey: key)
+            if PrivacyMarkers.handoverModeRank(stored) > PrivacyMarkers.handoverModeRank(strictest) {
+                return stored
+            }
+            return strictest
+        }
         if let strict = PrivacyMarkerEntry.simpleStrictValues[key],
            entries.contains(where: { $0.setting == key }) {
             return strict
@@ -278,6 +289,11 @@ final class TrackedSettingsDefaults: UserDefaults, @unchecked Sendable {
                 var modes = (dict["providerImageModes"] as? [String: Any]) ?? [:]
                 modes[provider] = ProviderImageMode.never.rawValue
                 dict["providerImageModes"] = modes
+            } else if entry.setting == "handoverMode", let mode = entry.handoverMode {
+                let current = dict["handoverMode"] as? String
+                if PrivacyMarkers.handoverModeRank(current) < PrivacyMarkers.handoverModeRank(mode) {
+                    dict["handoverMode"] = mode
+                }
             } else {
                 for (key, value) in entry.strictValues(merging: dict) {
                     dict[key] = value

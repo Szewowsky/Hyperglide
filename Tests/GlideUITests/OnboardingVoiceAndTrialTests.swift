@@ -1497,17 +1497,19 @@ final class OnboardingVoiceAndTrialTests: XCTestCase {
             let firstMic = openedMics[0]
 
             NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: firstMic.notificationSource)
-            try await Task.sleep(for: .milliseconds(120))
+            // The retry comes when a busy machine gets to it: wait for the new microphone, not for a fixed time.
+            try await eventually { openedMics.count == 2 && session.phase == .recording }
 
             XCTAssertFalse(firstMic.isRunning, "N4: old microphone must be closed")
             XCTAssertEqual(session.phase, .recording, "N4: recording must resume on new input after retry")
             XCTAssertEqual(openedMics.count, 2, "N4: must reopen new microphone")
-            XCTAssertTrue(openedMics[1].isRunning)
+            let secondMic = try XCTUnwrap(openedMics.dropFirst().first, "N4: must reopen new microphone")
+            XCTAssertTrue(secondMic.isRunning)
             XCTAssertTrue(errors.isEmpty, "N4: transient route change must not emit error, got \(errors)")
 
             session.release()
-            try await Task.sleep(for: .milliseconds(50))
-            XCTAssertFalse(openedMics[1].isRunning)
+            try await eventually { !transcripts.isEmpty }
+            XCTAssertFalse(secondMic.isRunning)
             XCTAssertEqual(transcripts, ["Pokaż komendy"])
         }
 
@@ -1528,16 +1530,18 @@ final class OnboardingVoiceAndTrialTests: XCTestCase {
 
             let session = TrialVoiceSession(settings: settings, voiceModel: store, environment: env)
             session.press(engine: .appleSpeech)
-            try await Task.sleep(for: .milliseconds(30))
+            try await eventually { rig.activeAppleEngines.first?.attachedCount == 1 }
             XCTAssertEqual(rig.activeAppleEngines.first?.attachedCount, 1)
 
-            NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: openedMics[0].notificationSource)
-            try await Task.sleep(for: .milliseconds(50))
+            let firstMic = try XCTUnwrap(openedMics.first)
+            NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: firstMic.notificationSource)
+            try await eventually { openedMics.count == 2 && rig.activeAppleEngines.first?.attachedCount == 2 }
             XCTAssertEqual(session.phase, .recording)
             XCTAssertEqual(openedMics.count, 2)
             XCTAssertEqual(rig.activeAppleEngines.first?.attachedCount, 2, "N4: Apple recognizer must re-attach after route change")
+            let secondMic = try XCTUnwrap(openedMics.dropFirst().first)
             session.cancel()
-            XCTAssertFalse(openedMics[1].isRunning)
+            XCTAssertFalse(secondMic.isRunning)
         }
 
         // Case 2: All 4 reopen attempts fail -> exact localized error in PL and EN.

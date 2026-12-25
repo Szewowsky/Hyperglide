@@ -15,8 +15,14 @@ struct OrbStatus: Equatable {
         var transcribing = false
         /// The card in the bar asks for a consent.
         var asksConsent = false
-        /// The card in the bar asks where the voice may go.
+        /// The card in the bar asks where the voice may go (Apple Speech or Standby first-enable).
         var asksAboutVoice = false
+        /// Standby presentation when no higher-priority state wins.
+        var standby: OrbStandbyDisplay = .off
+        /// Short transient notice near the orb (e.g. standby toggled on/off or "Too long, say it shorter").
+        var transientNotice: String? = nil
+        /// The card in the bar asks whether another AI should finish a rate-limited task.
+        var asksHandover = false
         var clip: CommandBarClipStatus.Stage?
         var writingReply = false
         var ending: Ending?
@@ -35,14 +41,18 @@ struct OrbStatus: Equatable {
 
     @MainActor
     static func resolve(_ inputs: Inputs) -> OrbStatus {
-        let canStop = inputs.phase.isBusy || inputs.listening || inputs.clip != nil || inputs.asksConsent || inputs.asksAboutVoice
+        let standbyListening = inputs.standby == .listeningCommand
+        let isListening = inputs.listening || standbyListening
+        let canStop = inputs.phase.isBusy || isListening || inputs.clip != nil || inputs.asksConsent || inputs.asksAboutVoice || inputs.asksHandover
         func status(_ state: OrbState, _ text: String?, _ symbol: String) -> OrbStatus {
             OrbStatus(state: state, text: inputs.escapeArmed && canStop ? L10n.tr("bar.task_label.escape_armed") : text,
                       symbol: symbol, canStop: canStop)
         }
-        if inputs.asksConsent || inputs.phase == .confirming { return status(.asking, L10n.tr("orb.state.consent"), "questionmark.circle.fill") }
-        if inputs.asksAboutVoice { return status(.asking, L10n.tr("orb.state.question"), "questionmark.circle.fill") }
-        if inputs.listening { return status(.listening(level: min(max(inputs.level, 0), 1)), L10n.tr("orb.state.listening"), "mic.fill") }
+        if inputs.asksConsent || (inputs.phase == .confirming && !inputs.asksHandover && !inputs.asksAboutVoice) {
+            return status(.asking, L10n.tr("orb.state.consent"), "questionmark.circle.fill")
+        }
+        if inputs.asksAboutVoice || inputs.asksHandover { return status(.asking, L10n.tr("orb.state.question"), "questionmark.circle.fill") }
+        if isListening { return status(.listening(level: min(max(inputs.level, 0), 1)), L10n.tr("orb.state.listening"), "mic.fill") }
         switch inputs.clip {
         case .preparing, .recording: return status(.acting, L10n.tr("orb.state.recording"), "record.circle")
         case .analyzing: return status(.thinking, L10n.tr("orb.state.watching"), "sparkles")
@@ -62,7 +72,20 @@ struct OrbStatus: Equatable {
         case .done: return status(.done, L10n.tr("orb.state.done"), "checkmark")
         case .stopped: return status(.stopped, L10n.tr("orb.state.stopped"), "stop.fill")
         case .failed: return status(.failed, L10n.tr("orb.state.failed"), "exclamationmark.triangle.fill")
-        case nil: return status(.idle, nil, "")
+        case nil: break
+        }
+        if let notice = inputs.transientNotice, !notice.isEmpty {
+            return OrbStatus(state: .idle, text: notice, symbol: inputs.standby == .watching ? "ear" : "", canStop: false)
+        }
+        switch inputs.standby {
+        case .watching:
+            return OrbStatus(state: .idle, text: L10n.tr("orb.state.standby"), symbol: "ear", canStop: false)
+        case .paused:
+            return OrbStatus(state: .idle, text: L10n.tr("orb.state.standby_paused"), symbol: "mic.slash.fill", canStop: false)
+        case .listeningCommand:
+            return status(.listening(level: min(max(inputs.level, 0), 1)), L10n.tr("orb.state.listening"), "mic.fill")
+        case .off:
+            return status(.idle, nil, "")
         }
     }
 

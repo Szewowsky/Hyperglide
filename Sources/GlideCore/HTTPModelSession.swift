@@ -96,6 +96,8 @@ public final class HTTPModelSession: ClaudeSessioning {
         var text = ""
         var usage = HTTPUsage()
         var stopReason: String?
+        /// Reset date reported by Codex after `.planLimitDetected` (nil when unavailable or unreliable).
+        var planLimitReset: Date?
         /// The features left out of the request (grows when the server rejects one mid-turn).
         var disabledFeatures: Set<HTTPModelFeature>
 
@@ -563,6 +565,10 @@ public final class HTTPModelSession: ClaudeSessioning {
             effortStore.remember(effort, for: turn.config)
             turn.config.reasoningEffort = effort
             modelLog.info("\(turn.config.providerName, privacy: .public) rejected the reasoning effort for \(turn.config.model, privacy: .public); trying \(effort, privacy: .public)")
+        case .planLimitDetected:
+            outbox.append(.planLimitDetected)
+        case let .planLimitReset(resetsAt):
+            turn.planLimitReset = resetsAt
         case .finished:
             complete(turn)
         }
@@ -629,8 +635,14 @@ public final class HTTPModelSession: ClaudeSessioning {
         // The key or the configuration is gone: nothing says which connection the conversation would go on with.
         if !turn.isConfirmed { forgetConversation() }
         dropHistoryOfUnknownAccount()
+        let errorKind: TurnErrorKind?
+        if case .usageLimit = codexFailure {
+            errorKind = .planLimit(resetsAt: turn.planLimitReset)
+        } else {
+            errorKind = nil
+        }
         outbox.append(contentsOf: failureEvents(message: message, durationMs: turn.durationMs, usage: turn.usage,
-                                                reason: reason))
+                                                reason: reason, errorKind: errorKind))
         startNextTurnIfIdle()
     }
 
@@ -676,11 +688,12 @@ public final class HTTPModelSession: ClaudeSessioning {
     }
 
     private func failureEvents(message: String, durationMs: Int, usage: HTTPUsage,
-                               reason: String = TurnResult.modelAPIErrorReason) -> [ClaudeEvent] {
+                               reason: String = TurnResult.modelAPIErrorReason,
+                               errorKind: TurnErrorKind? = nil) -> [ClaudeEvent] {
         [.assistant(text: message, synthetic: true),
          .result(TurnResult(isError: true, subtype: "error", text: message, durationMs: durationMs,
                             inputTokens: usage.input, outputTokens: usage.output, cacheReadTokens: usage.cacheRead,
-                            terminalReason: reason))]
+                            terminalReason: reason, errorKind: errorKind))]
     }
 
     private func cancelTasks(of turn: ActiveTurn) {

@@ -44,6 +44,8 @@ public final class ClaudeSession: ClaudeSessioning {
     private let configProvider: @MainActor () -> ClaudeLaunchConfig?
     /// Whom Claude Code is signed in as now. Each process keeps what it was when it was launched.
     private let readAccount: @MainActor () -> ClaudeAccountMark
+    /// Clock used for `rate_limit_event` reset-date bounds and expiry (injectable for tests).
+    private let now: @MainActor () -> Date
     private let prewarmStandby: Bool
     private let standbyDelayAfterInit: Duration
     private let standbyDelayAfterPromotion: Duration
@@ -64,13 +66,15 @@ public final class ClaudeSession: ClaudeSessioning {
                   standbyDelayAfterInit: .seconds(2), standbyDelayAfterPromotion: .milliseconds(1500))
     }
 
-    /// Designated initializer with adjustable standby timing (tests use short delays) and a replaceable account.
+    /// Designated initializer with adjustable standby timing (tests use short delays), replaceable account and clock.
     init(configProvider: @escaping @MainActor () -> ClaudeLaunchConfig?,
          readAccount: @escaping @MainActor () -> ClaudeAccountMark, prewarmStandby: Bool,
-         standbyDelayAfterInit: Duration, standbyDelayAfterPromotion: Duration) {
+         standbyDelayAfterInit: Duration, standbyDelayAfterPromotion: Duration,
+         now: @escaping @MainActor () -> Date = { Date() }) {
         _ = claudeIgnoreSIGPIPE
         self.configProvider = configProvider
         self.readAccount = readAccount
+        self.now = now
         self.prewarmStandby = prewarmStandby
         self.standbyDelayAfterInit = standbyDelayAfterInit
         self.standbyDelayAfterPromotion = standbyDelayAfterPromotion
@@ -183,7 +187,7 @@ public final class ClaudeSession: ClaudeSessioning {
         // The account is read before the launch: a sign-in while the process starts counts as a change.
         let child = try ClaudeChildProcess.launch(
             id: id, config: config, account: readAccount(),
-            onEvents: { [weak self] events in self?.receive(events, fromProcess: id) },
+            onLines: { [weak self] lines in self?.receive(lines, fromProcess: id) },
             onExit: { [weak self] status, stderrTail in
                 self?.processExited(id: id, status: status, stderrTail: stderrTail)
             }
@@ -213,14 +217,44 @@ public final class ClaudeSession: ClaudeSessioning {
         }
     }
 
-    private func receive(_ events: [ClaudeEvent], fromProcess id: UInt64) {
-        for event in events {
+    private func receive(_ lines: [ClaudeDecodedLine], fromProcess id: UInt64) {
+        for decoded in lines {
+            var event = decoded.event
             if let active, active.id == id {
-                if case let .initialized(sessionID, model) = event {
+                switch event {
+                case let .initialized(sessionID, model):
                     active.initInfo = ClaudeInitInfo(sessionID: sessionID, model: model)
                     if standby == nil, standbyLaunchTask == nil {
                         scheduleStandby(after: standbyDelayAfterInit)
                     }
+                case let .rateLimit(info):
+                    // The account is read only where it matters: this runs for every streamed piece of a reply.
+                    if readAccount() == active.account {
+                        // Treat past or >8-day timestamps at receipt as unreliable (nil) so a real limit
+                        // still falls back to 1h instead of being dropped or locking out for weeks.
+                        let currentTime = now()
+                        let trusted = PlanLimitReset.trustedDate(info.resetsAt, now: currentTime)
+                        active.rateLimit = ClaudeRateLimitInfo(status: info.status, resetsAt: trusted,
+                                                               rateLimitType: info.rateLimitType)
+                        active.rateLimitExpiresAt = PlanLimitReset.effectiveDate(trusted, now: currentTime)
+                    } else {
+                        active.rateLimit = nil
+                    }
+                case .assistant:
+                    if let code = decoded.assistantErrorCode { active.turnAssistantErrorCode = code }
+                    if let status = decoded.assistantAPIErrorStatus { active.turnAssistantAPIErrorStatus = status }
+                case var .result(result):
+                    let assistantCode = active.turnAssistantErrorCode
+                    let assistantStatus = active.turnAssistantAPIErrorStatus
+                    active.turnAssistantErrorCode = nil
+                    active.turnAssistantAPIErrorStatus = nil
+                    if result.errorCode == nil { result.errorCode = assistantCode }
+                    if result.apiErrorStatus == nil { result.apiErrorStatus = assistantStatus }
+                    if readAccount() != active.account { active.rateLimit = nil }
+                    result.errorKind = Self.classifyTurnResult(result, process: active, now: now())
+                    event = .result(result)
+                default:
+                    break
                 }
                 // The handler may restart or shut down the session; re-checked for every event.
                 eventHandler?(event)
@@ -234,6 +268,28 @@ public final class ClaudeSession: ClaudeSessioning {
                 return // A retired process.
             }
         }
+    }
+
+    /// Combines the process's remembered `rate_limit_event` state with the turn's structured outcome.
+    /// Never reads `result.text`. A rejected state stays active across repeated limit failures until
+    /// replaced by another event, cleared by a successful reply, expired (at `resetsAt`, or an hour after an
+    /// event without a reliable date), invalidated by an account change, or discarded when the process ends.
+    private static func classifyTurnResult(_ result: TurnResult, process: ClaudeChildProcess, now: Date) -> TurnErrorKind? {
+        let isInterrupted = result.terminalReason == "interrupted" || result.subtype == "interrupted"
+        if !result.isError && !isInterrupted {
+            process.rateLimit = nil
+            return nil
+        }
+        guard let limit = process.rateLimit else { return nil }
+        if now >= process.rateLimitExpiresAt {
+            process.rateLimit = nil
+            return nil
+        }
+        guard limit.isRejected, !isInterrupted, result.subtype != "error_max_turns" else { return nil }
+        let code = result.errorCode?.lowercased()
+        let isLimitFailure = code == "rate_limit" || code == "rate_limit_error" || result.apiErrorStatus == 429
+        guard isLimitFailure else { return nil }
+        return .planLimit(resetsAt: limit.resetsAt)
     }
 
     private func processExited(id: UInt64, status: Int32, stderrTail: String?) {
@@ -275,6 +331,13 @@ private final class ClaudeChildProcess: @unchecked Sendable {
     @MainActor var initInfo: ClaudeInitInfo?
     /// A message was sent to it.
     @MainActor var hasMessages = false
+    /// Last `rate_limit_event` seen on this process (cleared on success, expiry, account change or exit).
+    @MainActor var rateLimit: ClaudeRateLimitInfo?
+    /// Until when `rateLimit` counts, also without a reliable date: a stale one would turn an ordinary 429 into a limit.
+    @MainActor var rateLimitExpiresAt = Date.distantPast
+    /// Sideband structured error metadata from the current turn's `assistant` message.
+    @MainActor var turnAssistantErrorCode: String?
+    @MainActor var turnAssistantAPIErrorStatus: Int?
 
     var isRunning: Bool { process.isRunning }
     var pid: Int32 { process.processIdentifier }
@@ -294,7 +357,7 @@ private final class ClaudeChildProcess: @unchecked Sendable {
     }
 
     static func launch(id: UInt64, config: ClaudeLaunchConfig, account: ClaudeAccountMark,
-                       onEvents: @escaping @MainActor @Sendable ([ClaudeEvent]) -> Void,
+                       onLines: @escaping @MainActor @Sendable ([ClaudeDecodedLine]) -> Void,
                        onExit: @escaping @MainActor @Sendable (Int32, String?) -> Void) throws -> ClaudeChildProcess {
         guard ClaudeCLI.isExecutableFile(config.executablePath) else {
             throw ClaudeSessionError.launchFailed("\(config.executablePath) is not an executable file")
@@ -337,7 +400,7 @@ private final class ClaudeChildProcess: @unchecked Sendable {
             throw ClaudeSessionError.launchFailed(error.localizedDescription)
         }
 
-        child.startStdoutReader(stdoutPipe.fileHandleForReading, onEvents: onEvents, done: stdoutDone)
+        child.startStdoutReader(stdoutPipe.fileHandleForReading, onLines: onLines, done: stdoutDone)
         Self.startStderrReader(stderrPipe.fileHandleForReading, tail: stderrTail, done: stderrDone, id: id)
         return child
     }
@@ -374,28 +437,28 @@ private final class ClaudeChildProcess: @unchecked Sendable {
         try? stdin.close()
     }
 
-    private func startStdoutReader(_ handle: FileHandle, onEvents: @escaping @MainActor @Sendable ([ClaudeEvent]) -> Void,
+    private func startStdoutReader(_ handle: FileHandle, onLines: @escaping @MainActor @Sendable ([ClaudeDecodedLine]) -> Void,
                                    done: DispatchSemaphore) {
         // Holds the child weakly: a reader must not keep stdin open (and the CLI alive) on its own.
         let thread = Thread { [weak self] in
             var splitter = ClaudeLineSplitter()
             func deliver(_ lines: [String]) {
-                var events: [ClaudeEvent] = []
-                events.reserveCapacity(lines.count)
+                var decodedLines: [ClaudeDecodedLine] = []
+                decodedLines.reserveCapacity(lines.count)
                 for line in lines {
-                    guard let event = ClaudeStreamDecoder.decode(line: line) else { continue }
-                    if case let .controlRequest(requestID, subtype) = event {
+                    guard let decoded = ClaudeStreamDecoder.decodeLine(line) else { continue }
+                    if case let .controlRequest(requestID, subtype) = decoded.event {
                         // We run without tools, so nothing should ask; decline at once so the CLI never waits.
                         self?.write {
                             ClaudeStreamEncoder.controlError(requestID: requestID,
                                                              message: "Hyperglide doesn't support \(subtype.isEmpty ? "this request" : subtype)")
                         }
                     }
-                    events.append(event)
+                    decodedLines.append(decoded)
                 }
-                guard !events.isEmpty else { return }
-                let batch = events
-                DispatchQueue.main.async { MainActor.assumeIsolated { onEvents(batch) } }
+                guard !decodedLines.isEmpty else { return }
+                let batch = decodedLines
+                DispatchQueue.main.async { MainActor.assumeIsolated { onLines(batch) } }
             }
             ClaudePipeReading.readUntilEOF(handle) { chunk in
                 deliver(splitter.append(chunk))

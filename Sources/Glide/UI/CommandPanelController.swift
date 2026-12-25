@@ -14,6 +14,7 @@ final class CommandPanelController: PanelPresenting {
     let model: CommandPanelModel
     /// Where the bar reads and writes the reasoning level (the model goes through the delegate).
     private let settings: AppSettings
+    private let defaults: UserDefaults
     private let studioMode: GlideStudioMode
     private let keys: APIKeyStore
     /// Codex's account as the menu and the connection read it (local state only: never a request).
@@ -80,6 +81,43 @@ final class CommandPanelController: PanelPresenting {
 
     /// When the card asking about Apple Speech came up (`uptime`), while it is up.
     private var appleSpeechShownUptime: TimeInterval?
+    private var standbyConsentShownUptime: TimeInterval?
+    private var standbyConsentTimeoutTask: Task<Void, Never>?
+    private var standbyConsentCallbacks: (onTurnOn: () -> Void, onDownload: () -> Void, onCancel: (Bool) -> Void)?
+    /// Monotonic counter incremented every time any question card is shown or hidden.
+    /// Captured at standby utterance start so a question appearing and disappearing mid-utterance
+    /// still invalidates the transcript even when both start and end tokens are nil.
+    private(set) var questionChangeCounter: UInt64 = 0
+    /// Active handover card continuation and timing guards (0.4 s from show AND 0.4 s from becoming ready).
+    private var handoverContinuation: CheckedContinuation<HandoverChoice, Never>?
+    private var handoverToken: UUID? {
+        didSet { if handoverToken != oldValue { onHandoverCardChange(handoverToken) } }
+    }
+    /// The plan-limit card opened (its identifier) or closed (nil).
+    var onHandoverCardChange: (UUID?) -> Void = { _ in }
+    /// The limit is over: nobody stands in anymore.
+    var onSubstitutionExpired: () -> Void = {}
+    private var wasKeyBeforeHandover = false
+    private var handoverShownUptime: TimeInterval?
+    private var handoverReadyUptime: TimeInterval?
+    private var handoverCountdownTask: Task<Void, Never>?
+    private var handoverTimeoutSeconds: TimeInterval = 60
+    /// Single timer clearing `model.activeSubstitution` once `resetsAt + 1 min` passes (no polling).
+    private var substitutionExpiryTask: Task<Void, Never>?
+    private var pendingHandoverErrorKind: CommandBarErrorKind?
+    private var pendingBothFailedInfo: (primaryReason: String, successorReason: String,
+                                        limitedProvider: LimitedProvider?, resetsAt: Date?,
+                                        resetDateIsTrusted: Bool)?
+    private var pendingHandoverDecline: (successorName: String, reason: HandoverDeclineReason)?
+    private var suppressAutoShowForHandoverDecline = false
+    /// Posts VoiceOver announcements for end-of-task handover outcomes. Tests replace it.
+    var postAnnouncement: @MainActor (String) -> Void = { AccessibilityNotification.Announcement($0).post() }
+    /// Wall clock for substitution expiry and card date formatting. Tests replace it.
+    var nowDate: @MainActor () -> Date = { Date() }
+    /// Sleeps for handover countdown bucket transitions. Tests replace it.
+    var sleepForHandoverCountdown: @MainActor (TimeInterval) async throws -> Void = { seconds in
+        try await Task.sleep(for: .seconds(seconds))
+    }
     /// "Użyj tylko modelu na Macu" on the Apple Speech card, after `.denied` was saved. The app sets up the on-Mac
     /// push-to-talk or opens the voice settings; it never downloads by itself, listens or runs anything again.
     var onUseLocalSpeech: () -> Void = {}
@@ -156,10 +194,12 @@ final class CommandPanelController: PanelPresenting {
 
     init(settings: AppSettings, offscreen: Bool = CommandLine.arguments.contains("--panel-snapshot"),
          voiceModel: VoiceModelStore? = nil, keys: APIKeyStore? = nil,
-         studioMode: GlideStudioMode? = nil, codexAccounts: CodexAccountTracker = .shared) {
+         studioMode: GlideStudioMode? = nil, codexAccounts: CodexAccountTracker = .shared,
+         defaults: UserDefaults = .standard) {
         isSnapshotMode = offscreen
         self.codexAccounts = codexAccounts
         self.settings = settings
+        self.defaults = defaults
         let resolvedStudio = studioMode ?? .shared
         self.studioMode = resolvedStudio
         let resolvedKeys: APIKeyStore
@@ -179,7 +219,7 @@ final class CommandPanelController: PanelPresenting {
         self.keys = resolvedKeys
         model = CommandPanelModel(modelID: settings.barModelID)
         let saved = offscreen ? nil
-            : UserDefaults.standard.string(forKey: CommandBarAnchor.defaultsKey).flatMap(CommandBarAnchor.init(rawValue:))
+            : defaults.string(forKey: CommandBarAnchor.defaultsKey).flatMap(CommandBarAnchor.init(rawValue:))
         model.anchor = saved ?? .center
         model.hotKeyName = settings.hotKey.displayName
         model.pushToTalk = settings.pushToTalk
@@ -195,10 +235,10 @@ final class CommandPanelController: PanelPresenting {
         wireModel()
 
         settings.$model
-            .combineLatest(settings.$aiActivationState)
-            .sink { [weak self] id, activationState in
+            .combineLatest(settings.$aiActivationState, settings.$activeAgentModelOverride)
+            .sink { [weak self] id, activationState, override in
                 guard let self else { return }
-                let effective = activationState == .activated ? id : AppSettings.unselectedModelID
+                let effective = activationState == .activated ? (override ?? id) : AppSettings.unselectedModelID
                 self.setModel(effective)
             }
             .store(in: &subscriptions)
@@ -381,6 +421,7 @@ final class CommandPanelController: PanelPresenting {
         UIActivation.startTracking()
     }
 
+    var panelWindowForTesting: NSWindow { panel }
     var panelSharingTypeForTesting: NSWindow.SharingType { panel.sharingType }
 
     var onPanelSharingTypeChangeForTesting: ((NSWindow.SharingType) -> Void)? {
@@ -393,7 +434,8 @@ final class CommandPanelController: PanelPresenting {
     }
 
     private func isDecisionVisible(surface: CommandBarSurface? = nil) -> Bool {
-        hasPendingConfirmation || model.confirmation != nil || model.appleSpeechRequestID != nil || (surface ?? model.surface) == .confirming
+        hasPendingConfirmation || model.confirmation != nil || model.appleSpeechRequestID != nil
+            || model.standbyConsentCard != nil || model.handoverOffer != nil || (surface ?? model.surface) == .confirming
     }
 
     /// True while the action confirmation card's steer row holds or is receiving private bar text
@@ -411,6 +453,7 @@ final class CommandPanelController: PanelPresenting {
 
     private func targetSharingType(forDecision decision: Bool,
                                    isAppleSpeech: Bool? = nil,
+                                   isHandover: Bool? = nil,
                                    barAllowed: Bool? = nil,
                                    confirmationAllowed: Bool? = nil,
                                    input: String? = nil,
@@ -421,8 +464,9 @@ final class CommandPanelController: PanelPresenting {
         let effectiveConfirmationAllowed = confirmationAllowed ?? studioMode.showConfirmationInCapture
         if decision {
             guard effectiveConfirmationAllowed else { return .none }
-            let appleSpeech = isAppleSpeech ?? (model.appleSpeechRequestID != nil)
-            if !appleSpeech,
+            let fieldlessDecision = isAppleSpeech ?? (model.appleSpeechRequestID != nil || model.standbyConsentCard != nil)
+            let handover = isHandover ?? (model.handoverOffer != nil)
+            if !fieldlessDecision,
                !effectiveBarAllowed,
                hasPrivateBarContentOnConfirmation(input: input,
                                                   isListening: isListening,
@@ -430,6 +474,7 @@ final class CommandPanelController: PanelPresenting {
                                                   isComposingText: isComposingText) {
                 return .none
             }
+            _ = handover
             return .readOnly
         }
         return effectiveBarAllowed ? .readOnly : .none
@@ -561,6 +606,22 @@ final class CommandPanelController: PanelPresenting {
         if model.confirmationPrivateInCapture != showsPrivate {
             model.confirmationPrivateInCapture = showsPrivate
         }
+        let hasHandover = handoverContinuation != nil || handoverToken != nil || model.handoverOffer != nil
+        let handoverTarget = targetSharingType(forDecision: true,
+                                               isAppleSpeech: false,
+                                               isHandover: true,
+                                               barAllowed: effectiveBarAllowed,
+                                               confirmationAllowed: effectiveConfirmationAllowed,
+                                               input: input,
+                                               isListening: isListening,
+                                               liveTranscript: liveTranscript,
+                                               isComposingText: isComposingText)
+        let showsHandoverPrivate = hasHandover
+            && handoverTarget == .none
+            && (effectiveActive || effectiveBarAllowed || effectiveConfirmationAllowed)
+        if model.handoverPrivateInCapture != showsHandoverPrivate {
+            model.handoverPrivateInCapture = showsHandoverPrivate
+        }
     }
 
     private func configurePanel() {
@@ -613,8 +674,13 @@ final class CommandPanelController: PanelPresenting {
             guard let self else { return }
             // Stopping answers a pending confirmation with no (the task ends either way), and withdraws the Apple Speech
             // card (nothing saved: the answer stays undecided).
+            if self.model.handoverOffer != nil && (self.model.isListening || self.model.clipStatus != nil) {
+                self.delegate?.panelCancelledVoice()
+            }
             self.resolveConfirmation(false, restoreFocus: false)
             self.cancelAppleSpeechConsent()
+            self.cancelStandbyConsent()
+            self.resolveHandover(.stop, restoreFocus: false)
             self.delegate?.panelRequestedStop()
         }
         model.onToggleVoice = { [weak self] in self?.delegate?.panelToggledVoice() }
@@ -628,6 +694,8 @@ final class CommandPanelController: PanelPresenting {
             // While a picked model is checked the error, its instruction and the field stay as they are.
             guard let self, !self.isCheckingModel, let instruction = self.model.retryInstruction else { return }
             self.model.errorDismissed = true
+            self.model.errorKind = .standard
+            self.model.stoppedHeadlineOverride = nil
             self.delegate?.panelSubmitted(instruction)
             self.resignKeyFocus()
         }
@@ -660,6 +728,8 @@ final class CommandPanelController: PanelPresenting {
             self?.answerConfirmation(id, approved: approved)
         }
         model.onAppleSpeechAnswer = { [weak self] id, choice in self?.answerAppleSpeechConsent(id, choice: choice) }
+        model.onStandbyConsentAnswer = { [weak self] id, choice in self?.answerStandbyConsent(id, choice: choice) }
+        model.onHandoverAnswer = { [weak self] id, choice in self?.answerHandover(id, choice: choice) }
         model.onPermissionPrimaryAction = { [weak self] notice in self?.onPermissionPrimaryAction?(notice) }
         model.onPermissionSecondaryAction = { [weak self] notice in self?.onPermissionSecondaryAction?(notice) }
         model.onPermissionNotNow = { [weak self] requirement in self?.onPermissionNotNow?(requirement) }
@@ -714,20 +784,97 @@ final class CommandPanelController: PanelPresenting {
         model.onStop()
     }
 
-    /// A confirmation or the Apple Speech card is waiting for an answer (the shortcut then focuses the bar
-    /// instead of hiding it, and nothing hides it by itself).
+    /// A confirmation, handover card, Apple Speech card, or Standby card is waiting for an answer
+    /// (the shortcut then focuses the bar instead of hiding it, and nothing hides it by itself).
     var hasPendingConfirmation: Bool {
         confirmContinuation != nil || confirmToken != nil || model.appleSpeechRequestID != nil
+            || model.standbyConsentCard != nil
+            || handoverContinuation != nil || handoverToken != nil || model.handoverOffer != nil
     }
 
     /// The card asking whether the voice may go to Apple Speech is waiting (R6).
     var hasPendingAppleSpeechConsent: Bool { model.appleSpeechRequestID != nil }
+
+    /// The first-enable Standby card is waiting (C1).
+    var hasPendingStandbyConsent: Bool { model.standbyConsentCard != nil }
+
+    /// The card asking whether another AI may finish a rate-limited task is waiting (Preview 10).
+    var hasPendingHandover: Bool {
+        confirmContinuation == nil && model.appleSpeechRequestID == nil
+            && (handoverContinuation != nil || handoverToken != nil || model.handoverOffer != nil)
+    }
+
+    /// Identifies the single currently open question card (if any) so standby speech stays bound to it.
+    func currentQuestionToken() -> StandbyQuestionToken? {
+        if let id = model.confirmationID, confirmContinuation != nil || model.confirmation != nil {
+            return StandbyQuestionToken(kind: .actionConfirmation, id: id)
+        }
+        if let id = handoverToken ?? model.handoverRequestID,
+           handoverContinuation != nil || model.handoverOffer != nil {
+            return StandbyQuestionToken(kind: .limitHandover, id: id)
+        }
+        if let id = model.appleSpeechRequestID {
+            return StandbyQuestionToken(kind: .appleSpeechConsent, id: id)
+        }
+        if let id = model.standbyConsentCard?.id {
+            return StandbyQuestionToken(kind: .standbyConsent, id: id)
+        }
+        return nil
+    }
+
+    /// Captures both the currently open question token and the monotonic question transition counter.
+    func currentQuestionSnapshot() -> StandbyQuestionSnapshot {
+        StandbyQuestionSnapshot(token: currentQuestionToken(), changeCount: questionChangeCounter)
+    }
+
+    private func noteQuestionVisibilityChanged() {
+        questionChangeCounter &+= 1
+    }
+
+    private static func isStandbyModelBusy(_ status: StandbyModelStatus) -> Bool {
+        switch status {
+        case .downloading, .preparing: return true
+        default: return false
+        }
+    }
+
+    /// Declines ONLY the specific open question matching `token` (called from standby voice refusal).
+    func declineQuestion(token: StandbyQuestionToken) {
+        guard currentQuestionToken() == token else { return }
+        switch token.kind {
+        case .actionConfirmation:
+            resolveConfirmation(false)
+        case .limitHandover:
+            resolveHandover(.stop)
+        case .appleSpeechConsent:
+            cancelAppleSpeechConsent()
+        case .standbyConsent:
+            cancelStandbyConsent(cancelDownload: true)
+        }
+    }
+
+    /// Shows "Zatwierdź kliknięciem" / "Approve with a click" on the matching open question card without approving or sending anything.
+    func showVoiceApproveByClick(token: StandbyQuestionToken) {
+        guard currentQuestionToken() == token else { return }
+        let message = L10n.tr("standby.approve_by_click")
+        switch token.kind {
+        case .actionConfirmation:
+            model.confirmationVoiceRefusal = message
+        case .limitHandover:
+            model.handoverNotice = .approveByClick
+        case .appleSpeechConsent:
+            model.appleSpeechVoiceRefusal = message
+        case .standbyConsent:
+            model.standbyConsentCard?.voiceRefusal = message
+        }
+    }
 
     func show() {
         showPanel(checkPermissionNotice: true)
     }
 
     private func showPanel(checkPermissionNotice: Bool) {
+        pruneExpiredSubstitution()
         if checkPermissionNotice {
             clearPermissionNoticeIfNowGranted()
         }
@@ -785,6 +932,15 @@ final class CommandPanelController: PanelPresenting {
         }
         resolveConfirmation(false, restoreFocus: false)
         cancelAppleSpeechConsent()
+        // A download started on the standby card goes on, but the card closes: a question left open behind a hidden bar would
+        // keep the shortcut from listening. "Turn on standby" shows the card again with the progress.
+        cancelStandbyConsent(cancelDownload: false)
+        if model.handoverOffer != nil {
+            suppressAutoShowForHandoverDecline = true
+            resolveHandover(.stop, restoreFocus: false)
+        } else {
+            resolveHandover(.stop, restoreFocus: false)
+        }
         // Hiding ends listening and a clip being recorded; a clip already sent keeps going and its
         // description brings the bar back.
         if model.isListening || model.clipStatus?.isCapturing == true {
@@ -1210,6 +1366,9 @@ final class CommandPanelController: PanelPresenting {
         }
         if model.phase != phase { model.phase = phase }
         if phase.isBusy {
+            model.stoppedHeadlineOverride = nil
+            pendingHandoverDecline = nil
+            suppressAutoShowForHandoverDecline = false
             clearSettlingTranscript()
         } else {
             activityTask?.cancel()
@@ -1223,6 +1382,24 @@ final class CommandPanelController: PanelPresenting {
             } else {
                 disarmEscape()
             }
+        }
+        if !phase.isBusy, let decline = pendingHandoverDecline {
+            pendingHandoverDecline = nil
+            let suppressed = suppressAutoShowForHandoverDecline
+            suppressAutoShowForHandoverDecline = false
+            model.outcome = .stopped
+            let seconds = String(Int(handoverTimeoutSeconds))
+            let headline = decline.reason == .noAnswer
+                ? L10n.format("limit.stopped_no_answer", seconds, decline.successorName)
+                : L10n.format("limit.stopped", decline.successorName)
+            model.stoppedHeadlineOverride = headline
+            postAnnouncement(headline)
+            if !suppressed && !isVisible {
+                model.autoShown = true
+                show()
+            }
+            startCollapseTimer()
+            return
         }
         guard wasBusy, !phase.isBusy else { return }
         if case .error = phase {
@@ -1279,7 +1456,56 @@ final class CommandPanelController: PanelPresenting {
     }
 
     func agentError(_ text: String) {
+        if let kind = pendingHandoverErrorKind {
+            pendingHandoverErrorKind = nil
+            switch kind {
+            case .bothFailed:
+                let info = pendingBothFailedInfo
+                pendingBothFailedInfo = nil
+                model.errorKind = .bothFailed
+                let detail: String
+                if let info {
+                    let primaryLine: String
+                    if let limitedProvider = info.limitedProvider {
+                        primaryLine = HandoverLimitFormatting.exhaustedReason(
+                            for: limitedProvider,
+                            resetsAt: info.resetsAt,
+                            resetDateIsTrusted: info.resetDateIsTrusted,
+                            now: nowDate(),
+                            language: L10n.currentLanguage
+                        )
+                    } else {
+                        primaryLine = info.primaryReason
+                    }
+                    detail = "\(primaryLine)\n\(info.successorReason)"
+                } else {
+                    detail = text
+                }
+                model.append(.error, detail)
+                postAnnouncement("\(L10n.tr("bar.headline.error_task")). \(detail)")
+            case let .unknownCritical(operations, successorName):
+                model.errorKind = .unknownCritical(operations: operations, successorName: successorName)
+                let detail = L10n.format("limit.check.detail", successorName)
+                model.append(.error, detail)
+                let headline = HandoverLimitFormatting.unknownCriticalHeadline(for: operations,
+                                                                               language: L10n.currentLanguage)
+                postAnnouncement("\(headline). \(detail)")
+            case .limitNoSuccessor:
+                model.errorKind = .limitNoSuccessor
+                model.append(.error, text)
+                postAnnouncement("\(L10n.tr("bar.headline.error_task")). \(text)")
+            case .standard:
+                model.errorKind = .standard
+                model.append(.error, text)
+            }
+            return
+        }
+        model.errorKind = .standard
         model.append(.error, text)
+    }
+
+    func agentDismissConfirmation() {
+        resolveConfirmation(false, restoreFocus: false)
     }
 
     func agentConfirm(_ question: String) async -> Bool {
@@ -1306,15 +1532,19 @@ final class CommandPanelController: PanelPresenting {
         let wasKey = confirmContinuation != nil ? wasKeyBeforeConfirm : (isVisible && isKey)
         isTransitioningCaptureContent = true
         resolveConfirmation(false, restoreFocus: false, forReplacement: true)
-        // One card at a time: the question replaces the Apple Speech card (withdrawn, nothing saved).
+        // One card at a time: the question replaces the Apple Speech or Standby card (withdrawn, nothing saved).
         cancelAppleSpeechConsent(forReplacement: true)
+        cancelStandbyConsent(forReplacement: true)
+        resolveHandover(.stop, restoreFocus: false, forReplacement: true)
         let token = UUID()
         let shownAt = uptime()
         confirmToken = token
         wasKeyBeforeConfirm = wasKey
         confirmShownUptime = shownAt
         model.confirmationID = token
+        noteQuestionVisibilityChanged()
         if model.confirmationAttemptRefused { model.confirmationAttemptRefused = false }
+        if model.confirmationVoiceRefusal != nil { model.confirmationVoiceRefusal = nil }
         model.confirmationAnswer = answer
         model.confirmationPrompt = prompt
         model.confirmationSource = source
@@ -1376,6 +1606,7 @@ final class CommandPanelController: PanelPresenting {
     /// notes stay; words the previous change put back (`instructionNotSent`) and nobody edited since go.
     func connectionChanged(unsent: String?) {
         resolveConfirmation(false, restoreFocus: false)
+        resolveHandover(.stop, restoreFocus: false)
         if let restored = restoredForPreviousConnection {
             restoredForPreviousConnection = nil
             if model.input == restored { model.input = "" }
@@ -1428,6 +1659,12 @@ final class CommandPanelController: PanelPresenting {
         model.outcome = nil
         model.stopRequested = false
         model.errorDismissed = false
+        model.errorKind = .standard
+        model.stoppedHeadlineOverride = nil
+        pendingHandoverErrorKind = nil
+        pendingBothFailedInfo = nil
+        pendingHandoverDecline = nil
+        suppressAutoShowForHandoverDecline = false
         disarmEscape()
         clearSettlingTranscript()
         model.taskStartedAt = Date()
@@ -1475,8 +1712,31 @@ final class CommandPanelController: PanelPresenting {
 
     private func handleReturn() {
         let text = model.input.trimmingCharacters(in: .whitespacesAndNewlines)
-        // The Apple Speech card has no field: Return never allows, declines or sends; the draft and history stay.
+        // The Apple Speech and Standby cards have no field: Return never allows, declines or sends.
         if model.appleSpeechRequestID != nil { return }
+        if model.standbyConsentCard != nil {
+            model.standbyConsentCard?.attemptRefused = true
+            return
+        }
+        // The handover card has no field: Return NEVER approves. Only an unmodified Return on focused Stop stops.
+        if model.handoverOffer != nil {
+            let rawEvent = currentInputEvent()
+            if let rawEvent, UISyntheticInputFilter.isSynthetic(rawEvent) {
+                if model.handoverNotice != .attemptRefused { model.handoverNotice = .attemptRefused }
+                return
+            }
+            if model.handoverFocus == .stop,
+               let rawEvent,
+               rawEvent.type == .keyDown,
+               (rawEvent.keyCode == 36 || rawEvent.keyCode == 76),
+               rawEvent.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+               !rawEvent.isARepeat {
+                resolveHandover(.stop)
+                return
+            }
+            if model.handoverNotice != .attemptRefused { model.handoverNotice = .attemptRefused }
+            return
+        }
         if confirmContinuation != nil {
             let rawEvent = currentInputEvent()
             if let rawEvent, UISyntheticInputFilter.isSynthetic(rawEvent) {
@@ -1568,9 +1828,21 @@ final class CommandPanelController: PanelPresenting {
             refocusAfterMenu()
             return
         }
-        // The Apple Speech card closes without an answer: nothing is saved, it asks again at the next attempt.
+        // The Apple Speech or Standby card closes without an answer: nothing is saved, microphone stays closed.
         if model.appleSpeechRequestID != nil {
             cancelAppleSpeechConsent()
+            return
+        }
+        if model.standbyConsentCard != nil {
+            cancelStandbyConsent(cancelDownload: true)
+            return
+        }
+        // The handover card stops immediately on Escape (nothing goes to the successor), and ends any active recording.
+        if model.handoverOffer != nil {
+            if model.isListening || model.clipStatus != nil {
+                delegate?.panelCancelledVoice()
+            }
+            resolveHandover(.stop)
             return
         }
         // A confirmation is answered first. Then the microphone goes off: a model check may have started by itself
@@ -1650,8 +1922,11 @@ final class CommandPanelController: PanelPresenting {
         toggleVoiceFromKeyboard()
     }
 
-    /// Tab, Space, Return and Escape for the card's two buttons, from an empty field on. Any other event goes its usual way.
+    /// Tab, Space, Return and Escape for the card's buttons. Any other event goes its usual way.
     private func handleConfirmationEvent(_ event: NSEvent) -> Bool {
+        if model.handoverOffer != nil, let id = handoverToken, isKey, model.surface == .confirming {
+            return handleHandoverEvent(event, id: id)
+        }
         guard confirmContinuation != nil, let id = confirmToken, isKey, model.surface == .confirming else { return false }
         if event.type == .leftMouseDown, model.confirmationFocus != nil { model.confirmationFocus = nil }
         guard event.type == .keyDown, model.input.isEmpty, !panel.isComposingText,
@@ -1747,12 +2022,16 @@ final class CommandPanelController: PanelPresenting {
             }
             isTransitioningCaptureContent = true
         }
-        if hadConfirmation { decisionClearedUptime = uptime() }
+        if hadConfirmation {
+            decisionClearedUptime = uptime()
+            noteQuestionVisibilityChanged()
+        }
         confirmContinuation = nil
         confirmToken = nil
         confirmShownUptime = nil
         if model.confirmationID != nil { model.confirmationID = nil }
         if model.confirmationAttemptRefused { model.confirmationAttemptRefused = false }
+        if model.confirmationVoiceRefusal != nil { model.confirmationVoiceRefusal = nil }
         if model.confirmation != nil { model.confirmation = nil }
         if model.confirmationPrompt != nil { model.confirmationPrompt = nil }
         if model.confirmationSource != .app { model.confirmationSource = .app }
@@ -1769,6 +2048,301 @@ final class CommandPanelController: PanelPresenting {
         guard let continuation else { return }
         continuation.resume(returning: approved)
         if restoreFocus && (approved || !wasKeyBeforeConfirm) { resignKeyFocus() }
+    }
+
+    /// Tab, Space, Return, and Escape on the handover card. No text field exists, so Return never approves.
+    private func handleHandoverEvent(_ event: NSEvent, id: UUID) -> Bool {
+        if event.type == .leftMouseDown, model.handoverFocus != nil { model.handoverFocus = nil }
+        guard event.type == .keyDown else { return false }
+        let mods = event.modifierFlags.intersection([.command, .control, .option])
+        if event.keyCode == 48, mods.isEmpty {
+            moveHandoverFocus(back: event.modifierFlags.contains(.shift))
+            return true
+        }
+        if event.keyCode == 36 || event.keyCode == 76 {
+            handleReturn()
+            return true
+        }
+        if event.keyCode == 53, mods.isEmpty {
+            handleEscape()
+            return true
+        }
+        if event.keyCode == 49, mods.isEmpty {
+            guard !event.isARepeat, let button = model.handoverFocus else { return true }
+            switch button {
+            case .stop: answerHandover(id, choice: .stop)
+            case .untilReset: answerHandover(id, choice: .untilReset)
+            case .thisTask: answerHandover(id, choice: .thisTaskOnly)
+            }
+            return true
+        }
+        // Keep Cmd shortcuts (e.g. Cmd+Q, Cmd+,) working; swallow plain typing so nothing leaks.
+        return mods.isEmpty
+    }
+
+    /// Cycles Tab focus across enabled handover buttons (`stop`, `untilReset`, `thisTask`).
+    private func moveHandoverFocus(back: Bool) {
+        let isReady = model.handoverOffer?.readiness == .ready
+        let stops: [HandoverButton] = isReady ? [.stop, .untilReset, .thisTask] : [.stop]
+        let next: HandoverButton
+        if let current = model.handoverFocus, let index = stops.firstIndex(of: current) {
+            next = stops[(index + (back ? stops.count - 1 : 1)) % stops.count]
+        } else {
+            next = back ? stops[stops.count - 1] : stops[0]
+        }
+        model.handoverFocus = next
+    }
+
+    // MARK: - Plan-limit handover card (Preview 10)
+
+    func agentAskHandover(_ offer: HandoverOffer) async -> HandoverChoice {
+        if Task.isCancelled { return .stop }
+        let decisionTarget = targetSharingType(forDecision: true, isAppleSpeech: false, isHandover: true)
+        let barTarget = targetSharingType(forDecision: false)
+        if decisionTarget == .none || barTarget == .none {
+            hidePanelFromCaptureImmediately()
+        }
+        let wasKey = handoverContinuation != nil ? wasKeyBeforeHandover : (confirmContinuation != nil ? wasKeyBeforeConfirm : (isVisible && isKey))
+        isTransitioningCaptureContent = true
+        resolveConfirmation(false, restoreFocus: false, forReplacement: true)
+        cancelAppleSpeechConsent(forReplacement: true)
+        cancelStandbyConsent(forReplacement: true)
+        resolveHandover(.stop, restoreFocus: false, forReplacement: true)
+
+        let token = UUID()
+        let shownAt = uptime()
+        handoverToken = token
+        wasKeyBeforeHandover = wasKey
+        handoverShownUptime = shownAt
+        handoverReadyUptime = (offer.readiness == .ready) ? shownAt : nil
+        handoverTimeoutSeconds = max(1, offer.timeoutSeconds)
+        model.handoverRequestID = token
+        noteQuestionVisibilityChanged()
+        model.handoverNotice = .none
+        model.handoverFocus = nil
+        model.handoverShownAtDate = nowDate()
+        model.handoverCountdownBucket = HandoverLimitFormatting.countdownBucket(
+            remainingSeconds: handoverTimeoutSeconds,
+            timeoutSeconds: handoverTimeoutSeconds
+        )
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            model.handoverOffer = offer
+        }
+        isTransitioningCaptureContent = false
+        applyCaptureVisibility(contentChanged: true)
+        startHandoverCountdown(token: token, timeoutSeconds: handoverTimeoutSeconds)
+        if wasKey { focusInput() } else { show() }
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard !Task.isCancelled, handoverToken == token else {
+                    if handoverToken == token {
+                        resolveHandover(.stop, restoreFocus: false)
+                    }
+                    continuation.resume(returning: .stop)
+                    return
+                }
+                handoverContinuation = continuation
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self, self.handoverToken == token else { return }
+                self.resolveHandover(.stop, restoreFocus: false)
+            }
+        }
+    }
+
+    func agentHandoverReadinessChanged(_ state: HandoverReadinessState) {
+        guard var offer = model.handoverOffer else { return }
+        let wasReady = offer.readiness == .ready
+        offer.readiness = state
+        model.handoverOffer = offer
+        switch state {
+        case .ready:
+            if !wasReady {
+                handoverReadyUptime = uptime()
+            }
+        case .checking, .failed:
+            handoverReadyUptime = nil
+            if model.handoverFocus == .untilReset || model.handoverFocus == .thisTask {
+                model.handoverFocus = nil
+            }
+        }
+    }
+
+    func agentHandoverStatus(_ notice: HandoverNotice) {
+        switch notice {
+        case .finishingCurrentStep:
+            agentActivity(L10n.tr("limit.activity.finishing_step"))
+        case let .takingOver(successor):
+            agentActivity(L10n.format("limit.activity.taking_over", successor.providerName))
+            model.appendHandoverLine(successorName: successor.providerName)
+        case .chooseOnCard:
+            if model.handoverOffer != nil {
+                model.handoverNotice = .chooseOnCard
+            }
+        case let .readinessFailed(reason):
+            if var offer = model.handoverOffer {
+                offer.readiness = .failed(reason)
+                model.handoverOffer = offer
+                handoverReadyUptime = nil
+                if model.handoverFocus == .untilReset || model.handoverFocus == .thisTask {
+                    model.handoverFocus = nil
+                }
+            }
+        case let .unknownCriticalOutcome(operations, successor):
+            pendingHandoverErrorKind = .unknownCritical(operations: operations, successorName: successor.providerName)
+        case let .declined(successor, reason):
+            pendingHandoverDecline = (successor.providerName, reason)
+        case let .bothFailed(primaryReason, successorReason, limitedProvider, resetsAt, resetDateIsTrusted):
+            pendingHandoverErrorKind = .bothFailed
+            pendingBothFailedInfo = (primaryReason, successorReason, limitedProvider, resetsAt, resetDateIsTrusted)
+        case .limitReachedNoSuccessor:
+            pendingHandoverErrorKind = .limitNoSuccessor
+        }
+    }
+
+    func agentHandoverSubstitutionChanged(_ substitution: HandoverSubstitution?) {
+        substitutionExpiryTask?.cancel()
+        substitutionExpiryTask = nil
+        if let substitution,
+           substitution.scope == .untilReset,
+           nowDate() >= substitution.resetsAt.addingTimeInterval(AgentHandoverStore.returnBufferInterval) {
+            if model.activeSubstitution != nil { model.activeSubstitution = nil }
+            return
+        }
+        if model.activeSubstitution != substitution {
+            model.activeSubstitution = substitution
+        }
+        if let substitution, substitution.scope == .untilReset {
+            scheduleSubstitutionExpiry(for: substitution)
+        }
+    }
+
+    /// Withdraws the open handover card as `.stop` (e.g. Escape from outside, Stop, hiding).
+    func cancelHandover() {
+        resolveHandover(.stop)
+    }
+
+    /// Clears `model.activeSubstitution` once `resetsAt + 1 min` has passed.
+    func pruneExpiredSubstitution() {
+        guard let sub = model.activeSubstitution, sub.scope == .untilReset else { return }
+        if nowDate() >= sub.resetsAt.addingTimeInterval(AgentHandoverStore.returnBufferInterval) {
+            substitutionExpiryTask?.cancel()
+            substitutionExpiryTask = nil
+            model.activeSubstitution = nil
+            onSubstitutionExpired()
+        }
+    }
+
+    private func scheduleSubstitutionExpiry(for substitution: HandoverSubstitution) {
+        let expiresAt = substitution.resetsAt.addingTimeInterval(AgentHandoverStore.returnBufferInterval)
+        let delay = max(0, expiresAt.timeIntervalSince(nowDate()))
+        substitutionExpiryTask?.cancel()
+        substitutionExpiryTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            self?.pruneExpiredSubstitution()
+        }
+    }
+
+    private func startHandoverCountdown(token: UUID, timeoutSeconds: TimeInterval) {
+        handoverCountdownTask?.cancel()
+        let sleep = sleepForHandoverCountdown
+        handoverCountdownTask = Task { @MainActor [weak self] in
+            while let self, self.handoverToken == token, let shownAt = self.handoverShownUptime {
+                let remaining = max(0, timeoutSeconds - (self.uptime() - shownAt))
+                let bucket = HandoverLimitFormatting.countdownBucket(remainingSeconds: remaining,
+                                                                     timeoutSeconds: timeoutSeconds)
+                if self.model.handoverCountdownBucket != bucket {
+                    self.model.handoverCountdownBucket = bucket
+                }
+                guard let wait = HandoverLimitFormatting.delayUntilNextBucket(remainingSeconds: remaining,
+                                                                              timeoutSeconds: timeoutSeconds) else {
+                    return
+                }
+                do { try await sleep(wait) } catch { return }
+            }
+        }
+    }
+
+    private func answerHandover(_ id: UUID, choice: HandoverChoice) {
+        guard handoverContinuation != nil, handoverToken == id else { return }
+        let rawEvent = currentInputEvent()
+        if let rawEvent, UISyntheticInputFilter.isSynthetic(rawEvent) {
+            if choice != .stop, model.handoverNotice != .attemptRefused {
+                model.handoverNotice = .attemptRefused
+            }
+            return
+        }
+        guard choice != .stop else {
+            resolveHandover(.stop)
+            return
+        }
+        guard isVisible,
+              model.surface == .confirming,
+              model.handoverOffer?.readiness == .ready,
+              let shownAt = handoverShownUptime,
+              let readyAt = handoverReadyUptime else {
+            if model.handoverNotice != .attemptRefused { model.handoverNotice = .attemptRefused }
+            return
+        }
+        let now = uptime()
+        if now - shownAt >= handoverTimeoutSeconds {
+            resolveHandover(.stop)
+            return
+        }
+        let input = rawEvent.map(DeliberateDecisionInput.init(event:))
+        let voiceOver = isVoiceOverRunning()
+        // Double 0.4 s guard: counted from card appearance AND again from when the approval buttons became active.
+        let passedShowGuard = DeliberateDecisionInput.admits(input, shownAt: shownAt, now: now,
+                                                             voiceOver: voiceOver, minimumAge: Self.confirmReturnDelay)
+        let passedReadyGuard = DeliberateDecisionInput.admits(input, shownAt: readyAt, now: now,
+                                                              voiceOver: voiceOver, minimumAge: Self.confirmReturnDelay)
+        guard passedShowGuard && passedReadyGuard else {
+            if model.handoverNotice != .attemptRefused { model.handoverNotice = .attemptRefused }
+            return
+        }
+        resolveHandover(choice)
+    }
+
+    private func resolveHandover(_ choice: HandoverChoice, restoreFocus: Bool = true,
+                                 forReplacement: Bool = false) {
+        handoverCountdownTask?.cancel()
+        handoverCountdownTask = nil
+        let continuation = handoverContinuation
+        let hadHandover = continuation != nil || handoverToken != nil || model.handoverOffer != nil
+        let otherDecision = confirmContinuation != nil || model.appleSpeechRequestID != nil
+        if !forReplacement, hadHandover {
+            if targetSharingType(forDecision: otherDecision, isAppleSpeech: model.appleSpeechRequestID != nil) == .none {
+                hidePanelFromCaptureImmediately()
+            }
+            isTransitioningCaptureContent = true
+        }
+        if hadHandover {
+            decisionClearedUptime = uptime()
+            noteQuestionVisibilityChanged()
+        }
+        handoverContinuation = nil
+        handoverToken = nil
+        handoverShownUptime = nil
+        handoverReadyUptime = nil
+        if model.handoverRequestID != nil { model.handoverRequestID = nil }
+        if model.handoverNotice != .none { model.handoverNotice = .none }
+        if model.handoverFocus != nil { model.handoverFocus = nil }
+        if model.handoverOffer != nil { model.handoverOffer = nil }
+        if !forReplacement {
+            if hadHandover {
+                isTransitioningCaptureContent = false
+                applyCaptureVisibility(contentChanged: true)
+            } else {
+                applyCaptureVisibility()
+            }
+        }
+        guard let continuation else { return }
+        continuation.resume(returning: choice)
+        if restoreFocus && (choice != .stop || !wasKeyBeforeHandover) { resignKeyFocus() }
     }
 
     // MARK: - Apple Speech consent (R6)
@@ -1797,7 +2371,7 @@ final class CommandPanelController: PanelPresenting {
             break
         }
         if let id = model.appleSpeechRequestID { return id }
-        guard confirmContinuation == nil else { return nil }
+        guard confirmContinuation == nil, handoverContinuation == nil else { return nil }
         let wasKey = isVisible && isKey
         let id = UUID()
         let decisionTarget = targetSharingType(forDecision: true, isAppleSpeech: true)
@@ -1813,6 +2387,7 @@ final class CommandPanelController: PanelPresenting {
         withTransaction(transaction) {
             model.appleSpeechRequestID = id
         }
+        noteQuestionVisibilityChanged()
         isTransitioningCaptureContent = false
         applyCaptureVisibility(contentChanged: true)
         if wasKey { focusInput() } else { show() }
@@ -1830,9 +2405,13 @@ final class CommandPanelController: PanelPresenting {
         if !forReplacement, hadCard {
             isTransitioningCaptureContent = true
         }
-        if hadCard { decisionClearedUptime = uptime() }
+        if hadCard {
+            decisionClearedUptime = uptime()
+            noteQuestionVisibilityChanged()
+        }
         appleSpeechShownUptime = nil
         if model.appleSpeechAttemptRefused { model.appleSpeechAttemptRefused = false }
+        if model.appleSpeechVoiceRefusal != nil { model.appleSpeechVoiceRefusal = nil }
         if model.appleSpeechRequestID != nil { model.appleSpeechRequestID = nil }
         guard !forReplacement else { return }
         if hadCard {
@@ -1884,6 +2463,150 @@ final class CommandPanelController: PanelPresenting {
             agentActivity(text)
         } else {
             showResult(text, outcome: .local, autoShown: false)
+        }
+    }
+
+    /// Shows the first-enable Standby card in the confirmation's place (classic and hybrid bar),
+    /// without taking keyboard focus unless already key and without opening the microphone.
+    /// Return never approves; only a deliberate click or Space on "Turn on" after 0.4 s opens the microphone.
+    /// Expires after 60 s as "Not now", paused while the model is downloading or preparing.
+    @discardableResult
+    func requestStandbyConsent(
+        modelStatus: StandbyModelStatus,
+        unsupportedLanguageName: String?,
+        downloadSize: String,
+        onTurnOn: @escaping () -> Void,
+        onDownload: @escaping () -> Void,
+        onCancel: @escaping (_ cancelDownload: Bool) -> Void = { _ in }
+    ) -> UUID? {
+        if let existing = model.standbyConsentCard {
+            standbyConsentCallbacks = (onTurnOn, onDownload, onCancel)
+            updateStandbyConsentModelStatus(modelStatus, unsupportedLanguageName: unsupportedLanguageName)
+            show()
+            return existing.id
+        }
+        guard confirmContinuation == nil, model.appleSpeechRequestID == nil,
+              handoverContinuation == nil, model.handoverOffer == nil else { return nil }
+        let wasKey = isVisible && isKey
+        let id = UUID()
+        let decisionTarget = targetSharingType(forDecision: true, isAppleSpeech: true)
+        let barTarget = targetSharingType(forDecision: false)
+        if decisionTarget == .none || barTarget == .none {
+            hidePanelFromCaptureImmediately()
+        }
+        isTransitioningCaptureContent = true
+        standbyConsentShownUptime = uptime()
+        standbyConsentCallbacks = (onTurnOn, onDownload, onCancel)
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            model.standbyConsentCard = StandbyConsentCard(
+                id: id,
+                modelStatus: modelStatus,
+                unsupportedLanguageName: unsupportedLanguageName,
+                downloadSize: downloadSize
+            )
+        }
+        noteQuestionVisibilityChanged()
+        isTransitioningCaptureContent = false
+        applyCaptureVisibility(contentChanged: true)
+        if wasKey { focusInput() } else { show() }
+        if !Self.isStandbyModelBusy(modelStatus) {
+            scheduleStandbyConsentTimeout(id: id)
+        } else {
+            standbyConsentTimeoutTask?.cancel()
+            standbyConsentTimeoutTask = nil
+        }
+        return id
+    }
+
+    /// Updates the model download/load status shown on an open Standby consent card without enabling standby
+    /// automatically when a download finishes. Suspends the 60 s timeout while downloading/preparing and
+    /// starts a fresh 60 s timeout once the model becomes ready or fails.
+    func updateStandbyConsentModelStatus(_ status: StandbyModelStatus, unsupportedLanguageName: String?) {
+        guard let card = model.standbyConsentCard else { return }
+        let wasBusy = Self.isStandbyModelBusy(card.modelStatus)
+        let nowBusy = Self.isStandbyModelBusy(status)
+        model.standbyConsentCard?.modelStatus = status
+        model.standbyConsentCard?.unsupportedLanguageName = unsupportedLanguageName
+        if nowBusy {
+            standbyConsentTimeoutTask?.cancel()
+            standbyConsentTimeoutTask = nil
+        } else if wasBusy {
+            standbyConsentShownUptime = uptime()
+            scheduleStandbyConsentTimeout(id: card.id)
+        }
+    }
+
+    /// Withdraws the Standby consent card. Only explicit "Not now" (`cancelDownload: true`) aborts a running download.
+    func cancelStandbyConsent(forReplacement: Bool = false, cancelDownload: Bool = false) {
+        standbyConsentTimeoutTask?.cancel()
+        standbyConsentTimeoutTask = nil
+        let hadCard = model.standbyConsentCard != nil
+        let callbacks = standbyConsentCallbacks
+        standbyConsentCallbacks = nil
+        let hasOtherDecision = confirmContinuation != nil || confirmToken != nil || model.confirmation != nil
+            || model.appleSpeechRequestID != nil
+        if !forReplacement, hadCard,
+           targetSharingType(forDecision: hasOtherDecision, isAppleSpeech: model.appleSpeechRequestID != nil) == .none {
+            hidePanelFromCaptureImmediately()
+        }
+        if !forReplacement, hadCard {
+            isTransitioningCaptureContent = true
+        }
+        if hadCard {
+            decisionClearedUptime = uptime()
+            noteQuestionVisibilityChanged()
+        }
+        standbyConsentShownUptime = nil
+        if model.standbyConsentCard != nil { model.standbyConsentCard = nil }
+        if hadCard { callbacks?.onCancel(cancelDownload) }
+        guard !forReplacement else { return }
+        if hadCard {
+            isTransitioningCaptureContent = false
+            applyCaptureVisibility(contentChanged: true)
+        } else {
+            applyCaptureVisibility()
+        }
+    }
+
+    private func scheduleStandbyConsentTimeout(id: UUID) {
+        standbyConsentTimeoutTask?.cancel()
+        let timeout = max(0, confirmationTimeout)
+        let sleep = sleepForConfirmationTimeout
+        standbyConsentTimeoutTask = Task { @MainActor [weak self] in
+            do { try await sleep(timeout) } catch { return }
+            guard let self, !Task.isCancelled, let card = self.model.standbyConsentCard, card.id == id else { return }
+            guard !Self.isStandbyModelBusy(card.modelStatus) else { return }
+            self.cancelStandbyConsent(cancelDownload: false)
+        }
+    }
+
+    private func answerStandbyConsent(_ id: UUID, choice: StandbyConsentChoice) {
+        guard let card = model.standbyConsentCard, card.id == id else { return }
+        if choice == .notNow {
+            cancelStandbyConsent(cancelDownload: true)
+            return
+        }
+        guard isVisible, model.surface == .confirming, confirmContinuation == nil, model.appleSpeechRequestID == nil,
+              admitsDeliberateInput(cardShownAt: standbyConsentShownUptime) else {
+            model.standbyConsentCard?.attemptRefused = true
+            return
+        }
+        switch choice {
+        case .notNow:
+            break
+        case .downloadModel:
+            standbyConsentCallbacks?.onDownload()
+        case .turnOn:
+            guard card.unsupportedLanguageName == nil,
+                  card.modelStatus == .ready || card.modelStatus == .notLoaded else { return }
+            let onTurnOn = standbyConsentCallbacks?.onTurnOn
+            standbyConsentCallbacks = nil
+            standbyConsentTimeoutTask?.cancel()
+            standbyConsentTimeoutTask = nil
+            cancelStandbyConsent(cancelDownload: false)
+            onTurnOn?()
         }
     }
 
@@ -2077,7 +2800,7 @@ final class CommandPanelController: PanelPresenting {
             }
         }
         if !isSnapshotMode {
-            UserDefaults.standard.set(model.anchor.rawValue, forKey: CommandBarAnchor.defaultsKey)
+            defaults.set(model.anchor.rawValue, forKey: CommandBarAnchor.defaultsKey)
         }
     }
 
@@ -2147,6 +2870,22 @@ final class CommandPanelController: PanelPresenting {
     func debugReset() {
         resolveConfirmation(false, restoreFocus: false)
         cancelAppleSpeechConsent()
+        cancelStandbyConsent(cancelDownload: true)
+        if model.handoverOffer != nil {
+            suppressAutoShowForHandoverDecline = true
+            resolveHandover(.stop, restoreFocus: false)
+        } else {
+            resolveHandover(.stop, restoreFocus: false)
+        }
+        substitutionExpiryTask?.cancel()
+        substitutionExpiryTask = nil
+        model.activeSubstitution = nil
+        model.errorKind = .standard
+        model.stoppedHeadlineOverride = nil
+        pendingHandoverErrorKind = nil
+        pendingBothFailedInfo = nil
+        pendingHandoverDecline = nil
+        suppressAutoShowForHandoverDecline = false
         collapseTask?.cancel()
         collapseTask = nil
         clearSettlingTranscript()
@@ -2166,6 +2905,12 @@ final class CommandPanelController: PanelPresenting {
         model.outcome = nil
         model.stopRequested = false
         model.errorDismissed = false
+        model.errorKind = .standard
+        model.stoppedHeadlineOverride = nil
+        pendingHandoverErrorKind = nil
+        pendingBothFailedInfo = nil
+        pendingHandoverDecline = nil
+        suppressAutoShowForHandoverDecline = false
         model.isHovered = false
         model.autoShown = false
         model.taskStartedAt = nil

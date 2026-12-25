@@ -1090,8 +1090,10 @@ final class ActionExecutorConsentTests: XCTestCase {
         let enter = KeyCombo(key: "return")
         let script = String(repeating: "echo hello\n", count: 50)
         let line: [Action] = [.type("/bin/rm -rf ~/x\n")], pieces: [Action] = [.type("rm "), .type("-rf ~/x"), .key([enter])]
-        for (bundle, prompts) in [("com.apple.Terminal", 1), ("com.apple.Notes", 0)] {
-            for actions in [line, pieces, [.type(script)]] {
+        for (bundle, basePrompts) in [("com.apple.Terminal", 1), ("com.apple.Notes", 0)] {
+            // Preview 10 spec (B, "Odbiór B"): `/bin/rm -rf` and piece-by-piece `rm ` + `-rf ~/x` ask in Notes too.
+            for (actions, notesPrompts) in [(line, 1), (pieces, 1), ([.type(script)], 0)] {
+                let prompts = bundle == "com.apple.Notes" ? notesPrompts : basePrompts
                 var form = FakeForm()
                 form.appName = "App"
                 form.bundleID = bundle

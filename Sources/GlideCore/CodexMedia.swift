@@ -89,7 +89,8 @@ public enum CodexMedia {
         // An account that already changed since the clip started gets no process at all.
         if let account, accountBinding(tracker.snapshot) != account { throw CodexFailure.accountChanged }
         var reply = ""
-        try await CodexTransport.runTurn(request, launcher: launcher, tracker: tracker) { event in
+        // Nothing takes over an analysis, so its failure doesn't wait for the date the plan resets.
+        try await CodexTransport.runTurn(request, launcher: launcher, tracker: tracker, readsPlanLimitReset: false) { event in
             if case let .text(text) = event { reply += text }
         }
         // A description that comes back after the account changed, ended or became uncertain belongs to nobody.

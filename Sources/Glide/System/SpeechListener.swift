@@ -105,6 +105,10 @@ final class SpeechListener: SpeechListening {
     var targetForUtterance: ((SpeechListeningMode) -> CommandTargetReading?)?
     /// The target of the utterance being handed to `onUtterance`; nil outside that call.
     private(set) var deliveredTarget: CommandTargetReading?
+    /// Which plan-limit card is open now: asked as an utterance begins, and by `handoverCardChanged` until a voice is heard in it.
+    var cardForUtterance: (() -> HandoverVoiceGate.Stamp)?
+    /// The card of the utterance being handed to `onUtterance`; nil outside that call.
+    private(set) var deliveredCard: HandoverVoiceGate.Stamp?
 
     private(set) var isListening = false
     private var listeningMode: SpeechListeningMode = .continuous
@@ -181,6 +185,15 @@ final class SpeechListener: SpeechListening {
     /// The current utterance's target (`targetForUtterance`), and whether it is settled: it may be nil.
     private var utteranceTarget: CommandTargetReading?
     private var hasUtteranceTarget = false
+    /// The current utterance's card (`cardForUtterance`), and the one from the moment the held microphone opened.
+    private var utteranceCard: HandoverVoiceGate.Stamp?
+    private var heldCard: HandoverVoiceGate.Stamp?
+    /// What an utterance keeps from when it was said until it is delivered.
+    private struct Origin {
+        var target: CommandTargetReading?
+        var card: HandoverVoiceGate.Stamp?
+    }
+    private var utteranceOrigin: Origin { Origin(target: utteranceTarget, card: utteranceCard) }
 
     /// The newest committed utterance still waiting for the on-device model; later ones wait for it.
     private var deliveryTail: Task<Void, Never>?
@@ -295,8 +308,12 @@ final class SpeechListener: SpeechListening {
 
     private func openHeldMicrophone() -> HeldMicrophone {
         sharedRecorder.erase()
+        heldCard = cardForUtterance?()
         let sink = SpeechAudioSink(recorder: sharedRecorder, maxInitialNoiseFloor: Self.heldNoiseFloor, perf: perf,
                                    now: environment.now, levelHandler: Self.levelHandler(for: self))
+        if let existing = environment.takeRunningMicrophone?(settings.voiceInputDeviceUID, sink) {
+            return HeldMicrophone(handedOff: existing, uid: settings.voiceInputDeviceUID, sink: sink)
+        }
         return HeldMicrophone(uid: settings.voiceInputDeviceUID, sink: sink, perf: perf,
                               open: environment.openMicrophone)
     }
@@ -384,6 +401,8 @@ final class SpeechListener: SpeechListening {
         let recognizer: LiveSpeechEngine?
         if localOnly {
             guard try await takeHeldMicrophone(token) else { return }
+            utteranceCard = heldCard
+            voicedBeforeUtterance = 0
             recognizer = nil
             recorder = sharedRecorder // Recording since the key went down.
             self.modelLanguage = modelLanguage
@@ -397,6 +416,7 @@ final class SpeechListener: SpeechListening {
             recorder = modelLanguage == nil ? nil : sharedRecorder
             recorder?.erase()
             self.modelLanguage = modelLanguage
+            utteranceCard = cardForUtterance?()
             do {
                 try startAudioEngine()
             } catch {
@@ -487,14 +507,14 @@ final class SpeechListener: SpeechListening {
         let language = modelLanguage
         let shouldTryModelOnly = pending.isEmpty && hasMeaningfulSpeech && language != nil && voiceModel.isReady
         noteUtteranceTarget() // Apple heard no words, but the local model still may.
-        let target = utteranceTarget
+        let origin = utteranceOrigin
         let parts = heldParts
         heldParts = [] // Delivered below, so `stop` doesn't cancel them.
         let audio = (!pending.isEmpty || shouldTryModelOnly || !parts.isEmpty) ? recorder?.takeUtterance() : nil
         stop()
 
         if let language, !parts.isEmpty {
-            deliverHold(parts, last: audio, language: language, target: target, trace: perf.utteranceEnded(perfMode))
+            deliverHold(parts, last: audio, language: language, origin: origin, trace: perf.utteranceEnded(perfMode))
             return .transcribing(preview: "")
         }
         if pending.isEmpty {
@@ -503,21 +523,21 @@ final class SpeechListener: SpeechListening {
                   Double(audio.count) / Double(UtteranceRecorder.sampleRate) >= 0.2 else {
                 return .empty
             }
-            deliver(appleText: "", audio: audio, language: language, target: target, trace: perf.utteranceEnded(perfMode))
+            deliver(appleText: "", audio: audio, language: language, origin: origin, trace: perf.utteranceEnded(perfMode))
             return .transcribing(preview: "")
         }
 
         let trace = perf.utteranceEnded(perfMode)
         guard let language else {
             if deliveryTail == nil {
-                emitUtterance(pending, generation: deliveryGeneration, target: target, trace: trace)
+                emitUtterance(pending, generation: deliveryGeneration, origin: origin, trace: trace)
                 return .committedSynchronously(pending)
             }
-            deliver(appleText: pending, audio: nil, language: nil, target: target, trace: trace)
+            deliver(appleText: pending, audio: nil, language: nil, origin: origin, trace: trace)
             return .transcribing(preview: pending)
         }
 
-        deliver(appleText: pending, audio: audio, language: language, target: target, trace: trace)
+        deliver(appleText: pending, audio: audio, language: language, origin: origin, trace: trace)
         return .transcribing(preview: pending)
     }
 
@@ -581,12 +601,23 @@ final class SpeechListener: SpeechListening {
 
     /// The settings test and a real utterance use the exact same input and bus format.
     /// `stillWanted` is asked right before the microphone goes live; false throws `CancellationError`.
+    /// When `requireExactDevice` is true and `uid` is non-empty, a disconnected device throws `.noInputDevice`
+    /// instead of silently opening the system default microphone.
     nonisolated static func openInput(uid: String, sink: SpeechAudioSink,
+                                      tapSwitch: AudioTapSwitch? = nil,
+                                      requireExactDevice: Bool = false,
                                       stillWanted: () -> Bool = { true }) throws -> AVAudioEngine {
         let audioEngine = sink.timed(.engineCreate) { AVAudioEngine() }
         let input = sink.timed(.engineInput) { audioEngine.inputNode }
         try sink.timed(.engineDevice) {
-            guard let deviceID = AudioInputDevices.resolvedDeviceID(forUID: uid) else { return }
+            let trimmedUID = uid.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedUID.isEmpty else { return }
+            guard let deviceID = AudioInputDevices.resolvedDeviceID(forUID: trimmedUID) else {
+                if requireExactDevice {
+                    throw SpeechListenerError.noInputDevice
+                }
+                return
+            }
             do {
                 try input.auAudioUnit.setDeviceID(deviceID)
             } catch {
@@ -601,7 +632,8 @@ final class SpeechListener: SpeechListening {
             // nil format: tap in the bus's current format, which avoids a format-mismatch exception
             // if the device changes between reading the format and installing the tap.
             // A tap never delivers less than 100 ms at a time, whatever size is asked for.
-            input.installTap(onBus: 0, bufferSize: 1024, format: nil, block: Self.tapBlock(feeding: sink))
+            let block = tapSwitch.map(Self.tapBlock(feeding:)) ?? Self.tapBlock(feeding: sink)
+            input.installTap(onBus: 0, bufferSize: 1024, format: nil, block: block)
         }
         sink.timed(.enginePrepare) { audioEngine.prepare() }
         guard stillWanted() else {
@@ -750,9 +782,9 @@ final class SpeechListener: SpeechListening {
         let trace = perf.utteranceEnded(perfMode, silence: audioSink?.silence, reason: .fixedPause)
         let voiced = audioSink?.activity.voicedSeconds ?? 0
         let audio = recorder?.takeUtterance()
-        let target = utteranceTarget
+        let origin = utteranceOrigin
         startNextUtterance(voicedBefore: voiced)
-        deliver(appleText: text, audio: audio, language: modelLanguage, target: target, trace: trace)
+        deliver(appleText: text, audio: audio, language: modelLanguage, origin: origin, trace: trace)
     }
 
     /// Settles the current utterance's target, unless it is already known: a hold starts, or the words came.
@@ -762,8 +794,18 @@ final class SpeechListener: SpeechListening {
         utteranceTarget = targetForUtterance?(listeningMode)
     }
 
+    /// The plan-limit card opened or closed. Words said before that keep the card they were said on; an utterance nobody has
+    /// begun yet is said after it. The click that closes a card is too short to count as a voice.
+    func handoverCardChanged() {
+        guard isListening, uncommittedText.isEmpty, heldParts.isEmpty, !heardSpeech,
+              (audioSink?.activity.voicedSeconds ?? 0) - voicedBeforeUtterance < UtteranceEnd.shortestSpeech else { return }
+        utteranceCard = cardForUtterance?()
+    }
+
     private func startNextUtterance(voicedBefore voiced: TimeInterval) {
         resetTranscript()
+        utteranceCard = cardForUtterance?()
+        heardSpeech = false
         voicedBeforeUtterance = voiced
         audioSink?.forgetLoudest()
         recognizer?.startNextUtterance()
@@ -800,9 +842,9 @@ final class SpeechListener: SpeechListening {
         let trace = perf.utteranceEnded(perfMode, silence: audioSink.silence, reason: end.reason)
         perf.transcript(from: voiceModel.selection.rawValue, in: trace)
         recorder.endUtteranceAtPeek()
-        let target = utteranceTarget
+        let origin = utteranceOrigin
         startNextUtterance(voicedBefore: activity.voicedSeconds)
-        deliver(appleText: text, audio: nil, language: nil, target: target, trace: trace) // Nothing left to ask the model.
+        deliver(appleText: text, audio: nil, language: nil, origin: origin, trace: trace) // Nothing left to ask the model.
     }
 
     private func decodeEarly(from recorder: UtteranceRecorder, voicedWindows: Int) {
@@ -832,14 +874,14 @@ final class SpeechListener: SpeechListening {
 
     /// Sends a committed utterance: with Apple's text at once, or after asking the on-device model
     /// (at most `FinalTranscriptDecision.deadline`). Keeps the order utterances were spoken in.
-    private func deliver(appleText: String, audio: [Float]?, language: String?, target: CommandTargetReading?,
+    private func deliver(appleText: String, audio: [Float]?, language: String?, origin: Origin,
                          trace: PerfTrace.ID?) {
         let generation = deliveryGeneration
         guard let language else {
             if deliveryTail == nil {
-                emitUtterance(appleText, generation: generation, target: target, trace: trace) // Nothing pending: send synchronously, as before.
+                emitUtterance(appleText, generation: generation, origin: origin, trace: trace) // Nothing pending: send synchronously, as before.
             } else {
-                enqueueDelivery(generation: generation, target: target, trace: trace) { appleText }
+                enqueueDelivery(generation: generation, origin: origin, trace: trace) { appleText }
             }
             return
         }
@@ -847,7 +889,7 @@ final class SpeechListener: SpeechListening {
         let voiceModel = self.voiceModel
         let log = self.log
         let perf = self.perf
-        enqueueDelivery(generation: generation, target: target, trace: trace) { [weak self] in
+        enqueueDelivery(generation: generation, origin: origin, trace: trace) { [weak self] in
             let outcome: ModelTranscriptOutcome
             if let audio {
                 let decode = perf.begin(.asrDecode, in: trace)
@@ -907,11 +949,11 @@ final class SpeechListener: SpeechListening {
 
     /// Sends all parts of a long hold as one utterance, or nothing if one is missing: an instruction with a hole
     /// in it could mean something else.
-    private func deliverHold(_ parts: [Task<String?, Never>], last: [Float]?, language: String, target: CommandTargetReading?,
+    private func deliverHold(_ parts: [Task<String?, Never>], last: [Float]?, language: String, origin: Origin,
                              trace: PerfTrace.ID?) {
         let voiceModel = self.voiceModel, perf = self.perf, log = self.log
         let generation = deliveryGeneration
-        enqueueDelivery(generation: generation, target: target, trace: trace) { [weak self] in
+        enqueueDelivery(generation: generation, origin: origin, trace: trace) { [weak self] in
             let decode = perf.begin(.asrDecode, in: trace)
             defer { perf.end(decode) }
             var texts: [String?] = []
@@ -952,7 +994,7 @@ final class SpeechListener: SpeechListening {
     }
 
     /// Works out an utterance's text (which may wait for the model) and sends it after every earlier one.
-    private func enqueueDelivery(generation: UInt64, target: CommandTargetReading?, trace: PerfTrace.ID?,
+    private func enqueueDelivery(generation: UInt64, origin: Origin, trace: PerfTrace.ID?,
                                  _ text: @escaping @MainActor () async -> String) {
         let previous = deliveryTail
         let perf = self.perf
@@ -964,7 +1006,7 @@ final class SpeechListener: SpeechListening {
             }
             let final = await text()
             await previous?.value
-            self?.emitUtterance(final, generation: generation, target: target, trace: trace)
+            self?.emitUtterance(final, generation: generation, origin: origin, trace: trace)
         }
         deliveryTail = task
         Task { @MainActor [weak self] in
@@ -973,7 +1015,7 @@ final class SpeechListener: SpeechListening {
         }
     }
 
-    private func emitUtterance(_ text: String, generation: UInt64, target: CommandTargetReading?, trace: PerfTrace.ID?) {
+    private func emitUtterance(_ text: String, generation: UInt64, origin: Origin, trace: PerfTrace.ID?) {
         guard generation == deliveryGeneration else {
             perf.discard(trace)
             return
@@ -985,9 +1027,11 @@ final class SpeechListener: SpeechListening {
             return
         }
         perf.mark(.transcriptReady, in: trace)
-        deliveredTarget = target
+        deliveredTarget = origin.target
+        deliveredCard = origin.card
         perf.deliver(trace) { onUtterance?(trimmed) }
         deliveredTarget = nil
+        deliveredCard = nil
         // The panel clears the live words when an utterance arrives: show what's been said since.
         onPartial?(isListening ? lastDeliveredPartial : "")
     }
@@ -1024,6 +1068,10 @@ final class SpeechListener: SpeechListening {
 
     nonisolated private static func tapBlock(feeding sink: SpeechAudioSink) -> AVAudioNodeTapBlock {
         { buffer, time in sink.consume(buffer, capturedAt: SpeechAudioSink.uptime(of: time)) }
+    }
+
+    nonisolated private static func tapBlock(feeding tapSwitch: AudioTapSwitch) -> AVAudioNodeTapBlock {
+        { buffer, time in tapSwitch.consume(buffer, capturedAt: SpeechAudioSink.uptime(of: time)) }
     }
 
     nonisolated private static func activityHandler(for listener: SpeechListener) -> @Sendable () -> Void {

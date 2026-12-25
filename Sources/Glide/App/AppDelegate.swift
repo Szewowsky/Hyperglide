@@ -35,6 +35,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let apiKeys = APIKeyStore.shared
     private var agent: AgentController!
     private var speech: SpeechListener!
+    /// Single-owner microphone arbiter and standby lifecycle controller (separate from `isVoiceCaptureActive`).
+    private var microphoneCoordinator: MicrophoneCoordinator!
+    /// Extracted wiring connecting `MicrophoneCoordinator` to PTT handoff, ReplySpeaker, AwayObserver, Astra clips, and settings.
+    private var voiceStandbyBridge: VoiceStandbyBridge!
+    /// C1 wake-phrase standby consent card, command routing, and UI state sync.
+    private var standbyCoordinator: StandbyCoordinator!
+    private let standbyUIState = StandbyUIState()
+    private var trialLeaseCancellable: AnyCancellable?
     private var activity: UserActivityMonitor!
     private var shortcuts: ShortcutCenter!
     /// Held-shortcut clips for GPT-6.3 Astra (screen frames + system sound, sent on release).
@@ -81,6 +89,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         updates: updates?.model,
         saveStatus: saveStatus,
         screenRelaunchState: screenRelaunchState,
+        standby: standbyUIState,
         onOpenPermissionCard: { [weak self] kind in self?.missingPermissionCoordinator?.openSettingsWithCard(kind) },
         onRelaunchForScreenPermission: { [weak self] in
             self?.missingPermissionCoordinator?.relaunchAppPreservingBarDraft()
@@ -105,6 +114,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let voiceGate = VoiceStartGate()
     private var manualVoiceStarting = false
     private var activeTranscribingHideIfEmpty = false
+    /// Words said on the plan-limit card: only the card hears them, however late they come.
+    private var handoverVoice: HandoverVoiceRoute!
 
     /// Coordinates `claude` binary discovery (cheap `stat` first, single background lookup fallback)
     /// and ensures prewarm starts as soon as the binary is found.
@@ -123,6 +134,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var claudeShelfInterpreter: ClaudeShelfInterpreter?
     /// The connection the shown conversation was last seen with, to notice a change of account or key between tasks.
     private var lastSeenConnection: ConnectionIdentity?
+    /// Last seen base URLs, key revisions, and Claude account mark so in-session changes invalidate handover state.
+    private var lastKnownBaseURLs: [String: String] = [:]
+    private var lastKnownKeyRevisions: [String: UInt64] = [:]
+    private var lastKnownClaudePath: String = ""
+    private var lastKnownClaudeAccountMark: HandoverAccountMark?
     /// Whether the panel shows a setup hint, and when it was last re-checked because the panel opened
     /// or a task ended.
     private var showsSetupHint = false
@@ -164,8 +180,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // The debug modes act with the app's own Accessibility and Screen Recording permissions and use the
         // saved keys, so a release build never runs them: any process could otherwise launch the app with
         // flags to read the screen, operate the Mac or send a key elsewhere. Build with `swift run` to use them.
-        if let flag = DebugOptions.modeFlags.first(where: arguments.contains) {
-            FileHandle.standardError.write(Data("\(flag) is only available in debug builds: swift run Glide \(flag) …\n".utf8))
+        if let message = DebugOptions.releaseRejection(for: arguments) {
+            FileHandle.standardError.write(Data(message.utf8))
             exit(2)
         }
         #endif
@@ -220,7 +236,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         panel = CommandPanelController(settings: settings, studioMode: studio)
         speaker = ReplySpeaker(settings: settings)
-        speech = SpeechListener(settings: settings, voiceModel: VoiceModelStore.shared)
+        microphoneCoordinator = MicrophoneCoordinator(
+            voiceModel: VoiceModelStore.shared,
+            localeIdentifier: settings.speechLocale.identifier,
+            deviceUID: settings.voiceInputDeviceUID,
+            standbyLevelHandler: { [weak panel] level in
+                Task { @MainActor in panel?.setVoiceLevel(level) }
+            }
+        )
+        voiceStandbyBridge = VoiceStandbyBridge(microphoneCoordinator: microphoneCoordinator)
+        standbyCoordinator = StandbyCoordinator(
+            settings: settings,
+            voiceModel: VoiceModelStore.shared,
+            microphoneCoordinator: microphoneCoordinator,
+            panel: panel,
+            uiState: standbyUIState,
+            playWakeCue: { [weak self] in
+                guard let self, self.studio.shouldPlayCues else { return }
+                self.cue.play(.start)
+            },
+            showNotice: { [weak self] text in
+                guard let self else { return }
+                if self.panel.isVisible && !self.panel.hasPendingConfirmation {
+                    self.panel.showLocalFeedback(text, error: false)
+                } else {
+                    self.orb?.showTransientNotice(text)
+                }
+            },
+            stopTask: { [weak self] in self?.stopTask() },
+            submitCommand: { [weak self] text in
+                guard let self else { return }
+                self.submitToAgent(text, source: .voice, target: self.commandTargets.target())
+            }
+        )
+        voiceStandbyBridge.wireReplySpeaker(speaker)
+        MicrophoneCheck.shared.onClaimMicrophone = voiceStandbyBridge.makeMicrophoneCheckClaimer { [weak self] in
+            self?.settings.voiceInputDeviceUID ?? ""
+        }
+        let speechEnv = voiceStandbyBridge.makeSpeechEnvironment()
+        speech = SpeechListener(settings: settings, voiceModel: VoiceModelStore.shared, environment: speechEnv)
         commandTargets = CommandTargetTracker(barHasKeyboard: { [weak self] in self?.panelIsKey ?? false })
         panel.onWillTakeKeyboard = { [weak self] in self?.commandTargets.barWillTakeKeyboard() }
         panel.onLostKeyboard = { [weak self] in self?.commandTargets.barLostKeyboard() }
@@ -231,15 +285,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return self.commandTargets.takeHold(session: session)
         }
         uiFanout = AgentUIFanout(panel: panel, speaker: speaker) { [weak self] in
-            // Don't speak into the microphone, nor into the system sound of an Astra clip.
+            // Don't speak into active dictation/trial/clip, or while standby is actively listening for a command.
+            // Plain standby watching ("Czuwam") — including background prefix checks — never suppresses replies.
             guard let self else { return false }
-            return self.isVoiceCaptureActive || self.isAstraClipCapturing || self.studio.isActive
+            return self.voiceStandbyBridge.shouldSuppressReplySpeech(
+                isVoiceCaptureActive: self.isVoiceCaptureActive,
+                isAstraClipCapturing: self.isAstraClipCapturing,
+                isStudioActive: self.studio.isActive
+            )
         }
 
         let settings = self.settings
         // Runs on the main actor at launch and on every hotkey press, so it must never block.
         session = ModelSessionRouter(
-            wantsAPI: { settings.apiPreset != nil },
+            wantsAPI: { settings.effectiveAgentAPIPreset != nil },
             makeClaude: { [weak self] in ClaudeSession(configProvider: { [weak self] in self?.claudeLaunchConfig() }) },
             makeHTTP: { [weak self] in
                 let http = HTTPModelSession(configProvider: { [weak self] in try self?.httpSessionConfig() })
@@ -248,19 +307,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 return http
             },
-            wantsOpenCode: { settings.apiPreset?.backend == .openCode },
+            wantsOpenCode: { settings.effectiveAgentAPIPreset?.backend == .openCode },
             makeOpenCode: { [weak self] in OpenCodeSession(configProvider: { [weak self] in try? self?.httpSessionConfig() }) })
         agent = AgentController(session: session, perception: perception, executor: executor, ui: uiFanout,
                                 settings: { [apiKeys] in settings.agentSettings(keys: apiKeys) })
+        // Straight to the agent: `orb?.willSubmit()` and the recent model pairs belong to real tasks only.
+        handoverVoice = HandoverVoiceRoute(panel: panel, speech: speech) { [weak self] words, source in
+            self?.agent.submit(words, source: source)
+        }
         // The key and address of the connection a task, a pause or a clip uses stay as they are until it ends; no
         // model is activated meanwhile (a clip counts until its analysis is back, also after a cancel).
         // Only `self`, weakly: the settings and the key store keep these closures.
         let isInUse: @MainActor (String) -> Bool = { [weak self] id in
             guard let self, let agent = self.agent else { return false }
-            let active = self.settings.isAIActivated ? self.settings.providerID : nil
+            let active = self.settings.isAIActivated ? self.settings.effectiveAgentProviderID : nil
             return ModelStartGate.isInUse(id, agentBusy: agent.phase.isBusy, taskProvider: agent.connectionInUse?.provider,
                                           activeProvider: active,
-                                          clipHoldsConnection: self.astraClip?.isConnectionInUse ?? false)
+                                          clipHoldsConnection: self.astraClip?.isConnectionInUse ?? false,
+                                          handoverProviders: agent.handoverConnectionsInUse)
         }
         apiKeys.isInUse = isInUse
         settings.isConnectionInUse = isInUse
@@ -285,7 +349,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier
         }
 
-        agent.effectiveEffort = { settings.selectedEffort }
+        agent.effectiveEffort = { settings.effectiveAgentEffort }
+
+        // Wire plan-limit handover policy and callbacks.
+        agent.handoverPolicy = { [weak self] limited in
+            guard let self else { return .none }
+            return self.settings.handoverPolicy(for: limited)
+        }
+        settings.onHandoverSettingsChanged = { [weak self] in
+            self?.agent.reconcileSubstitutionAfterSettingsChange()
+        }
+        panel.onSubstitutionExpired = { [weak self] in self?.agent.reconcileSubstitutionAfterSettingsChange() }
+        agent.handoverConfiguredModelID = { [weak self] in self?.settings.model }
+        agent.onHandoverModelOverrideChanged = { [weak self] override in
+            guard let self else { return }
+            self.settings.setActiveAgentModelOverride(override)
+            self.claudeShelfInterpreter?.syncConfiguration()
+            if override != nil {
+                self.localCommands?.supersedeInterpretation()
+            }
+        }
+        agent.handoverSuccessorIdentity = { [weak self] successor in
+            guard let self else { return nil }
+            return self.settings.handoverIdentity(for: successor, keys: self.apiKeys)
+        }
+        agent.handoverCheckReadiness = { [weak self] successor in
+            guard let self else { return L10n.tr("codex.status.not_checked") }
+            return try await self.settings.modelReadinessProblem(forModel: successor.modelID, keys: self.apiKeys)
+        }
+        agent.handoverIsConnectionBusyElsewhere = { [weak self] providerID in
+            guard let self else { return false }
+            return providerID == ModelPreset.codex.id && (self.astraClip?.isConnectionInUse ?? false)
+        }
+        agent.handoverSuccessorAllowsScreenshots = { [weak self] successor in
+            guard let self else { return false }
+            return self.settings.effectiveScreenshotPolicy(for: successor.modelID) != .never
+        }
+        agent.handoverPrimaryAccountMark = { provider in
+            switch provider {
+            case .claude:
+                return HandoverAccountMark.currentClaude()
+            case .codex:
+                return HandoverAccountMark.codex(snapshot: CodexAccountTracker.shared.snapshot)
+            }
+        }
+        agent.handoverIsModelSelectionInProgress = { [weak self] in
+            self?.settings.checkingModelID != nil
+        }
+        lastKnownBaseURLs = settings.providerBaseURLs
+        lastKnownClaudePath = settings.claudePath
+        lastKnownClaudeAccountMark = HandoverAccountMark.currentClaude()
+        lastKnownKeyRevisions = Dictionary(uniqueKeysWithValues: ModelPreset.all.map { ($0.id, apiKeys.credentialRevision(for: $0.id)) })
+        agent.noteAutomaticSuccessorIdentities()
 
         perception.start()
         CaptureMenuVisibility.shared.start()
@@ -351,9 +466,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setUpShortcuts()
         observeSettings()
 
-        awayObserver = Self.makeAwayObserver(
-            onResetVoice: { [weak self] in self?.resetVoiceWhenAway() },
-            permissionCard: permissionCard
+        awayObserver = voiceStandbyBridge.makeAwayObserver(
+            onResetVoice: { [weak self] in
+                self?.resetVoiceWhenAway()
+                self?.permissionCard?.close()
+            }
         )
 
         loginItem = LoginItemController(service: SystemLoginItemService())
@@ -375,14 +492,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             loginItem: loginItem,
             onLoginItemNeedsAttention: { [weak self] in self?.openLoginItemSettings() },
             onShowUpdate: { [weak self] in self?.updates?.showWindow() },
-            saveStatus: saveStatus
+            saveStatus: saveStatus,
+            standby: standbyUIState
         )
-        // Stop Task also ends a local command (or its question), an Apple Speech card, or a Step 7 trial microphone.
+        // Stop Task also ends a local command (or its question), an Apple Speech/Standby card, a Step 7 trial microphone,
+        // or an active standby command wait after the wake phrase (never plain standby watching).
         statusItem.hasOtherStoppableWork = { [weak self] in
             guard let self else { return false }
             return (self.speechAndStopCoordinator?.hasOtherStoppableWork ?? false)
+                || self.panel.hasPendingStandbyConsent
                 || self.panel.model.clipStatus != nil
                 || (self.onboarding?.isTrialVoiceActive ?? false)
+                || (self.microphoneCoordinator?.isStandbyListeningForCommand ?? false)
         }
 
         Task { [weak self] in
@@ -392,11 +513,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         microphoneIndicator.observeBar(panel.model.$isListening.eraseToAnyPublisher())
+        microphoneIndicator.observeStandby(microphoneCoordinator.$isStandbyMicrophoneOpen.eraseToAnyPublisher())
+        microphoneIndicator.observeMicrophoneCheck(
+            MicrophoneCheck.shared.$phase
+                .map { $0 == .starting || $0 == .recording }
+                .eraseToAnyPublisher()
+        )
         microphoneIndicator.$isListening
             .removeDuplicates()
             .sink { [weak self] listening in self?.statusItem.setListening(listening) }
             .store(in: &cancellables)
         orb = OrbController(bar: panel, settings: settings, defaults: TrackedSettingsDefaults.live,
+                            standby: standbyUIState,
                             toggleBar: { [weak self] in self?.togglePanel() },
                             openAppearance: { [weak self] in
                                 self?.settingsWindow.selectSection(.appearance)
@@ -459,6 +587,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         manualVoiceStarting = false
         speech?.cancelPendingDeliveries()
         speech?.stop()
+        standbyCoordinator?.shutdown()
+        voiceStandbyBridge?.shutdown()
         speaker?.stop()
         activity?.stop()
         perception?.stop()
@@ -525,6 +655,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidBecomeActive(_ notification: Notification) {
         loginItem?.refresh()
+        microphoneCoordinator?.refreshMicrophonePermission()
     }
 
     private func openLoginItemSettings() {
@@ -551,8 +682,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             commandIsBusy: { [weak self] in self?.localCommands.isBusy ?? false },
             voiceIsActive: { [weak self] in
                 guard let self else { return false }
+                // Standby watching ("Czuwam") allows updates; an in-progress command after the wake phrase blocks them.
                 return self.isVoiceCaptureActive || self.ptt.isSessionActive || self.speaker.isSpeaking
                     || MicrophoneCheck.shared.phase != .idle
+                    || (self.microphoneCoordinator?.isStandbyCommandInProgress ?? false)
             },
             otherRecording: { [weak self] in self?.isRecordingElsewhere ?? false },
             clip: { [weak self] in self?.astraClip },
@@ -602,7 +735,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func prewarmAgentIfReady() {
         guard modelMayStartNow else { return }
-        claudeStartup.prewarmIfReady(usesClaudeCode: settings.usesClaudeCode)
+        claudeStartup.prewarmIfReady(usesClaudeCode: settings.effectiveAgentUsesClaudeCode)
     }
 
     /// `agent.mayStartAI` for the active model now: nothing is launched or warmed up for a model that may not start.
@@ -625,6 +758,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Every stop (the bar's Stop, Esc twice anywhere, the menu's Stop Task) goes through here. The bar stays open. The
     /// agent's task and a local command are stopped together, with their questions (`SpeechAndStopCoordinator.stop`).
     private func stopTask() {
+        standbyCoordinator?.interruptActiveCommand()
+        panel.cancelStandbyConsent()
         speechAndStopCoordinator.stop()
     }
 
@@ -690,11 +825,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onWillBeginTrialVoice: { [weak self] in
                 guard let self, !self.isAstraClipCapturing else { return false }
                 self.speaker.stop()
+                self.claimTrialVoiceLease()
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, !(self.onboarding?.isTrialVoiceActive ?? false) else { return }
+                    self.releaseTrialVoiceLease()
+                }
                 return true
             }
         )
         controller.onFinish = { [weak self] in
             guard let self else { return }
+            self.releaseTrialVoiceLease()
+            self.trialLeaseCancellable = nil
             self.microphoneIndicator.observeTrial(nil)
             self.onboarding = nil
             self.orb.start()
@@ -708,6 +850,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         controller.onSkipSetup = { [weak self] in
             guard let self else { return }
+            self.releaseTrialVoiceLease()
+            self.trialLeaseCancellable = nil
             self.microphoneIndicator.observeTrial(nil)
             self.onboarding = nil
             self.orb.start()
@@ -715,6 +859,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         onboarding = controller
         microphoneIndicator.observeTrial(controller.trialMicrophoneListeningPublisher)
+        trialLeaseCancellable = controller.trialMicrophoneListeningPublisher
+            .dropFirst()
+            .removeDuplicates()
+            .sink { [weak self] active in
+                MainActor.assumeIsolated {
+                    if !active { self?.releaseTrialVoiceLease() }
+                }
+            }
         controller.show(startingAt: target)
     }
 
@@ -731,6 +883,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         trialGate.trialDidClose()
         cancelVoice()
         speech?.stop()
+        standbyCoordinator?.shutdown()
+        voiceStandbyBridge?.shutdown()
     }
 
     /// Restores a one-shot command bar draft saved before a Screen Recording relaunch.
@@ -771,10 +925,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         workspaceCenter: NotificationCenter = NSWorkspace.shared.notificationCenter,
         lockCenter: DistributedNotificationCenter = .default(),
         lockEvent: Notification.Name = AwayObserver.screenLocked,
+        unlockEvent: Notification.Name = AwayObserver.screenUnlocked,
         onResetVoice: @escaping @MainActor () -> Void,
+        onReasonChange: (@MainActor (StandbyPauseReason, Bool) -> Void)? = nil,
         permissionCard: PermissionCardController?
     ) -> AwayObserver {
-        AwayObserver(workspaceCenter: workspaceCenter, lockCenter: lockCenter, lockEvent: lockEvent) { [weak permissionCard] in
+        AwayObserver(workspaceCenter: workspaceCenter, lockCenter: lockCenter, lockEvent: lockEvent,
+                     unlockEvent: unlockEvent, onReasonChange: onReasonChange) { [weak permissionCard] in
             onResetVoice()
             permissionCard?.close()
         }
@@ -835,6 +992,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         claudeShelfInterpreter?.syncConfiguration()
         let problem = !status.isInstalled ? L10n.tr("app.hint.claude_missing")
             : !status.loggedIn ? L10n.tr("app.hint.claude_signed_out") : nil
+        let currentClaudeMark = HandoverAccountMark.currentClaude()
+        let claudeAccountChanged = lastKnownClaudeAccountMark.map {
+            !$0.continues(to: currentClaudeMark, allowInitialCodexRead: false)
+        } ?? false
+        lastKnownClaudeAccountMark = currentClaudeMark
+        if !status.loggedIn || claudeAccountChanged {
+            agent.clearPlanLimit(for: .claude)
+            settings.demoteHandoverAutoToAskIfMatches(providerID: AppSettings.claudeProviderID, addressChanged: false)
+            agent.noteAutomaticSuccessorIdentities()
+        }
         applyStatusCheck(problem, since: revision)
     }
 
@@ -852,6 +1019,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func modelActivated() {
         recordStatusCheck(nil)
         setSetupHint(nil)
+        agent.handleManualModelSelection(providerID: settings.providerID)
+        agent.noteAutomaticSuccessorIdentities()
         connectionMayHaveChanged() // At once, not after the settings' debounce: a task may follow right away.
     }
 
@@ -868,7 +1037,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// while it isn't confirmed; once it is, that hint goes (and only that one). Returns whether the hint is shown.
     @discardableResult
     private func syncCodexAccountHint() -> Bool {
-        if let refusal = startGate.refusal(settings.agentSettings(keys: apiKeys), settings: settings, keys: apiKeys),
+        if let refusal = startGate.refusal(settings.agentSettings(forModel: settings.model, keys: apiKeys),
+                                           settings: settings, keys: apiKeys),
            refusal.repair == .codexAccount {
             showCodexAccountHint(refusal.message)
             return true
@@ -880,6 +1050,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Codex's account was read or changed: the shown conversation and the bar's account hint follow. Another
     /// repair the bar offers stays.
     private func codexAccountChanged() {
+        let snapshot = CodexAccountTracker.shared.snapshot
+        if snapshot.status != .chatGPT || snapshot.continuity == .changed || snapshot.continuity == .uncertain {
+            agent.clearPlanLimit(forProviderID: ModelPreset.codex.id)
+            settings.demoteHandoverAutoToAskIfMatches(providerID: ModelPreset.codex.id, addressChanged: false)
+        }
+        agent.noteAutomaticSuccessorIdentities()
         connectionMayHaveChanged()
         guard settings.isAIActivated, settings.apiPreset?.backend == .codex,
               !showsSetupHint || showsCodexAccountHint else { return }
@@ -898,9 +1074,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         _ = agent.mayRepeatWhatIsShown()
     }
 
-    /// What the last status check found for the active connection, for `agent.mayStartAI`.
+    /// What the last status check found for the configured connection, for `agent.mayStartAI`.
     private func recordStatusCheck(_ problem: String?) {
-        startGate.recordCheck(problem, for: settings.agentSettings(keys: apiKeys))
+        startGate.recordCheck(problem, for: settings.agentSettings(forModel: settings.model, keys: apiKeys))
     }
 
     private func setSetupHint(_ hint: String?, actionTitle: String? = nil,
@@ -1019,7 +1195,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// screenshot choice), or nil when a Claude Code model is selected. The key comes from the Keychain
     /// (cached in memory).
     private func apiModelConfig() -> HTTPModelConfig? {
-        settings.selectedAPIConfig(keys: apiKeys)
+        settings.selectedAPIConfig(forModel: settings.model, keys: apiKeys)
     }
 
     /// The HTTP backend's configuration. A new conversation (the router starting or restarting the backend)
@@ -1102,6 +1278,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             newConversation: { [weak self] in self?.newConversation() },
             setRecording: { [weak self] in self?.studio.isRecording = $0 },
             setConversation: { [weak self] in self?.setConversation($0) },
+            setStandby: { [weak self] in self?.standbyCoordinator?.requestStandby($0) },
             feedback: { [weak self] text, error in self?.panel.showLocalFeedback(text, error: error) },
             onMissingPermission: { [weak self] requirement, instruction in
                 self?.missingPermissionCoordinator.handle(requirement, instruction: instruction)
@@ -1138,17 +1315,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Launch settings for the disposable Claude CLI interpretation process (fixed prompt, user's selected model).
     /// Uses only an already known CLI path; never triggers background lookup or `agent.prewarm()`.
+    /// Disabled whenever a handover or substitution is active so Shelf entries never go to a substitute.
     private func claudeShelfLaunchConfig() -> ClaudeShelfLaunchConfig? {
-        guard settings.usesClaudeCode, settings.modelInterpretsCommands else { return nil }
+        guard settings.usesClaudeCode, settings.modelInterpretsCommands,
+              !settings.isAgentSubstituted, !(agent?.isSubstitutedOrHandingOver ?? false) else { return nil }
         guard let path = claudeStartup.knownPath(override: settings.claudePath) else { return nil }
         let model = settings.model.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !model.isEmpty else { return nil }
         return ClaudeShelfLaunchConfig(executablePath: path, model: model)
     }
 
-    /// No task runs, no question waits, and a task could start now (`agent.mayStartAI`).
+    /// No task runs, no handover or substitution is active, no question waits, and a task could start now (`agent.mayStartAI`).
     private var mayInterpretNow: Bool {
-        !agent.phase.isBusy && !panel.hasPendingConfirmation && !panel.hasPendingAppleSpeechConsent && modelMayStartNow
+        !agent.phase.isBusy && !agent.isSubstitutedOrHandingOver && !settings.isAgentSubstituted
+            && !panel.hasPendingConfirmation && !panel.hasPendingAppleSpeechConsent && modelMayStartNow
     }
 
     /// Stop, cancellation and Apple Speech consent (R6) across the app: Stop ends the task and a local command together,
@@ -1177,6 +1357,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func submitToAgent(_ input: String, source: InputSource, target: CommandTargetReading?) {
         PerfTrace.shared.submitted(voice: source == .voice, characters: input.count)
         localCommands.supersedeInterpretation() // Also when this request is refused below.
+        // The open plan-limit card takes it, and words said on a card that is gone go nowhere.
+        if handoverVoice.takes(input, source: source, card: speech.deliveredCard) { return }
         let text: String
         switch settings.commandRequest(for: input) {
         case .text(let expanded):
@@ -1276,6 +1458,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.pttOpenedPanel = false
             self.activeTranscribingHideIfEmpty = false
             self.handlePTTEffects(self.ptt.cancel())
+            self.releasePTTLease()
+            self.releaseConversationLease()
             self.panel.setListening(false)
             self.panel.setLiveTranscript(nil)
             self.panel.clearVoiceTranscribing()
@@ -1306,6 +1490,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             voiceGate.claim()
             manualVoiceStarting = false
             speech.stop()
+            releaseConversationLease()
             panel.setListening(false)
             panel.setLiveTranscript(nil)
             return
@@ -1313,6 +1498,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if speech.isListening {
             // Send what was heard but not yet committed (the user may click off right after speaking).
             let result = speech.stopAndCommit()
+            releaseConversationLease()
             if result == .empty { PerfTrace.shared.discardCapture() }
             panel.setListening(false)
             panel.setLiveTranscript(nil)
@@ -1321,6 +1507,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         } else {
             // No listening while the card for Apple Speech (R6) waits: only its buttons answer it.
+            // On a handover card, ⌃⌥D / ⌘D may still start listening to say "no"/"cancel"/"stop".
             guard !panel.hasPendingAppleSpeechConsent else {
                 panel.focusInput()
                 return
@@ -1329,6 +1516,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // A clip still being analyzed goes on: what is said decides (`submitToAgent`), so a choice of model
             // meets it and is refused instead of ending it.
             speaker.stop()
+            claimConversationLease()
             let token = voiceGate.claim()
             manualVoiceStarting = true
             activeTranscribingHideIfEmpty = false
@@ -1345,10 +1533,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         // listener is never asked, so a yes given again meanwhile starts nothing.
                         guard self.voiceGate.owns(token) else { return }
                         try await speech.start(mode: .continuous)
-                    }, isListening: { speech.isListening }, stop: { speech.stop() }) else { return }
+                    }, isListening: { speech.isListening }, stop: { speech.stop() }) else {
+                        if self.voiceGate.owns(token) { self.releaseConversationLease() }
+                        return
+                    }
                     // Still ours, but a push-to-talk press is under way: it takes the microphone.
                     guard !self.ptt.isSessionActive else {
                         speech.stop()
+                        self.releaseConversationLease()
                         return
                     }
                     self.manualVoiceStarting = false
@@ -1361,6 +1553,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     guard self.voiceGate.owns(token) else { return }
                     PerfTrace.shared.discardCapture()
                     self.manualVoiceStarting = false
+                    self.releaseConversationLease()
                     self.panel.setListening(false)
                     // The recipient of the voice (R6) or a missing on-Mac model: the card or the field, not an error.
                     if self.speechAndStopCoordinator.voiceStartRefused(error) { return }
@@ -1383,6 +1576,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             manualVoiceStarting = false
             speech.cancelPendingDeliveries()
             speech.stop()
+            releaseConversationLease()
             panel.setListening(false)
             panel.setLiveTranscript(nil)
             panel.clearVoiceTranscribing()
@@ -1407,6 +1601,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pttOpenedPanel = false
         activeTranscribingHideIfEmpty = false
         speech.cancelPendingDeliveries()
+        releasePTTLease()
+        releaseConversationLease()
         // Whatever was read above: the listener may have ended its session first (a withdrawn yes for Apple Speech), and
         // the bar must not go on showing a microphone. A clip's row is separate and stays.
         panel.setListening(false)
@@ -1424,8 +1620,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func resetVoiceWhenAway() {
         MicrophoneCheck.shared.cancel()
         localCommands.cancel()
-        // The card for Apple Speech closes unanswered and asks again at the next attempt.
+        // The card for Apple Speech or Standby closes unanswered and asks again at the next attempt.
         panel.cancelAppleSpeechConsent()
+        panel.cancelStandbyConsent()
         cue.stop()
         trialGate.resetAll()
         handlePTTEffects(ptt.resetAll())
@@ -1434,6 +1631,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         manualVoiceStarting = false
         speech.cancelPendingDeliveries()
         speech.stop()
+        releaseAllMicrophoneLeases()
         panel.setListening(false)
         panel.setLiveTranscript(nil)
         panel.clearVoiceTranscribing()
@@ -1442,7 +1640,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func hotKeyPressed() {
         // A clip is taking the screen and sound: push-to-talk would record into it.
         guard !isAstraClipCapturing else { return }
-        if panel.hasPendingConfirmation { panel.focusInput(); return }
+        if panel.hasPendingConfirmation {
+            // During a handover card, holding the shortcut still lets the user say "no"/"cancel"/"stop".
+            if panel.hasPendingHandover && settings.pushToTalk {
+                handlePTTEffects(ptt.hotkeyPressed(pttEnabled: true))
+                return
+            }
+            panel.focusInput()
+            return
+        }
         handlePTTEffects(ptt.hotkeyPressed(pttEnabled: settings.pushToTalk))
     }
 
@@ -1452,7 +1658,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // A clip is taking the screen and sound, or a hold of the main shortcut has the microphone.
         guard !isAstraClipCapturing, !ptt.isSessionActive else { return }
         // The card for Apple Speech (R6) waits: the bar takes the keyboard, the microphone stays off.
+        // On a handover card, ⌃⌥D may still start listening to say "no"/"cancel"/"stop".
         if panel.hasPendingAppleSpeechConsent { panel.focusInput(); return }
+        if panel.hasPendingHandover {
+            panel.show()
+            toggleVoice()
+            return
+        }
         panel.toggleConversation()
     }
 
@@ -1483,8 +1695,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case .scheduleHoldTimer(let sessionID):
                 PerfTrace.shared.beginCapture(.ptt)
                 PerfTrace.mark(.hotkeyDown)
+                // Claim exclusive ownership at key-down so standby hands off (same device) or closes immediately.
+                claimPTTLease()
                 // A ⌘D start under way has the microphone; a reply being read aloud would be recorded.
                 speech.preRoll(for: effect, allowed: !manualVoiceStarting && !speaker.isSpeaking)
+                microphoneCoordinator?.discardUnusedHandoff()
                 pttHoldTimer?.cancel()
                 pttHoldTimer = Task { @MainActor [weak self] in
                     // The threshold runs from here, as with `sleep(for:)`: the target is read within it, not before it.
@@ -1499,6 +1714,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 commandTargets.holdEnded(opensBar: effects.contains(.togglePanel))
                 PerfTrace.shared.discardCapture() // A tap.
                 speech.preRoll(for: effect, allowed: false)
+                releasePTTLease()
                 pttHoldTimer?.cancel()
                 pttHoldTimer = nil
             case .togglePanel:
@@ -1526,6 +1742,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             commandTargets.holdEnded()
             speech.cancelPendingDeliveries()
             speech.stop() // The hold's pre-roll.
+            releasePTTLease()
             return
         }
         // PTT takes priority over any active or starting continuous listening session.
@@ -1534,6 +1751,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if speech.isListening {
             speech.stop()
         }
+        releaseConversationLease()
+        voiceStandbyBridge?.ensurePTTLease(deviceUID: settings.voiceInputDeviceUID)
         pttSessionStartTask?.cancel()
         pttSessionStartTask = nil
         activeTranscribingHideIfEmpty = false
@@ -1561,7 +1780,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     // Superseded before this task's turn (a withdrawn yes for Apple Speech, a release): never asked.
                     guard self.voiceGate.owns(token) else { return }
                     try await speech.start(mode: .pushToTalk)
-                }, isListening: { speech.isListening }, stop: { speech.stop() }) else { return }
+                }, isListening: { speech.isListening }, stop: { speech.stop() }) else {
+                    if self.voiceGate.owns(token) { self.releasePTTLease() }
+                    return
+                }
                 self.handlePTTEffects(self.ptt.listeningStarted(sessionID: sessionID))
                 if self.ptt.state == .recording(sessionID: sessionID), self.studio.shouldPlayCues {
                     self.cue.play(.start)
@@ -1571,6 +1793,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 PerfTrace.shared.discardCapture()
                 _ = self.ptt.listeningFailed(sessionID: sessionID)
                 self.commandTargets.holdEnded()
+                self.releasePTTLease()
                 self.pttOpenedPanel = false
                 self.panel.setListening(false)
                 self.panel.setLiveTranscript(nil)
@@ -1588,6 +1811,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         voiceGate.claim()
         speech.cancelPendingDeliveries()
         speech.stop()
+        releasePTTLease()
         let shouldHide = pttOpenedPanel
         pttOpenedPanel = false
         activeTranscribingHideIfEmpty = false
@@ -1607,6 +1831,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pttOpenedPanel = false
 
         let result = speech.stopAndCommit()
+        releasePTTLease()
         if studio.shouldPlayCues { cue.play(.end) }
         panel.setListening(false)
         panel.setLiveTranscript(nil)
@@ -1711,6 +1936,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// The clip row follows the clip from the press to the description (however long the analysis takes);
     /// it never touches the microphone's listening or transcribing state, which may belong to dictation.
     private func astraClipStatusChanged(_ status: AstraClipController.Status) {
+        voiceStandbyBridge?.handleAstraClipStatusChanged(status)
         if status == .recording { astraClipRecordingStartedAt = Date() }
         if status == .idle { astraClipRecordingStartedAt = nil }
         let shortcut = settings.astraClipHotKey?.displayName ?? L10n.tr("astra.shortcut_fallback")
@@ -1801,6 +2027,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Another task or dictation takes the bar: the clip ends (nothing more is sent, a late description is
     /// dropped) without hiding the bar or clearing anything on it, which now belongs to them.
     private func supersedeAstraClip() {
+        releaseAstraClipLease()
         guard let astraClip, astraClip.status != .idle else { return }
         astraClipOpenedPanel = false
         astraClip.cancel()
@@ -1811,6 +2038,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Esc, the mic button, a model or consent change, sleep, quit, a replaced shortcut: nothing is sent and a
     /// late description is dropped. `reset` also forgets a held key (its release may never come).
     private func cancelAstraClip(reset: Bool) {
+        releaseAstraClipLease()
         guard let astraClip else { return }
         let wasActive = astraClip.status != .idle
         if reset { astraClip.reset() } else { astraClip.cancel() }
@@ -1844,9 +2072,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if onboarding.isWindowKey { return }
                 if onboarding.cancelTrialVoiceIfActive() { return }
             }
-            // The card for Apple Speech closes unanswered: nothing is saved, nothing else ends (R6).
+            // The card for Apple Speech or Standby closes unanswered: nothing is saved, nothing else ends.
             if self.panel.hasPendingAppleSpeechConsent {
                 if !self.panelIsKey { self.panel.cancelAppleSpeechConsent() }
+                return
+            }
+            if self.panel.hasPendingStandbyConsent {
+                if !self.panelIsKey { self.panel.cancelStandbyConsent(cancelDownload: true) }
+                return
+            }
+            // The handover card stops immediately on Escape and ends any active recording too.
+            if self.panel.hasPendingHandover {
+                self.cancelVoice()
+                if !self.panelIsKey { self.panel.cancelHandover() }
                 return
             }
             if self.localCommands.isBusy && self.panel.hasPendingConfirmation {
@@ -1975,19 +2213,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             .store(in: &cancellables)
 
-        // Close the waiting Claude CLI interpretation standby right away on model, path, activation or switch changes.
+        // Close the waiting Claude CLI interpretation standby right away on model, path, activation, override, or switch changes.
         Publishers.MergeMany(
             settings.$model.map { _ in () }.eraseToAnyPublisher(),
             settings.$aiActivationState.map { _ in () }.eraseToAnyPublisher(),
             settings.$claudePath.map { _ in () }.eraseToAnyPublisher(),
-            settings.$modelInterpretsCommands.map { _ in () }.eraseToAnyPublisher()
+            settings.$modelInterpretsCommands.map { _ in () }.eraseToAnyPublisher(),
+            settings.$activeAgentModelOverride.map { _ in () }.eraseToAnyPublisher()
         )
-        .dropFirst(4)
+        .dropFirst(5)
         .receive(on: DispatchQueue.main)
         .sink { [weak self] in
             self?.claudeShelfInterpreter?.syncConfiguration()
         }
         .store(in: &cancellables)
+
+        // Track provider base URL, Claude path, and key changes immediately to invalidate handover consents/auto baselines.
+        settings.$providerBaseURLs
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] updated in
+                guard let self else { return }
+                let allKeys = Set(self.lastKnownBaseURLs.keys).union(updated.keys)
+                for id in allKeys where self.lastKnownBaseURLs[id] != updated[id] {
+                    self.settings.demoteHandoverAutoToAskIfMatches(providerID: id, addressChanged: true)
+                    self.agent.notifySuccessorConnectionChanged(providerID: id)
+                }
+                self.lastKnownBaseURLs = updated
+                self.agent.noteAutomaticSuccessorIdentities()
+            }
+            .store(in: &cancellables)
+
+        settings.$claudePath
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] updated in
+                guard let self, updated != self.lastKnownClaudePath else { return }
+                self.lastKnownClaudePath = updated
+                self.settings.demoteHandoverAutoToAskIfMatches(providerID: AppSettings.claudeProviderID, addressChanged: false)
+                self.agent.notifySuccessorConnectionChanged(providerID: AppSettings.claudeProviderID)
+                self.agent.noteAutomaticSuccessorIdentities()
+            }
+            .store(in: &cancellables)
+
+        settings.$hiddenProviders
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] hidden in
+                guard let self else { return }
+                for id in hidden {
+                    self.agent.clearPlanLimit(forProviderID: id)
+                }
+                self.agent.noteAutomaticSuccessorIdentities()
+            }
+            .store(in: &cancellables)
 
         // A saved or removed API key changes the setup hint (each request reads the key itself).
         apiKeys.$revision
@@ -1995,6 +2274,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .sink { [weak self] _ in
                 guard let self else { return }
                 DispatchQueue.main.async {
+                    for preset in ModelPreset.all {
+                        let rev = self.apiKeys.credentialRevision(for: preset.id)
+                        if self.lastKnownKeyRevisions[preset.id] != rev {
+                            self.lastKnownKeyRevisions[preset.id] = rev
+                            self.settings.demoteHandoverAutoToAskIfMatches(providerID: preset.id, addressChanged: false)
+                            self.agent.notifySuccessorConnectionChanged(providerID: preset.id)
+                        }
+                    }
+                    self.agent.noteAutomaticSuccessorIdentities()
                     self.connectionMayHaveChanged()
                     Task { await self.refreshClaudeStatus() }
                 }
@@ -2020,18 +2308,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         .store(in: &cancellables)
 
-        settings.$voiceAccuracy.combineLatest(settings.$voiceLocale, settings.$localPushToTalk)
-            .dropFirst()
-            .sink { [weak self] kind, _, _ in
-                guard let self else { return }
-                self.cancelVoiceForModelChange()
-                VoiceModelStore.shared.select(kind)
-                DispatchQueue.main.async {
-                    guard self.settings.voiceModelLanguage != nil else { return }
-                    VoiceModelStore.shared.prepare()
-                }
+        voiceStandbyBridge.observeVoiceSettings(settings) { [weak self] kind, _ in
+            guard let self else { return }
+            self.cancelVoiceForModelChange()
+            VoiceModelStore.shared.select(kind)
+            DispatchQueue.main.async {
+                guard self.settings.voiceModelLanguage != nil else { return }
+                VoiceModelStore.shared.prepare()
             }
-            .store(in: &cancellables)
+        }
 
         settings.$pushToTalk
             .dropFirst()
@@ -2281,6 +2566,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             exit(0)
         }
     }
+
+    // MARK: Microphone leases
+
+    private func claimPTTLease() {
+        voiceStandbyBridge?.claimPTTLease(deviceUID: settings.voiceInputDeviceUID)
+    }
+
+    private func releasePTTLease() {
+        voiceStandbyBridge?.releasePTTLease()
+    }
+
+    private func claimConversationLease() {
+        voiceStandbyBridge?.claimConversationLease(deviceUID: settings.voiceInputDeviceUID)
+    }
+
+    private func releaseConversationLease() {
+        voiceStandbyBridge?.releaseConversationLease()
+    }
+
+    private func releaseAstraClipLease() {
+        voiceStandbyBridge?.releaseAstraClipLease()
+    }
+
+    private func claimTrialVoiceLease() {
+        voiceStandbyBridge?.claimTrialVoiceLease(deviceUID: settings.voiceInputDeviceUID)
+    }
+
+    private func releaseTrialVoiceLease() {
+        voiceStandbyBridge?.releaseTrialVoiceLease()
+    }
+
+    private func releaseAllMicrophoneLeases() {
+        voiceStandbyBridge?.releaseAllLeases()
+    }
 }
 
 // MARK: - PanelDelegate
@@ -2441,6 +2760,26 @@ final class AgentUIFanout: AgentUI {
         // Back into an empty field for the user to send on their own; a newer draft wins.
         panel.instructionNotSent(instruction)
     }
+
+    func agentAskHandover(_ offer: HandoverOffer) async -> HandoverChoice {
+        await panel.agentAskHandover(offer)
+    }
+
+    func agentHandoverReadinessChanged(_ state: HandoverReadinessState) {
+        panel.agentHandoverReadinessChanged(state)
+    }
+
+    func agentHandoverStatus(_ notice: HandoverNotice) {
+        panel.agentHandoverStatus(notice)
+    }
+
+    func agentHandoverSubstitutionChanged(_ substitution: HandoverSubstitution?) {
+        panel.agentHandoverSubstitutionChanged(substitution)
+    }
+
+    func agentDismissConfirmation() {
+        panel.agentDismissConfirmation()
+    }
 }
 
 // MARK: - Stop & Apple Speech (R6)
@@ -2483,18 +2822,21 @@ final class SpeechAndStopCoordinator {
     /// and a pending Apple Speech card is withdrawn unanswered.
     func stop() {
         let agentBusy = agentIsBusy()
+        let handoverOpen = panel.hasPendingHandover
         panel.cancelAppleSpeechConsent() // Unanswered: nothing saved, it asks again at the next attempt (R6).
         localCommands.cancel()
         // No task ran (only a local command, a card, or nothing): there is none to mark as stopped.
-        guard agentBusy else { return }
+        guard agentBusy || handoverOpen else { return }
+        if handoverOpen { dropVoice() }
         panel.noteStopRequested()
-        stopAgent()
+        panel.cancelHandover()
+        if agentBusy { stopAgent() }
     }
 
-    /// What Stop Task in the menu can end besides the agent's task: a local command (or its question) or the card for
-    /// Apple Speech waiting alone in the bar.
+    /// What Stop Task in the menu can end besides the agent's task: a local command (or its question), the card for
+    /// Apple Speech, or a handover card waiting in the bar.
     var hasOtherStoppableWork: Bool {
-        localCommands.isBusy || panel.hasPendingAppleSpeechConsent
+        localCommands.isBusy || panel.hasPendingAppleSpeechConsent || panel.hasPendingHandover
     }
 
     // MARK: Apple Speech as the voice's recipient (R6)

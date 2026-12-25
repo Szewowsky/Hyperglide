@@ -18,7 +18,21 @@ struct DebugOptions {
     /// The flags that start a debug mode instead of the app. They read the screen, act on it, use saved
     /// keys or write files, so only debug builds accept them (see `AppDelegate`).
     static let modeFlags = ["--bench", "--list-models", "--dry-run", "--run-task", "--dump-screen", "--panel-snapshot",
-                            "--transcribe-bench"]
+                            "--transcribe-bench", "--limit-demo"]
+
+    static var isDebugBuild: Bool {
+        #if DEBUG
+        true
+        #else
+        false
+        #endif
+    }
+
+    /// Returns the stderr rejection message when a release build receives a debug-only mode flag.
+    static func releaseRejection(for arguments: [String], isDebugBuild: Bool = Self.isDebugBuild) -> String? {
+        guard !isDebugBuild, let flag = modeFlags.first(where: arguments.contains) else { return nil }
+        return "\(flag) is only available in debug builds: swift run Glide \(flag) …\n"
+    }
 
     /// `--model <id>`: "haiku" / "sonnet" / "opus" or "<preset>/<model>" (e.g. "openrouter/moonshotai/kimi-k3").
     var modelID: String?
@@ -306,10 +320,20 @@ private final class PrintingExecutorProxy: ActionExecuting, ActionExecutorDelega
     }
 
     func enqueue(_ action: Action) { inner.enqueue(action) }
+    func enqueueInstant(_ action: Action) { inner.enqueueInstant(action) }
     func drain() async { await inner.drain() }
     func cancelAll() { inner.cancelAll() }
     func takeFeedback() -> [String] { inner.takeFeedback() }
     func taskEnded() { inner.taskEnded() }
+    func taskPausedAtStepLimit() { inner.taskPausedAtStepLimit() }
+    var openedAppPID: Int32? { inner.openedAppPID }
+    var isIdle: Bool { inner.isIdle }
+    var isFrozen: Bool { inner.isFrozen }
+    func freeze() async { await inner.freeze() }
+    func unfreeze() { inner.unfreeze() }
+    var stepLog: ActionStepLog { inner.stepLog }
+    func resetStepLog() { inner.resetStepLog() }
+    func modelHandedOver() { inner.modelHandedOver() }
 
     private var elapsed: String {
         String(format: "%6d ms  ", (DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000)
@@ -344,6 +368,18 @@ private final class PrintingExecutorProxy: ActionExecuting, ActionExecutorDelega
 
     func executorDidSay(_ text: String) {
         delegate?.executorDidSay(text)
+    }
+
+    func executorDidRequirePermission(_ requirement: PermissionRequirement) {
+        delegate?.executorDidRequirePermission(requirement)
+    }
+
+    func executorDidDismissConfirmation() {
+        delegate?.executorDidDismissConfirmation()
+    }
+
+    func executorDidRecordStep(_ record: ActionStepRecord) {
+        delegate?.executorDidRecordStep(record)
     }
 }
 

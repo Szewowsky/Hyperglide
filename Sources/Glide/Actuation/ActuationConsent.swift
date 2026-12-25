@@ -4,6 +4,17 @@ import GlideCore
 
 /// Parameters for capturing or re-verifying a live `ConsentSnapshot`.
 struct ConsentCaptureRequest: @unchecked Sendable {
+    /// How much of a plain window a risky step reads before it asks. A sheet or dialog is always read whole.
+    enum Scope: Equatable {
+        /// All of it, and an incomplete read stops: sending, paying, a secret, a Return that may send a form.
+        case window
+        /// All of it, or only the field when the window can't be read whole (Notes, a code editor, a long page). For a dangerous
+        /// command that the question shows whole and that goes into one known field (`ActionExecutor.CommandField`).
+        case windowOrField
+        /// Only the field, because that is what the question was about: the check right before the action reads the same.
+        case field
+    }
+
     var operation: ConsentOperation
     var operationDetail: String?
     var rawOperationPayload: String
@@ -21,6 +32,9 @@ struct ConsentCaptureRequest: @unchecked Sendable {
     var isBrowserChatSend: Bool
     /// The window's contents are not read, and `notes` say so (`ConsentSnapshot.leavesWindowUnread`).
     var leavesWindowUnread: Bool
+    var scope: Scope
+    /// A Return comes right after what the question shows. Said when the question is about the field alone.
+    var followedByReturn: Bool
     /// Finished lines that the question shows (`ConsentSnapshot.notes`).
     var notes: [String]
     /// `typedText` replaces what is in the field, so the field's own text is not part of the message.
@@ -37,7 +51,7 @@ struct ConsentCaptureRequest: @unchecked Sendable {
          expectedApp: (pid: Int32, name: String, bundleID: String?)? = nil,
          isKeyAction: Bool = false, keyName: String? = nil, allowMissingWindow: Bool = false,
          isBrowserChatSend: Bool = false, replacesFieldText: Bool = false,
-         leavesWindowUnread: Bool = false, notes: [String] = []) {
+         leavesWindowUnread: Bool = false, scope: Scope = .window, followedByReturn: Bool = false, notes: [String] = []) {
         self.operation = operation
         self.operationDetail = operationDetail
         self.rawOperationPayload = rawOperationPayload
@@ -55,18 +69,25 @@ struct ConsentCaptureRequest: @unchecked Sendable {
         self.isBrowserChatSend = isBrowserChatSend
         self.replacesFieldText = replacesFieldText
         self.leavesWindowUnread = leavesWindowUnread
+        self.scope = scope
+        self.followedByReturn = followedByReturn
         self.notes = notes
     }
 }
 
-/// What a paste shortcut would insert, without the text itself: only its digest and the lines for the question. Compared
-/// again before the key, never kept longer than one action.
-struct ActuationClipboard: Equatable {
+/// What a paste shortcut would insert, without persisting the text: its digest, the lines for the question,
+/// and a transient copy for evaluating a paste onto a non-empty line (never logged or kept past one action).
+struct ActuationClipboard: Equatable, CustomStringConvertible, CustomDebugStringConvertible {
     let changeCount: Int
-    /// Nil when there is no plain text (an image, files) or it was not read.
+    /// Nil when there is no plain text (an image, files) or it was not read (concealed/transient).
     let digest: Data?
     /// The lines about it for the question in a terminal.
     let notes: [String]
+    /// Transient plain text used only to evaluate ⌘V on a non-empty line before pressing it; nil when concealed/empty.
+    let textForEvaluation: String?
+    /// True when the clipboard text must never be shown on a card or stored in line memory
+    /// (concealed/transient, empty, a single word without whitespace, or secret-looking — same rule as `notes`).
+    let isTextHidden: Bool
 
     /// Marked by a password manager, or by an app that put it there for a moment: never read.
     private static let unreadTypes: Set<String> = ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType",
@@ -77,18 +98,34 @@ struct ActuationClipboard: Equatable {
         guard Self.unreadTypes.isDisjoint(with: types) else {
             digest = nil
             notes = [L10n.tr("risk.consent.note.clipboard_secret")]
+            textForEvaluation = nil
+            isTextHidden = true
             return
         }
         guard let text = read(), !text.isEmpty else {
             digest = nil
             notes = [L10n.tr("risk.consent.note.clipboard_no_text")]
+            textForEvaluation = nil
+            isTextHidden = true
             return
         }
         digest = ConsentGuard.digest(text, salt: Data())
+        textForEvaluation = text
         let isHidden = !text.trimmingCharacters(in: .whitespacesAndNewlines).contains(where: \.isWhitespace) || ConsentGuard.looksSecret(text)
+        isTextHidden = isHidden
         notes = [isHidden ? L10n.tr("risk.consent.note.clipboard_secret") : L10n.format("risk.consent.note.clipboard", ConsentGuard.preview(text))]
             + (text.contains(where: \.isNewline) ? [L10n.tr("risk.consent.note.clipboard_lines")] : [])
     }
+
+    static func == (lhs: ActuationClipboard, rhs: ActuationClipboard) -> Bool {
+        lhs.changeCount == rhs.changeCount && lhs.digest == rhs.digest && lhs.notes == rhs.notes
+    }
+
+    var description: String {
+        "ActuationClipboard(changeCount: \(changeCount), hasDigest: \(digest != nil))"
+    }
+
+    var debugDescription: String { description }
 
     @MainActor
     static func current(_ board: NSPasteboard = .general) -> ActuationClipboard {
@@ -143,6 +180,11 @@ struct ActuationConsentEnvironment {
     var dialogText: @MainActor (_ element: AXUIElement) async -> String?
     var coverage: @MainActor (_ point: CGPoint, _ element: AXUIElement, _ pid: pid_t) -> ActuationAX.Coverage
     var waitForSettle: @MainActor (_ duration: Duration) async -> Void
+    /// Sleeps for `duration` while honoring task cancellation, used for the shared 15 s `freeze()` deadline.
+    /// Tests replace this with a deterministic manual clock so timeout tests never depend on wall-clock time.
+    var sleepForFreezeTimeout: @MainActor (_ duration: Duration) async throws -> Void = { duration in
+        try await Task.sleep(for: duration)
+    }
     var describeField: @MainActor (_ element: AXUIElement) async -> ActuationAX.FocusedField = { await ActuationAX.describeField($0) }
     var currentFrame: @MainActor (_ element: AXUIElement) -> ActuationAX.FrameReading = { ActuationAX.currentFrame(of: $0) }
     var textState: @MainActor (_ element: AXUIElement) async -> ActuationAX.TextState? = { await ActuationAX.textState(of: $0) }
@@ -160,6 +202,8 @@ struct ActuationConsentEnvironment {
     var clipboard: @MainActor () -> ActuationClipboard = { .current() }
     /// Whether a menu item is the app's Paste, whatever it is called. Nil when it couldn't be read.
     var menuItemPastes: @MainActor (_ element: AXUIElement) async -> Bool? = { await ActuationAX.menuItemPastes($0) }
+    /// Presses a menu item via Accessibility (`AXPress`). Tests replace this to simulate `.performed` or `.timedOut`.
+    var pressMenuItem: @MainActor (_ element: AXUIElement) async -> ActuationAX.PressOutcome = { await ActuationAX.press($0) }
     /// The processes whose windows are at a point, front to back, from the window server: for apps that don't say what is there.
     /// Nil when the list couldn't be read; empty where there is no window.
     var windowOwners: @MainActor (_ point: CGPoint) -> [pid_t]? = { point in
@@ -172,6 +216,12 @@ struct ActuationConsentEnvironment {
     var bundleID: @MainActor (_ pid: pid_t) -> String? = { $0 > 0 ? NSRunningApplication(processIdentifier: $0)?.bundleIdentifier : nil }
     /// Cheap enough for the very last moment before a key.
     var clipboardChangeCount: @MainActor () -> Int = { NSPasteboard.general.changeCount }
+    /// Whether `field` names itself a terminal (e.g. an xterm in a code editor or browser). Nil when unreadable.
+    var isTerminalField: @MainActor (_ field: ActuationAX.FocusedField) async -> Bool? = { field in
+        T3PromptFieldClassifier.isTerminal(T3FocusedFieldMetadata(description: field.labels.joined(separator: " ")))
+    }
+    /// Translates a character `KeyCombo` (including Shift/Option) to the character it inserts, or nil if unknown.
+    var keyCharacter: @MainActor (_ combo: KeyCombo) -> String? = { KeyCodes.usCharacter(for: $0) }
     /// macOS version used to decide whether per-app Accessibility denial exists (only macOS 27.3+).
     var osVersion: @MainActor () -> PermissionOSVersion = { .current }
     /// Whether macOS Accessibility permission is granted. Defaults to `true` in synthetic test environments;
@@ -212,6 +262,8 @@ struct ActuationConsentEnvironment {
                     isBrowserChatSend: request.isBrowserChatSend,
                     replacesFieldText: request.replacesFieldText,
                     leavesWindowUnread: request.leavesWindowUnread,
+                    scope: request.scope,
+                    followedByReturn: request.followedByReturn,
                     notes: request.notes,
                     looksForDialog: request.looksForDialog
                 )
@@ -223,6 +275,8 @@ struct ActuationConsentEnvironment {
             dialogText: { element in await ActuationAX.dialogText(of: element) },
             coverage: { point, element, pid in ActuationAX.coverage(at: point, of: element, pid: pid) },
             waitForSettle: { duration in try? await Task.sleep(for: duration) },
+            isTerminalField: { field in await FieldPaste.isTerminalField(for: field) },
+            keyCharacter: { combo in ActuationKeyboardLayout.shared.character(for: combo) },
             osVersion: { permissions?.osVersion ?? .current },
             isAccessibilityTrusted: { permissions?.accessStatus(.accessibility).isGranted ?? AXIsProcessTrusted() },
             isAppControlDenied: { pid in

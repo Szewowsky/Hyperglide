@@ -112,6 +112,8 @@ enum CodexTransport {
 
     /// Codex has to answer each request that comes before the conversation within this long.
     static let setupLimit: Duration = .seconds(20)
+    /// Maximum time to wait for `account/rateLimits/read` after a `usageLimit` failure.
+    static let rateLimitsReadLimit: Duration = .seconds(5)
 
     /// What is known once a server may be used.
     struct Session {
@@ -244,8 +246,11 @@ enum CodexTransport {
     // MARK: One turn
 
     /// Opens a session, then a locked-down ephemeral thread, runs one turn and ends the server. Text arrives
-    /// as `.text` events as it streams; `.finished` once the turn completed.
+    /// as `.text` events as it streams; `.finished` once the turn completed. `readsPlanLimitReset`: a used-up plan is
+    /// announced at once and its reset date is read before the failure is thrown; without it the failure comes at once.
     static func runTurn(_ request: CodexTurnRequest, launcher: CodexLauncher, tracker: CodexAccountTracker = .shared,
+                        readsPlanLimitReset: Bool = true, rateLimitsLimit: Duration = rateLimitsReadLimit,
+                        now: @Sendable () -> Date = { Date() },
                         emit: (HTTPStreamEvent) -> Void) async throws {
         // While it runs, the session it uses can't be replaced by a sign-in.
         tracker.beginTurn()
@@ -259,7 +264,8 @@ enum CodexTransport {
             try await withSession(launcher: launcher, tracker: tracker, idleTimeout: request.idleTimeout,
                                   totalTimeout: request.totalTimeout, onCancel: interrupt) { connection, session in
                 do {
-                    try await drive(request, connection: connection, session: session, tracker: tracker, ids: ids, emit: emit)
+                    try await drive(request, connection: connection, session: session, tracker: tracker, ids: ids,
+                                    rateLimitsLimit: readsPlanLimitReset ? rateLimitsLimit : nil, now: now, emit: emit)
                 } catch let failure as CodexFailure {
                     if connection.accountWasUpdated { tracker.endAccount() }
                     // A turn may still be running on the server: stop it before the process goes.
@@ -275,6 +281,7 @@ enum CodexTransport {
 
     private static func drive(_ request: CodexTurnRequest, connection: CodexConnection, session: Session,
                               tracker: CodexAccountTracker, ids: CodexTurnIDs,
+                              rateLimitsLimit: Duration?, now: @Sendable () -> Date,
                               emit: (HTTPStreamEvent) -> Void) async throws {
         if let expected = request.expectedAccountRevision, expected != session.accountRevision {
             throw CodexFailure.accountChanged
@@ -310,7 +317,55 @@ enum CodexTransport {
                 continue
             }
         }
-        try turn.finish().forEach(emit)
+        do {
+            try turn.finish().forEach(emit)
+        } catch let failure as CodexFailure {
+            guard case .usageLimit = failure, let rateLimitsLimit else { throw failure }
+            if connection.accountWasUpdated || tracker.snapshot.accountRevision != session.accountRevision {
+                throw CodexFailure.accountChangedDuringTurn
+            }
+            // Signal the limit at once so callers can freeze queued actions before the reset lookup finishes.
+            emit(.planLimitDetected)
+            let resetsAt = try await readPlanLimitReset(connection: connection, session: session, tracker: tracker,
+                                                        limit: rateLimitsLimit, now: now)
+            emit(.planLimitReset(resetsAt))
+            throw failure
+        }
+    }
+
+    /// Reads `account/rateLimits/read` once on the open connection before it closes.
+    /// Account changes and cancellations propagate; unsupported methods, timeouts and unreadable replies yield nil
+    /// so an older CLI is never marked `.updateRequired` and a hung read never blocks past `limit`.
+    private static func readPlanLimitReset(connection: CodexConnection, session: Session,
+                                           tracker: CodexAccountTracker, limit: Duration,
+                                           now: @Sendable () -> Date) async throws -> Date? {
+        let result: [String: Any]
+        do {
+            result = try await connection.request(CodexAppServer.rateLimitsReadMethod, [:], limit: limit)
+        } catch let error as CancellationError {
+            throw error
+        } catch let failure as CodexFailure {
+            if Task.isCancelled { throw CancellationError() }
+            switch failure {
+            case .accountChanged, .accountChangedDuringTurn, .notSignedIn:
+                throw failure
+            default:
+                if connection.accountWasUpdated || tracker.snapshot.accountRevision != session.accountRevision {
+                    throw CodexFailure.accountChangedDuringTurn
+                }
+                return nil
+            }
+        } catch {
+            if Task.isCancelled { throw CancellationError() }
+            if connection.accountWasUpdated || tracker.snapshot.accountRevision != session.accountRevision {
+                throw CodexFailure.accountChangedDuringTurn
+            }
+            return nil
+        }
+        if connection.accountWasUpdated || tracker.snapshot.accountRevision != session.accountRevision {
+            throw CodexFailure.accountChangedDuringTurn
+        }
+        return CodexAppServer.planLimitResetDate(inRateLimitsRead: result, now: now())
     }
 }
 

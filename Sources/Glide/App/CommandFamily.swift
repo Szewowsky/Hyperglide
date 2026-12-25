@@ -43,6 +43,7 @@ enum CommandFamily: String, CaseIterable, Identifiable, Sendable {
             case .clearDrawings: self = .clearDrawings
             case .newConversation: self = .newConversation
             case .conversation(let on): self = on ? .startConversation : .endConversation
+            case .standby: return nil
             }
         case .screenStudio(let command):
             switch command {

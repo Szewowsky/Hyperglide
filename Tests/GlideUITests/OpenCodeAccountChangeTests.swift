@@ -29,6 +29,7 @@ final class OpenCodeAccountChangeTests: XCTestCase {
     }
 
     private final class Executor: ActionExecuting {
+        func modelHandedOver() {}
         weak var delegate: ActionExecutorDelegate?
         var isPaused = false
         private(set) var enqueued: [Action] = []

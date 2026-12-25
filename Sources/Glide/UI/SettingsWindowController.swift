@@ -19,6 +19,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private let loginItem: LoginItemController
     private let navigation = SettingsNavigationModel()
     private let aiCenter: AIProviderCenterState
+    private let standby: StandbyUIState
     private var hasBeenShown = false
     private let autosavesFrame: Bool
 
@@ -35,6 +36,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
          updates: UpdateModel? = nil,
          saveStatus: SettingsSaveStatus? = nil,
          screenRelaunchState: ScreenPermissionRelaunchState? = nil,
+         standby: StandbyUIState? = nil,
          onOpenPermissionCard: ((PermissionKind) -> Void)? = nil,
          onRelaunchForScreenPermission: (() -> String?)? = nil,
          onLicenses: @escaping () -> Void = {}, autosavesFrame: Bool = true) {
@@ -59,6 +61,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             codexStatusProvider: codexStatusProvider
         )
         self.aiCenter = center
+        let activeStandby = standby ?? StandbyUIState()
+        self.standby = activeStandby
         window = UIEditableWindow(
             contentRect: NSRect(origin: .zero, size: Self.defaultContentSize),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -90,6 +94,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             updates: updates,
             saveStatus: saveStatus ?? .clean,
             screenRelaunchState: screenRelaunchState ?? ScreenPermissionRelaunchState(),
+            standby: activeStandby,
             onSelectSection: { [weak self] section in self?.selectSection(section) },
             onOpenPermissionCard: onOpenPermissionCard,
             onRelaunchForScreenPermission: onRelaunchForScreenPermission,
@@ -309,6 +314,7 @@ struct SettingsView: View {
     let updates: UpdateModel?
     @ObservedObject var saveStatus: SettingsSaveStatus
     @ObservedObject var screenRelaunchState: ScreenPermissionRelaunchState
+    @ObservedObject var standby: StandbyUIState
     @ObservedObject private var voiceModel = VoiceModelStore.shared
     @ObservedObject private var l10n = AppLocalization.shared
     @State private var containerWidth: CGFloat = SettingsWindowController.defaultContentSize.width
@@ -335,6 +341,7 @@ struct SettingsView: View {
         updates: UpdateModel? = nil,
         saveStatus: SettingsSaveStatus? = nil,
         screenRelaunchState: ScreenPermissionRelaunchState? = nil,
+        standby: StandbyUIState? = nil,
         onSelectSection: ((SettingsSection) -> Void)? = nil,
         onOpenPermissionCard: ((PermissionKind) -> Void)? = nil,
         onRelaunchForScreenPermission: (() -> String?)? = nil,
@@ -356,6 +363,7 @@ struct SettingsView: View {
         self.updates = updates
         self.saveStatus = saveStatus ?? .clean
         self.screenRelaunchState = screenRelaunchState ?? ScreenPermissionRelaunchState()
+        self.standby = standby ?? StandbyUIState()
         self.onSelectSection = onSelectSection
         self.onOpenPermissionCard = onOpenPermissionCard
         self.onRelaunchForScreenPermission = onRelaunchForScreenPermission
@@ -447,7 +455,8 @@ struct SettingsView: View {
             SettingsVoiceSectionView(
                 settings: settings,
                 audioDevices: audioDevices,
-                voiceModel: voiceModel
+                voiceModel: voiceModel,
+                standby: standby
             )
         case .shortcuts:
             SettingsShortcutsSectionView(

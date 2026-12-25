@@ -45,8 +45,8 @@ final class ProductNameOnScreenTests: XCTestCase {
         // The migration code keeps the previous folder name to move data from Glide.
         "GlideCore/RenameMigration.swift": ["Glide"],
         // The executable keeps its name, so the debug commands print it.
-        "Glide/App/AppDelegate.swift": [#"\(flag) is only available in debug builds: swift run Glide \(flag) …\n"#],
-        "Glide/App/DebugCommands.swift": [#"usage: Glide --run-task \"<instruction>\" [--model <id>] [--base-url <url>]"#],
+        "Glide/App/DebugCommands.swift": [#"\(flag) is only available in debug builds: swift run Glide \(flag) …\n"#,
+                                          #"usage: Glide --run-task \"<instruction>\" [--model <id>] [--base-url <url>]"#],
         "Glide/App/TranscribeBench.swift": ["usage: Glide --transcribe-bench <dir> [--locale en-US] [--no-parakeet] [--verbose] [--live [count]]"],
         // A hint for Apple Speech: the old name is still understood as an alias.
         "Glide/System/LegacySpeechEngine.swift": ["Glide"],

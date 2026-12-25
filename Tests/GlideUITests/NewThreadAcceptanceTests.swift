@@ -298,6 +298,7 @@ private final class StubPerception: Perceiving {
 
 @MainActor
 private final class StubExecutor: ActionExecuting {
+    func modelHandedOver() {}
     weak var delegate: ActionExecutorDelegate?
     var isPaused = false
     var isIdle: Bool { true }

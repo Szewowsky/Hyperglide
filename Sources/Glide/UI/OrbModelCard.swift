@@ -34,16 +34,27 @@ struct OrbModelCard: View {
     var body: some View {
         let locked = Self.isLocked(model)
         let shownChips = visibleChips
+        let substitution = model.substitutionText()
         VStack(alignment: .leading, spacing: 0) {
-            if locked {
-                Text(l10n.tr("orb.model.busy"))
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(CardInk.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, Self.inset)
-                    .padding(.top, 7)
-                    .padding(.bottom, 9)
-                    .transition(.opacity)
+            if locked || substitution != nil {
+                VStack(alignment: .leading, spacing: 4) {
+                    if locked {
+                        Text(l10n.tr("orb.model.busy"))
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(CardInk.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let substitution {
+                        Text(substitution)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(CardInk.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(.horizontal, Self.inset)
+                .padding(.top, 7)
+                .padding(.bottom, 9)
+                .transition(.opacity)
             }
             VStack(alignment: .leading, spacing: 0) {
                 if !shownChips.isEmpty {

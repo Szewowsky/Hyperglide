@@ -407,25 +407,51 @@ public enum RiskGate {
 
     // MARK: Shell commands
 
-    /// Typed text that runs a command able to change or delete files: `sudo`, `rm -r`/`-f`, piping a download
-    /// into a shell, disk erasing, `chmod -R`, … Returns the matching command.
+    /// Categories of dangerous shell commands recognized by `RiskGate`.
+    public enum DangerousShellPattern: String, CaseIterable, Sendable, Equatable, Hashable {
+        case sudo
+        case rmRecursiveOrForce
+        case downloadPipedToShell
+        case downloadAndExecute
+        case processSubstitutionDownload
+        case commandSubstitutionDownload
+        case shellWrapperCommand
+        case mkfs
+        case diskutilErase
+        case dd
+        case chmodRecursive
+        case chownRecursive
+        case forkBomb
+        case gitPushForce
+        case findDeleteOrExecRm
+        case xargsRm
+        case osascriptShellScript
+    }
+
+    /// Result of inspecting typed text for dangerous shell commands.
+    /// Exposes the full set of matched patterns so callers tracking an incrementally typed line
+    /// can tell whether the line now matches an *additional* pattern versus only the ones already approved.
+    public struct DangerousShellMatch: Sendable, Equatable {
+        /// The first matching logical line (with `\` continuations joined), trimmed of outer whitespace.
+        public let command: String
+        /// The first pattern matched on `command`.
+        public let pattern: DangerousShellPattern
+        /// Every pattern matched anywhere in the input (never empty).
+        public let patterns: Set<DangerousShellPattern>
+    }
+
+    /// Typed text that runs a command able to change or delete files: the original ten raw-text rules
+    /// plus quote-blind word rules for `rm` (anywhere in the same command, `/bin/rm`, `\rm`, `--recursive`/`--force`),
+    /// `find -delete`/`-exec rm`, `xargs rm`, `<(curl|wget)`, `eval`/`sh -c` with `$(curl|wget)` or backticks,
+    /// download-to-file followed by running a shell/script, and `osascript` `do shell script`.
+    /// Returns the matching logical line (with `\` continuations joined).
     public static func dangerousShellText(_ text: String) -> String? {
-        let patterns = [
-            #"(^|[\s;&|(])sudo\s"#, #"(^|[\s;&|(])rm\s+-[a-zA-Z]*[rf]"#, #"(curl|wget)[^\n|]*\|\s*(sudo\s+)?(ba|z)?sh\b"#,
-            #"(^|[\s;&|(])mkfs"#, #"diskutil\s+(erase|partition|zero)"#, #"(^|[\s;&|(])dd\s+if="#,
-            #"chmod\s+-R\s"#, #"chown\s+-R\s"#, #":\(\)\s*\{"#, #"git\s+push\s+(-f|--force)"#,
-        ]
-        for pattern in patterns {
-            if let match = text.range(of: pattern, options: .regularExpression) {
-                // The match may begin with the whitespace before the command.
-                let start = text[match].firstIndex { !$0.isWhitespace } ?? match.lowerBound
-                let range = start..<match.upperBound
-                let lineStart = text[..<range.lowerBound].lastIndex(where: \.isNewline).map { text.index(after: $0) } ?? text.startIndex
-                let lineEnd = text[range.lowerBound...].firstIndex(where: \.isNewline) ?? text.endIndex
-                return String(text[lineStart..<lineEnd]).trimmingCharacters(in: .whitespaces)
-            }
-        }
-        return nil
+        dangerousShellMatch(text)?.command
+    }
+
+    /// Same detection as `dangerousShellText(_:)`, returning all matched patterns alongside the display line.
+    public static func dangerousShellMatch(_ text: String) -> DangerousShellMatch? {
+        ShellCommandScanner.scan(text)
     }
 
     // MARK: Terminals (Return runs)
@@ -441,7 +467,8 @@ public enum RiskGate {
         isTerminal(bundleID: bundleID) && wouldRunLine(combo)
     }
 
-    private static func wouldRunLine(_ combo: KeyCombo) -> Bool {
+    /// Return (including keypad Enter and Return with modifiers) and the control characters a shell reads as Return.
+    public static func wouldRunLine(_ combo: KeyCombo) -> Bool {
         if combo.key == "return" || combo.key == "keypadenter" { return true }
         return combo.modifiers.contains(.control) && ["j", "m", "o"].contains(combo.key)
     }
@@ -699,4 +726,375 @@ public enum PasswordCheck {
         let words = Set(RiskGate.words(message))
         return words.contains("password") || words.contains("passcode") || words.contains("passwords")
     }
+}
+
+/// Two-pass, quote-blind, linear-time shell scanner backing `RiskGate.dangerousShellMatch(_:)`.
+/// Pass 1 runs the ten raw-text rules from 484f821 (linear pipe scanner instead of the quadratic
+/// `curl|wget ... | sh` regex). Pass 2 treats quotes, backticks, parens, braces and `$(` as spaces
+/// so quoting never hides a command.
+private enum ShellCommandScanner {
+    typealias Pattern = RiskGate.DangerousShellPattern
+    typealias Match = RiskGate.DangerousShellMatch
+
+    private static let legacyRegexes: [(NSRegularExpression, Pattern)] = [
+        (#"(^|[\s;&|(])sudo\s"#, .sudo),
+        (#"(^|[\s;&|(])rm\s+-[a-zA-Z]*[rf]"#, .rmRecursiveOrForce),
+        (#"(^|[\s;&|(])mkfs"#, .mkfs),
+        (#"diskutil\s+(erase|partition|zero)"#, .diskutilErase),
+        (#"(^|[\s;&|(])dd\s+if="#, .dd),
+        (#"chmod\s+-R\s"#, .chmodRecursive),
+        (#"chown\s+-R\s"#, .chownRecursive),
+        (#":\(\)\s*\{"#, .forkBomb),
+        (#"git\s+push\s+(-f|--force)"#, .gitPushForce),
+    ].compactMap { p, k in (try? NSRegularExpression(pattern: p)).map { ($0, k) } }
+
+    private struct State {
+        var patterns: Set<Pattern> = []
+        var firstPattern: Pattern?
+        var firstLine: String?
+        mutating func record(_ p: Pattern, line: @autoclosure () -> String) {
+            if firstPattern == nil { firstPattern = p; firstLine = line() }
+            patterns.insert(p)
+        }
+    }
+
+    static func scan(_ text: String) -> Match? {
+        let raw = Array(text.utf8)
+        guard !raw.isEmpty else { return nil }
+        var state = State()
+        let joined = joinContinuations(raw)
+        if let off = legacyPipeOffset(raw) {
+            state.record(.downloadPipedToShell, line: lineAt(off, in: raw))
+        } else if joined.count != raw.count, let off = legacyPipeOffset(joined) { // `curl … \` and `| sh` on the next line
+            state.record(.downloadPipedToShell, line: lineAt(off, in: joined))
+        }
+        let full = NSRange(text.startIndex..., in: text)
+        for (rx, kind) in legacyRegexes {
+            if let m = rx.firstMatch(in: text, range: full), let r = Range(m.range, in: text) {
+                let s = text[r].firstIndex { !$0.isWhitespace } ?? r.lowerBound
+                state.record(kind, line: rawLine(text, at: s))
+            }
+        }
+        scanLines(joined, state: &state)
+        // A backslash at the end of a comment joins nothing: what follows is a command of its own. A `#` in quotes is no
+        // comment, though, so all readings count.
+        if joined.count != raw.count {
+            scanLines(raw, state: &state)
+            let aware = joinContinuations(raw, exceptComments: true)
+            if aware.count != joined.count { scanLines(aware, state: &state) }
+        }
+        guard let first = state.firstPattern, let line = state.firstLine else { return nil }
+        return Match(command: line, pattern: first, patterns: state.patterns)
+    }
+
+    private static func scanLines(_ b: [UInt8], state: inout State) {
+        var i = 0
+        while i < b.count {
+            var e = i
+            while e < b.count && b[e] != 0x0A && b[e] != 0x0D { e += 1 }
+            if e > i { scanLine(b[i..<e], state: &state) }
+            i = (e < b.count && b[e] == 0x0D && e + 1 < b.count && b[e + 1] == 0x0A) ? e + 2 : e + 1
+        }
+    }
+
+    /// Linear superset of `(curl|wget)[^\n|]*\|\s*(sudo\s+)?(ba|z)?sh\b`; returns pipe offset on match. Like there, a lone
+    /// `\r` ends no line and every Unicode space counts as one.
+    private static func legacyPipeOffset(_ b: [UInt8]) -> Int? {
+        var sawDL = false, stage: UInt8 = 0, pipeOff = 0, i = 0
+        while i < b.count {
+            let c = b[i]
+            if c == 0x7C {
+                if sawDL { stage = 1; pipeOff = i }
+                i += i + 1 < b.count && b[i + 1] == 0x26 ? 2 : 1 // `|&` pipes the errors too
+                continue
+            }
+            if c == 0x0A { if stage == 0 { sawDL = false } else if stage == 2 { stage = 3 }; i += 1; continue }
+            let space = c == 0x0D || isWS(c) ? 1 : (c < 0xC2 ? 0 : unicodeSpace(b[...], i))
+            if space > 0 { if stage == 2 { stage = 3 }; i += space; continue }
+            if stage == 1 || stage == 3 {
+                if stage == 1 && hasWord(b, i, "sudo") { stage = 2; i += 4; continue }
+                if hasWord(b, i, "bash") || hasWord(b, i, "zsh") || hasWord(b, i, "sh") { return pipeOff }
+                stage = 0
+            }
+            if (c == 0x63 && hasPrefix(b, i, "curl")) || (c == 0x77 && hasPrefix(b, i, "wget")) { sawDL = true; i += 4; continue }
+            i += 1
+        }
+        return nil
+    }
+
+    /// Joins the lines around an odd `\` before `\r\n`/`\n`/`\r` as a shell does: without a space.
+    private static func joinContinuations(_ b: [UInt8], exceptComments: Bool = false) -> [UInt8] {
+        var bs = 0, found = false
+        for c in b {
+            if c == 0x5C { bs += 1 }
+            else if (c == 0x0A || c == 0x0D) && (bs & 1 == 1) { found = true; break }
+            else { bs = 0 }
+        }
+        guard found else { return b }
+        var out: [UInt8] = []; out.reserveCapacity(b.count)
+        bs = 0; var i = 0, inComment = false
+        while i < b.count {
+            let c = b[i]
+            if exceptComments {
+                if c == 0x23, out.last.map({ isQBWS($0) || $0 == 0x0A || $0 == 0x0D || $0 == 0x3B }) ?? true { inComment = true }
+                if (c == 0x0A || c == 0x0D), inComment { out.append(c); bs = 0; inComment = false; i += 1; continue }
+            }
+            if (c == 0x0A || c == 0x0D) && (bs & 1 == 1) {
+                out.removeLast()
+                i = (c == 0x0D && i + 1 < b.count && b[i + 1] == 0x0A) ? i + 2 : i + 1
+                bs = 0; continue
+            }
+            out.append(c); bs = c == 0x5C ? bs + 1 : 0; i += 1
+        }
+        return out
+    }
+
+    private static func scanLine(_ line: ArraySlice<UInt8>, state: inout State) {
+        let end = line.endIndex
+        var i = line.startIndex, word: [UInt8] = []; word.reserveCapacity(32)
+        var lineShell = false, lineProcSub = false, lineEvalC = false, lineCmdSub = false
+        // `lineCurl`: a download was named earlier on the line; whatever is written to a file after it may be that download.
+        var lineCurl = false, lineDL = false, lineShellC = false, lineHit = false, osa: UInt8 = 0
+        var segStart = true, segWrapped = false, segTee = false, pendingRedir = false, segRm = false, segRmEnd = false
+        var segFind = false, segFindExec = false, segXargs = false, segShell = false, segSudo = false
+        var segDL: UInt8 = 0, segExpectFile = false, segWgetOut = false
+        func lineText() -> String { String(decoding: line, as: UTF8.self).trimmingCharacters(in: .whitespaces) }
+        func hit(_ p: Pattern) { lineHit = true; state.record(p, line: lineText()) }
+
+        while i < end {
+            while i < end {
+                let b = line[i]
+                if isQBWS(b) {
+                    if b == 0x60 && lineEvalC { lineCmdSub = true }
+                    if b == 0x60 || b == 0x28 || b == 0x29 || b == 0x7B { segStart = true } // a command starts inside, or after `case x in x)`
+                    i += 1
+                } else if b == 0x24 && i + 1 < end && line[i + 1] == 0x28 { if lineEvalC { lineCmdSub = true }; segStart = true; i += 2 }
+                else if b >= 0xC2, case let space = unicodeSpace(line, i), space > 0 { i += space }
+                else { break }
+            }
+            guard i < end else { break }
+            let b = line[i]
+            if b == 0x3B || b == 0x7C || b == 0x26 {
+                if b == 0x26 && i + 1 < end && line[i + 1] == 0x3E { pendingRedir = true; i += 2; continue }
+                // `&` with no space on either side is as likely part of an address: the download it belongs to goes on.
+                let inAddress = b == 0x26 && i > line.startIndex && i + 1 < end && line[i + 1] != 0x26 && line[i - 1] != 0x26
+                    && !isQBWS(line[i - 1]) && !isQBWS(line[i + 1])
+                if segDL == 2 && !segWgetOut { lineDL = true }
+                segStart = true; segWrapped = false; segTee = false; pendingRedir = false; segRm = false; segRmEnd = false; segFind = false
+                segFindExec = false; segXargs = false; segShell = false; segSudo = false
+                if !inAddress { segDL = 0; segExpectFile = false; segWgetOut = false }
+                i += 1; continue
+            }
+            if b == 0x3E {
+                if i + 1 < end && line[i + 1] == 0x28 { // `>(command)`, also as the target of an earlier `>`
+                    if lineCurl { lineDL = true } // also `curl … | tee >(sh)`
+                    pendingRedir = false; segStart = true; i += 2; continue
+                }
+                i += (i + 1 < end && line[i + 1] == 0x3E) ? 2 : 1
+                if i < end && line[i] == 0x26 {
+                    i += 1; var fd = false
+                    while i < end && (isDigit(line[i]) || line[i] == 0x2D) { fd = true; i += 1 }
+                    if !fd { pendingRedir = true }
+                } else { pendingRedir = true }
+                continue
+            }
+            if b == 0x3C {
+                if i + 1 < end && line[i + 1] == 0x28 { if lineShell { lineProcSub = true }; segStart = true; pendingRedir = false; i += 2 } else { i += 1 }
+                continue
+            }
+            word.removeAll(keepingCapacity: true)
+            while i < end {
+                let c = line[i]
+                if c == 0x5C && i + 1 < end
+                    && (line[i + 1] == 0x5C || line[i + 1] == 0x3B || line[i + 1] == 0x26 || line[i + 1] == 0x7C) {
+                    // `\;` of `find -exec` ends no command; in `\\;` the backslash escapes only the other one.
+                    word.append(c); word.append(line[i + 1]); i += 2; continue
+                }
+                if isQBWS(c) || c == 0x3B || c == 0x7C || c == 0x26 || c == 0x3E || c == 0x3C
+                    || (c == 0x24 && i + 1 < end && line[i + 1] == 0x28)
+                    || (c >= 0xC2 && unicodeSpace(line, i) > 0) { break }
+                word.append(c); i += 1
+            }
+            guard !word.isEmpty else { continue }
+            let cmd = cmdSlice(word)
+            if pendingRedir {
+                pendingRedir = false
+                if segDL != 0 || lineCurl { if isDiscard(word[...]) { if segDL == 2 { segWgetOut = true } } else { lineDL = true } }
+                continue
+            }
+            if segExpectFile {
+                segExpectFile = false
+                if isDiscard(word[...]) { if segDL == 2 { segWgetOut = true } } else { lineDL = true }
+            }
+            // After `env`, `nice -n 5` or `X="a"` any later word may be the command: their options aren't parsed.
+            let startsCommand = segStart || segWrapped
+            if startsCommand {
+                segWrapped = segWrapped || goesBeforeCommand(word, cmd: cmd)
+                segStart = false
+                if lineDL && (isAny(cmd, ["sh", "bash", "zsh", "source", ".", "chmod"]) || isExecPath(word[...])) {
+                    hit(.downloadAndExecute)
+                }
+            }
+            if segSudo { segSudo = false; hit(.sudo) }
+            // `sudo` in quotes in the middle of a sentence, or in backticks, is a word. A shell runs it quoted all the same,
+            // so where a command starts it counts.
+            if eq(cmd, "sudo"), i < end {
+                let next = line[i]
+                segSudo = isWS(next) || next == 0x3E || next == 0x3C || (startsCommand && (next == 0x22 || next == 0x27))
+                    || (next == 0x26 && i + 1 < end && line[i + 1] == 0x3E) || unicodeSpace(line, i) > 0
+            }
+            if cmd.count >= 4 && hasPrefixSlice(cmd, "mkfs") { hit(.mkfs) }
+            if segRm && !segRmEnd {
+                if eq(word[...], "--") { segRmEnd = true }
+                else if isFlag(word, rmOnly: true) { hit(.rmRecursiveOrForce) }
+            }
+            if eq(cmd, "rm") { segRm = true }
+            if segFind {
+                if segFindExec { segFindExec = false; if eq(cmd, "rm") { hit(.findDeleteOrExecRm) } }
+                else if eq(word[...], "-delete") { hit(.findDeleteOrExecRm) }
+                else if isAny(word[...], ["-exec", "-execdir", "-ok", "-okdir"]) { segFindExec = true }
+            } else if eq(cmd, "find") { segFind = true }
+            if segTee, lineCurl, word[0] != 0x2D, !isDiscard(word[...]) { lineDL = true } else if eq(cmd, "tee") { segTee = true }
+            if segXargs && eq(cmd, "rm") { hit(.xargsRm) } else if eq(cmd, "xargs") { segXargs = true }
+            if isAny(cmd, ["bash", "zsh", "sh"]) { segShell = true; lineShell = true }
+            else if eq(cmd, "source") || eq(cmd, ".") { lineShell = true }
+            else if eq(cmd, "eval") { lineEvalC = true }
+            else if segShell && isFlag(word, rmOnly: false) { lineEvalC = true; lineShellC = true }
+            if eq(cmd, "curl") || eq(cmd, "wget") {
+                segDL = eq(cmd, "curl") ? 1 : 2
+                lineCurl = true
+                segExpectFile = false; segWgetOut = false
+                if lineProcSub { hit(.processSubstitutionDownload) }
+                if lineCmdSub { hit(.commandSubstitutionDownload) }
+            } else if segDL != 0 {
+                dlFlag(word, isCurl: segDL == 1, expect: &segExpectFile, dl: &lineDL, out: &segWgetOut)
+            }
+            if osa > 0 {
+                if eqLower(word, "do") { osa = 2 }
+                else if osa == 2 && eqLower(word, "shell") { osa = 3 }
+                else if osa == 3 && eqLower(word, "script") { hit(.osascriptShellScript); osa = 1 }
+                else { osa = 1 }
+            } else if eq(cmd, "osascript") { osa = 1 }
+        }
+        if lineShellC && lineHit { state.record(.shellWrapperCommand, line: lineText()) }
+    }
+
+    private static func dlFlag(_ w: [UInt8], isCurl: Bool, expect: inout Bool, dl: inout Bool, out: inout Bool) {
+        let lf: StaticString = isCurl ? "--output" : "--output-document"
+        let le: StaticString = isCurl ? "--output=" : "--output-document="
+        if eq(w[...], lf) { expect = true; return }
+        if hasPrefix(w, 0, le) {
+            if isDiscard(w[le.utf8CodeUnitCount...]) { if !isCurl { out = true } } else { dl = true }; return
+        }
+        if isCurl && eq(w[...], "--remote-name") { dl = true; return }
+        guard w.count >= 2 && w[0] == 0x2D && w[1] != 0x2D else { return }
+        let tgt: UInt8 = isCurl ? 0x6F : 0x4F
+        for k in 1..<w.count {
+            if isCurl && w[k] == 0x4F { dl = true }
+            if w[k] == tgt {
+                if k + 1 < w.count { if isDiscard(w[(k + 1)...]) { if !isCurl { out = true } } else { dl = true } }
+                else { expect = true }
+                return
+            }
+        }
+    }
+
+    /// Whether the word after `word` may still be the command: assignments, shell keywords and programs that run another.
+    private static func goesBeforeCommand(_ word: [UInt8], cmd: ArraySlice<UInt8>) -> Bool {
+        if isAny(cmd, ["then", "do", "else", "elif", "if", "while", "until", "!", "time", "env", "command", "exec", "nohup",
+                       "builtin", "nice", "xargs"]) { return true }
+        guard let equals = word.firstIndex(of: 0x3D), equals > 0, !isDigit(word[0]) else { return false }
+        return word[..<equals].allSatisfy(isWordChar)
+    }
+
+    private static func cmdSlice(_ w: [UInt8]) -> ArraySlice<UInt8> {
+        var s = w.startIndex
+        while s < w.endIndex && w[s] == 0x5C { s += 1 }
+        let t = w[s...]
+        guard !t.isEmpty else { return t }
+        if t.count == 1 && t[t.startIndex] == 0x2E { return t }
+        let lim = min(t.endIndex, t.startIndex + 32)
+        if lim - t.startIndex >= 4 {
+            for k in (t.startIndex + 1)..<(lim - 2) where t[k] == 0x3A && t[k + 1] == 0x2F && t[k + 2] == 0x2F { return w[0..<0] }
+        }
+        guard isExecPath(t), let sl = t.lastIndex(of: 0x2F), sl + 1 < t.endIndex else { return t }
+        return t[(sl + 1)...]
+    }
+
+    private static func isExecPath(_ w: ArraySlice<UInt8>) -> Bool {
+        guard let f = w.first else { return false }
+        return f == 0x2F || (w.count >= 2 && (f == 0x2E || f == 0x7E) && w[w.startIndex + 1] == 0x2F)
+    }
+    private static func isDiscard(_ w: ArraySlice<UInt8>) -> Bool { eq(w, "-") || eq(w, "/dev/null") }
+    private static func isFlag(_ t: [UInt8], rmOnly: Bool) -> Bool {
+        if rmOnly && (eq(t[...], "--recursive") || eq(t[...], "--force")) { return true }
+        guard t.count >= 2 && t.count <= 32 && t[0] == 0x2D && t[1] != 0x2D else { return false }
+        return t[1...].allSatisfy(isAlpha) && t[1...].contains { rmOnly ? ($0 == 0x72 || $0 == 0x52 || $0 == 0x66) : ($0 == 0x63) }
+    }
+    private static func rawLine(_ text: String, at i: String.Index) -> String {
+        let s = text[..<i].lastIndex(where: \.isNewline).map { text.index(after: $0) } ?? text.startIndex
+        let e = text[i...].firstIndex(where: \.isNewline) ?? text.endIndex
+        return String(text[s..<e]).trimmingCharacters(in: .whitespaces)
+    }
+    private static func lineAt(_ off: Int, in b: [UInt8]) -> String {
+        var s = min(off, b.count), e = s
+        while s > 0 && b[s - 1] != 0x0A && b[s - 1] != 0x0D { s -= 1 }
+        while e < b.count && b[e] != 0x0A && b[e] != 0x0D { e += 1 }
+        return String(decoding: b[s..<e], as: UTF8.self).trimmingCharacters(in: .whitespaces)
+    }
+    private static func hasPrefixSlice(_ b: ArraySlice<UInt8>, _ s: StaticString) -> Bool {
+        s.withUTF8Buffer { buf in
+            guard b.count >= buf.count else { return false }
+            var idx = b.startIndex
+            for k in 0..<buf.count { if b[idx] != buf[k] { return false }; idx += 1 }
+            return true
+        }
+    }
+    private static func hasPrefix(_ b: [UInt8], _ i: Int, _ s: StaticString) -> Bool {
+        s.withUTF8Buffer { buf in
+            guard i + buf.count <= b.count else { return false }
+            for k in 0..<buf.count where b[i + k] != buf[k] { return false }
+            return true
+        }
+    }
+    private static func hasWord(_ b: [UInt8], _ i: Int, _ s: StaticString) -> Bool {
+        guard hasPrefix(b, i, s) else { return false }
+        let a = i + s.utf8CodeUnitCount
+        return a >= b.count || !isWordChar(b[a])
+    }
+    private static func eq(_ b: ArraySlice<UInt8>, _ s: StaticString) -> Bool {
+        s.withUTF8Buffer { buf in
+            guard b.count == buf.count else { return false }
+            var idx = b.startIndex
+            for k in 0..<buf.count { if b[idx] != buf[k] { return false }; idx += 1 }
+            return true
+        }
+    }
+    private static func isAny(_ b: ArraySlice<UInt8>, _ list: [StaticString]) -> Bool { list.contains { eq(b, $0) } }
+    private static func eqLower(_ b: [UInt8], _ s: StaticString) -> Bool {
+        s.withUTF8Buffer { buf in
+            guard b.count == buf.count else { return false }
+            for k in 0..<buf.count where ((b[k] >= 0x41 && b[k] <= 0x5A) ? b[k] + 32 : b[k]) != buf[k] { return false }
+            return true
+        }
+    }
+    /// Length in bytes of the space other than ASCII at `i`, as `\s` of a regular expression sees them; 0 for anything else.
+    private static func unicodeSpace(_ b: ArraySlice<UInt8>, _ i: Int) -> Int {
+        switch b[i] {
+        case 0xC2: return i + 1 < b.endIndex && (b[i + 1] == 0xA0 || b[i + 1] == 0x85) ? 2 : 0
+        case 0xE1, 0xE2, 0xE3:
+            guard i + 2 < b.endIndex else { return 0 }
+            switch (b[i], b[i + 1], b[i + 2]) {
+            case (0xE1, 0x9A, 0x80), (0xE2, 0x80, 0x80...0x8A), (0xE2, 0x80, 0xA8), (0xE2, 0x80, 0xA9), (0xE2, 0x80, 0xAF),
+                 (0xE2, 0x81, 0x9F), (0xE3, 0x80, 0x80): return 3
+            default: return 0
+            }
+        default: return 0
+        }
+    }
+    private static func isWS(_ c: UInt8) -> Bool { c == 0x20 || c == 0x09 || c == 0x0B || c == 0x0C }
+    private static func isQBWS(_ c: UInt8) -> Bool { isWS(c) || c == 0x27 || c == 0x22 || c == 0x60 || c == 0x28 || c == 0x29 || c == 0x7B || c == 0x7D }
+    private static func isAlpha(_ c: UInt8) -> Bool { (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) }
+    private static func isDigit(_ c: UInt8) -> Bool { c >= 0x30 && c <= 0x39 }
+    private static func isWordChar(_ c: UInt8) -> Bool { isAlpha(c) || isDigit(c) || c == 0x5F }
 }
