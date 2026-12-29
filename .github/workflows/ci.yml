@@ -29,8 +29,10 @@ jobs:
             select: "--filter ^GlideUITests\\..*(Update|Settings|Onboarding|AIProvider|Orb|Snapshot|Overlay|Appearance|Localization|NewThread|ProductName) --skip ^GlideUITests\\.SkillLateWordsTests/"
           - part: skill-late-words
             select: "--filter ^GlideUITests\\.SkillLateWordsTests/"
+          - part: field-consent
+            select: "--filter ^GlideUITests\\.(ReturnFieldTests|OperationSectionConsentTests)/ --skip ^GlideUITests\\..*(Update|Settings|Onboarding|AIProvider|Orb|Snapshot|Overlay|Appearance|Localization|NewThread|ProductName)"
           - part: rest
-            select: "--filter ^GlideUITests --skip ^GlideUITests\\.SkillLateWordsTests/|^GlideUITests\\..*(Update|Settings|Onboarding|AIProvider|Orb|Snapshot|Overlay|Appearance|Localization|NewThread|ProductName)"
+            select: "--filter ^GlideUITests --skip ^GlideUITests\\.SkillLateWordsTests/|^GlideUITests\\.(ReturnFieldTests|OperationSectionConsentTests)/|^GlideUITests\\..*(Update|Settings|Onboarding|AIProvider|Orb|Snapshot|Overlay|Appearance|Localization|NewThread|ProductName)"
     steps:
       - name: Check out
         uses: actions/checkout@v4

@@ -315,7 +315,7 @@ final class SkillBarAndVoiceFlowTests: XCTestCase {
         XCTAssertTrue(panel.moveSkillSlashSelection(by: 1)) // -> foo-bar (index 1)
         XCTAssertEqual(panel.model.skillSlash.selectedItem?.name, "foo-bar")
         panel.model.onReturn()
-        for _ in 0..<30 where library.review?.model == nil { await Task.yield() }
+        try await eventually { self.library.review?.model != nil }
         XCTAssertEqual(library.review?.model?.skill.document.name, "foo-bar",
                        "Enter after arrow selection must open the actually selected row even when another item is an exact match")
         XCTAssertTrue(sessions.isEmpty)
@@ -505,7 +505,7 @@ final class SkillBarAndVoiceFlowTests: XCTestCase {
         nowUptime = 502.0
         currentEvent = clickEvent(at: nowUptime)
         panel.model.onSkillStartAnswer(card.id, true)
-        for _ in 0..<40 where review.run?.ending == nil { await Task.yield() }
+        try await eventually { review.run?.ending != nil }
         XCTAssertEqual(review.run?.ending, .lastStep)
         XCTAssertEqual(sessions.count, 1)
         XCTAssertEqual(window.base.presses, [window.base.moreName, window.base.basicName])
@@ -647,7 +647,7 @@ final class SkillBarAndVoiceFlowTests: XCTestCase {
         nowUptime = 502.0
         currentEvent = clickEvent(at: nowUptime)
         panel.model.onSkillStartAnswer(try XCTUnwrap(panel.model.skillStartCard?.id), true)
-        for _ in 0..<40 where sessions.first?.sent.count != 2 { await Task.yield() }
+        try await eventually { self.sessions.first?.sent.count == 2 }
         XCTAssertTrue(review.isRunning)
 
         // 1. Typing `/other-skill` and pressing Enter while running goes through gate -> pauses skill, keeps note private.
@@ -735,7 +735,7 @@ final class SkillBarAndVoiceFlowTests: XCTestCase {
         nowUptime = 502.0
         currentEvent = clickEvent(at: nowUptime)
         panel.model.onSkillStartAnswer(try XCTUnwrap(panel.model.skillStartCard?.id), true)
-        for _ in 0..<40 where review.interruption == nil { await Task.yield() }
+        try await eventually { review.interruption != nil }
 
         XCTAssertEqual(review.interruption?.cause, .takeover, "Takeover between bar consent and start() must pause cleanly")
         XCTAssertNil(review.note, "Bar consent approval must clear prior note")
@@ -747,7 +747,7 @@ final class SkillBarAndVoiceFlowTests: XCTestCase {
         let resumeTask = review.continueUnchanged()
         XCTAssertNotNil(resumeTask, "self.approved must be set by bar consent so continueUnchanged() can start")
         await resumeTask?.value
-        for _ in 0..<40 where review.run?.ending == nil { await Task.yield() }
+        try await eventually { review.run?.ending != nil }
         XCTAssertEqual(review.run?.ending, .lastStep)
         XCTAssertEqual(sessions.count, 1)
     }
@@ -767,33 +767,33 @@ final class SkillBarAndVoiceFlowTests: XCTestCase {
         XCTAssertTrue(panel.hasPendingConfirmation)
         XCTAssertEqual(timeoutContinuations.count, 1)
         timeoutContinuations.removeFirst().resume()
-        for _ in 0..<40 where panel.hasPendingSkillStartConsent || review.question != nil { await Task.yield() }
+        try await eventually { !self.panel.hasPendingSkillStartConsent && review.question == nil }
         XCTAssertEqual(review.startNotice, .expired)
         XCTAssertTrue(sessions.isEmpty)
 
         // 2. Stop in status menu is enabled while waiting on the start card, and stops it immediately.
         let stopMenuItem = NSMenuItem(title: L10n.tr("menu.stop_task"), action: nil, keyEquivalent: "")
         review.askToStart()
-        for _ in 0..<30 where !panel.hasPendingSkillStartConsent { await Task.yield() }
+        try await eventually { self.panel.hasPendingSkillStartConsent }
         stopMenuItem.isEnabled = launcher.hasStoppableWork
         XCTAssertEqual(stopMenuItem.isEnabled, true, "Menu bar Stop Task must be enabled while skill start card waits")
 
         // Voice "stop" takes priority and stops immediately.
         let stopHandled = await launcher.handleRawInput("stop", source: .voice)
         XCTAssertTrue(stopHandled)
-        for _ in 0..<30 where panel.hasPendingSkillStartConsent || review.question != nil { await Task.yield() }
+        try await eventually { !self.panel.hasPendingSkillStartConsent && review.question == nil }
         XCTAssertEqual(stoppedCount, 1)
         XCTAssertFalse(panel.hasPendingSkillStartConsent)
 
         // 3. Hiding the bar during an active skill run does NOT interrupt the skill.
         window.holdWhen = { [weak review] in review?.run != nil }
         review.askToStart()
-        for _ in 0..<30 where !panel.hasPendingSkillStartConsent { await Task.yield() }
+        try await eventually { self.panel.hasPendingSkillStartConsent }
         nowUptime = 510.0
         currentEvent = clickEvent(at: nowUptime)
         let cardID = try XCTUnwrap(panel.model.skillStartCard?.id)
         panel.model.onSkillStartAnswer(cardID, true)
-        for _ in 0..<60 where window.pending == nil { await Task.yield() }
+        try await eventually { self.window.pending != nil }
         XCTAssertTrue(review.isRunning)
         stopMenuItem.isEnabled = launcher.hasStoppableWork
         XCTAssertEqual(stopMenuItem.isEnabled, true, "Menu bar Stop Task must remain enabled while skill runs")
@@ -801,7 +801,7 @@ final class SkillBarAndVoiceFlowTests: XCTestCase {
         XCTAssertTrue(review.isRunning, "Hiding the command bar must NOT interrupt a running skill")
         window.pending?.resume()
         window.pending = nil
-        for _ in 0..<60 where review.run?.ending == nil { await Task.yield() }
+        try await eventually { review.run?.ending != nil }
         XCTAssertEqual(review.run?.ending, .lastStep)
     }
 
@@ -1000,7 +1000,7 @@ final class SkillBarAndVoiceFlowTests: XCTestCase {
 
         let handled = launcher.interceptExplicitCommand("Uruchom skill youtube studio: SEKRET-VOICE-ARG", source: .voice)
         XCTAssertTrue(handled)
-        for _ in 0..<40 where library.review?.model == nil { await Task.yield() }
+        try await eventually { self.library.review?.model != nil }
         let review = try XCTUnwrap(library.review?.model)
         XCTAssertEqual(review.skill.revision.revision, approved.revision.revision)
         XCTAssertEqual(review.request.goal, "SEKRET-VOICE-ARG")
