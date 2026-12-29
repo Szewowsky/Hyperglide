@@ -134,7 +134,7 @@ final class MCPTaskToolsTests: MCPTestCase {
             XCTAssertEqual(names(client).suffix(4), Self.tasks, version)
             XCTAssertEqual(code(client, "task_start"), "access_off", version)
         }
-        let others: [(String, () throws -> MCPTestClient)] = [
+        var others: [(String, () throws -> MCPTestClient)] = [
             ("Codex", { try self.client(made, name: "codex-mcp-client") }),
             ("Gemini", { try self.client(made, name: "gemini-cli-mcp-client") }),
             ("Gemini in T3", { try self.client(made, name: "antigravity-client", version: "v1.0.0", capabilities: .object([:])) }),
@@ -149,8 +149,10 @@ final class MCPTaskToolsTests: MCPTestCase {
             ("no conversation", { try self.client(made, thread: nil) }),
             ("an empty conversation", { try self.client(made, thread: "") }),
             ("a conversation too long to be one", { try self.client(made, thread: String(repeating: "w", count: 1000)) }),
-        ] + ["2.1.357", "2.1.99", "2.0.999", "1.9.999", "2.1", "2", "", "2.1.x", "2.1.358-beta.1", "+2.1.358", "2..358", nil].map { version in
-            ("version \(version ?? "none")", { try self.client(made, version: version) })
+        ]
+        let badVersions: [String?] = ["2.1.357", "2.1.99", "2.0.999", "1.9.999", "2.1", "2", "", "2.1.x", "2.1.358-beta.1", "+2.1.358", "2..358", nil]
+        for version in badVersions {
+            others.append(("version \(version ?? "none")", { try self.client(made, version: version) }))
         }
         for (name, make) in others {
             let client = try make()

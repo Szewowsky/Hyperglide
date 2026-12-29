@@ -238,7 +238,7 @@ final class NoScreenshotsTests: XCTestCase {
         for (name, before, change) in changes {
             try await fresh(before)
             backend.holds = "once"
-            let taking = Task { await picture() }
+            let taking = Task { await self.picture() }
             for _ in 0..<500 where !backend.isHolding { try await Task.sleep(for: .milliseconds(2)) }
             change(settings)
             backend.release()
