@@ -217,16 +217,17 @@ struct AppearancePress: ButtonStyle {
     }
 }
 
-/// A few short options in a row; the selection slides to the one clicked.
+/// A few short options in a row; the selection slides to the one clicked. With nil none of them is chosen yet.
 struct AppearanceSegments<Value: Hashable>: View {
     let label: String
     let options: [Value]
-    let selection: Value
+    let selection: Value?
     let title: (Value) -> String
     let onSelect: (Value) -> Void
 
     @State private var hovered: Value?
     @Namespace private var pill
+    @Environment(\.isEnabled) private var isEnabled
 
     var body: some View {
         HStack(spacing: 0) {
@@ -262,8 +263,32 @@ struct AppearanceSegments<Value: Hashable>: View {
         }
         .padding(3)
         .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(.white.opacity(0.06)))
+        .opacity(isEnabled ? 1 : 0.5)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(label)
+    }
+}
+
+/// A choice in a form: its name, then the segments at the end, or below it where they don't fit.
+struct AppearanceChoice<Value: Hashable>: View {
+    let title: String
+    /// Said instead of the title where several choices share it.
+    var label: String?
+    let options: [Value]
+    let selection: Value?
+    let name: (Value) -> String
+    let onSelect: (Value) -> Void
+
+    var body: some View {
+        let words = Text(title).font(.system(size: 13)).foregroundStyle(SettingsTheme.ink).fixedSize().accessibilityHidden(true)
+        let segments = AppearanceSegments(label: label ?? title, options: options, selection: selection, title: name) { value in
+            if value != selection { withAnimation(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? nil : AppearanceMotion.choice) { onSelect(value) } }
+        }
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) { words; Spacer(minLength: 8); segments }
+            VStack(alignment: .leading, spacing: 8) { words; segments }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

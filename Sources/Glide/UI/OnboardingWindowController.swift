@@ -430,6 +430,7 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
             if shouldMarkRelaunchAttempt {
                 settings.setOnboardingScreenRelaunchAttempted(false)
             }
+            guard error as? PermissionRelaunchError != .keptByUser else { return }
             permissionSteps.screenRelaunchError = (error as? LocalizedError)?.errorDescription ?? L10n.tr("permission.relaunch.failed")
         }
     }

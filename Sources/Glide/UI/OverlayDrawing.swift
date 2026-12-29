@@ -74,10 +74,10 @@ enum OverlayDrawing {
     // MARK: - Planning
 
     /// Lays out an annotation, or returns nil when it has nothing to anchor to. It keeps to `area`: the visible frame of
-    /// the target's screen, unless given.
+    /// the target's screen, unless given. `fullReach`: an arrow as long as on a screen, however small the area.
     static func plan(for annotation: ResolvedAnnotation, presentationMode: Bool = false, avoiding occupied: [CGRect] = [],
                      step: Int? = nil, look: AppearanceStyle = AppearanceStore.current,
-                     in area: CGRect? = nil) -> OverlayAnnotationPlan? {
+                     in area: CGRect? = nil, fullReach: Bool = false) -> OverlayAnnotationPlan? {
         let style = DrawingStyle(look, presentationMode: presentationMode)
         let width = style.strokeWidth
         let label = annotation.label?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -120,7 +120,7 @@ enum OverlayDrawing {
         case .arrow:
             guard let rect = anchor else { return nil }
             elements = arrowElements(pointingAt: rect, label: caption, size: captionSize ?? .zero, style: style,
-                                     in: screen(near: rect.center), avoiding: occupied)
+                                     in: screen(near: rect.center), avoiding: occupied, fullReach: fullReach)
 
         case .note:
             let body = text ?? ""
@@ -198,7 +198,7 @@ enum OverlayDrawing {
     /// An arrow that leaves its caption level and meets the target's edge head-on. Of all sides the calmest one with room
     /// wins: on screen, clear of the other marks, below and to the left first.
     private static func arrowElements(pointingAt rect: CGRect, label: String?, size: CGSize, style: DrawingStyle,
-                                      in screen: CGRect, avoiding occupied: [CGRect]) -> [OverlayAnnotationPlan.Element] {
+                                      in screen: CGRect, avoiding occupied: [CGRect], fullReach: Bool) -> [OverlayAnnotationPlan.Element] {
         struct Candidate {
             var line: [CGPoint]
             var normal: CGVector
@@ -208,7 +208,7 @@ enum OverlayDrawing {
         let usable = screen.insetBy(dx: margin(in: screen), dy: margin(in: screen))
         let side = min(usable.width, usable.height)
         // A small sample gets a small arrow, along its longer side if the shorter leaves only a stub.
-        func reach(_ room: CGFloat) -> CGFloat { min(74, max(min(38, room * 0.45), side * 0.2)) }
+        func reach(_ room: CGFloat) -> CGFloat { fullReach ? 74 : min(74, max(min(38, room * 0.45), side * 0.2)) }
         func outside(_ frame: CGRect) -> CGFloat {
             max(0, usable.minX - frame.minX) + max(0, frame.maxX - usable.maxX)
                 + max(0, usable.minY - frame.minY) + max(0, frame.maxY - usable.maxY)
@@ -484,17 +484,25 @@ enum OverlayDrawing {
             let shape = CAShapeLayer()
             var move = CGAffineTransform(translationX: -area.minX, y: -area.minY)
             shape.path = path.copy(using: &move)
+            let size = area.size
             if line == .sketch {
-                let size = area.size, edge = [CGPoint(x: 0, y: 1.5), CGPoint(x: size.width, y: 0), CGPoint(x: size.width - 2, y: size.height - 1),
-                                              CGPoint(x: 1.5, y: size.height), CGPoint(x: 0, y: 1.5)]
-                shape.path = OverlayShapes.path([OverlayShapes.wobbled(OverlayShapes.resampled(edge), by: 1.2)])
+                let edge = [CGPoint(x: -1, y: 2), CGPoint(x: size.width + 2, y: -1), CGPoint(x: size.width - 2, y: size.height - 1),
+                            CGPoint(x: 2, y: size.height + 1), CGPoint(x: -1, y: 2)]
+                shape.path = OverlayShapes.path([OverlayShapes.wobbled(OverlayShapes.resampled(edge), by: 1.8)])
+            } else if line == .pen {
+                // The slanted ends of a broad nib.
+                let lean = min(7, size.height * 0.35, size.width / 4), nib = CGMutablePath()
+                nib.addLines(between: [CGPoint(x: lean, y: 0), CGPoint(x: size.width + lean / 2, y: 0),
+                                       CGPoint(x: size.width - lean, y: size.height), CGPoint(x: -lean / 2, y: size.height)])
+                nib.closeSubpath()
+                shape.path = nib
             }
             shape.fillColor = ink.marker.cgColor
             if line == .glow {
                 shape.shadowColor = ink.glow.cgColor
                 // Scale by the fill's alpha: shadowPath bypasses Core Animation's alpha-weighted mask shadow.
-                shape.shadowOpacity = 0.4 * Float(ink.marker.alphaComponent)
-                shape.shadowRadius = 5
+                shape.shadowOpacity = Float(ink.marker.alphaComponent)
+                shape.shadowRadius = 7
                 shape.shadowOffset = .zero
                 shape.shadowPath = shape.path
             }

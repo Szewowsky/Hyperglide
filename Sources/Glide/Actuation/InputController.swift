@@ -56,14 +56,18 @@ final class InputController {
     var textProbeForTesting: (@MainActor () async -> ActuationAX.TextProbe?)?
     /// The task that gives the user's clipboard back after the last paste.
     var pasteRestoreForTesting: Task<Void, Never>? { pendingPasteboardRestore?.task }
+    /// The clipboard is changed for a paste, or about to be, until the user's own is back or nothing is left to give back.
+    var owesClipboard: Bool { pendingPasteboardRestore != nil }
     /// Stands in for the wait until the pasted text shows up.
     var pasteLandingForTesting: (@MainActor () async -> Void)?
 
     private struct PendingPasteboardRestore {
+        let id: UUID
         /// The user's clipboard from before the first of possibly several consecutive pastes.
         var items: [NSPasteboardItem]
         var changeCount: Int
-        var task: Task<Void, Never>
+        /// Gives it back once the paste has landed. Nil while the paste is still being prepared.
+        var task: Task<Void, Never>?
     }
 
     private enum TypingSegment {
@@ -114,7 +118,8 @@ final class InputController {
 
     /// Presses the left button at `start`, drags to `end` in steps, and releases at the point `release` gives, asked
     /// right before that. The button is released even if the task is cancelled mid-drag.
-    func drag(from start: CGPoint, to end: CGPoint, duration: TimeInterval, release: @MainActor () async -> CGPoint) async {
+    func drag(from start: CGPoint, to end: CGPoint, duration: TimeInterval,
+              goOn: @MainActor (CGPoint) async -> Bool = { _ in true }, release: @MainActor () async -> CGPoint) async {
         guard !Task.isCancelled else { return }
         postMouse(.mouseMoved, at: start, button: .left)
         postMouse(.leftMouseDown, at: start, button: .left, clickState: 1)
@@ -125,7 +130,7 @@ final class InputController {
         // and drop targets a moment to react before releasing. Pauses end early on cancellation.
         await pause(.milliseconds(50))
         if !Task.isCancelled {
-            await glide(from: start, to: end, duration: max(duration, 0.15), type: .leftMouseDragged, button: .left)
+            await glide(from: start, to: end, duration: max(duration, 0.15), type: .leftMouseDragged, button: .left, goOn: goOn)
         }
         if !Task.isCancelled {
             await pause(.milliseconds(50))
@@ -143,7 +148,7 @@ final class InputController {
 
     /// Scrolls by lines. `dy > 0` scrolls down (content moves up), `dx > 0` scrolls right.
     /// Moves the pointer to `point` first when given; large amounts go in chunks of ≤ 3 lines.
-    func scroll(at point: CGPoint?, dx: Int, dy: Int) async {
+    func scroll(at point: CGPoint?, dx: Int, dy: Int, goOn: @MainActor () async -> Bool = { true }) async {
         guard !Task.isCancelled else { return }
         var remainingX = min(max(dx, -1_000), 1_000)
         var remainingY = min(max(dy, -1_000), 1_000)
@@ -162,6 +167,7 @@ final class InputController {
             if !isFirst {
                 guard await pause(Self.scrollChunkGap) else { return }
             }
+            guard await goOn(), !Task.isCancelled else { return }
             isFirst = false
             let stepX = min(max(remainingX, -Self.scrollChunkLines), Self.scrollChunkLines)
             let stepY = min(max(remainingY, -Self.scrollChunkLines), Self.scrollChunkLines)
@@ -177,19 +183,19 @@ final class InputController {
     // MARK: - Keyboard
 
     /// Types text into the focused element. `\n` presses Return and `\t` presses Tab; other
-    /// text goes in Unicode chunks of ≤ 16 UTF-16 units. Text over 400 characters is pasted.
+    /// text goes in Unicode chunks of ≤ 16 UTF-16 units. Text over 400 characters is pasted when `mayPaste`.
     /// `validate` runs right before each chunk and before ⌘V, and stops the rest by throwing: an app can
     /// move the focus, or turn the field into a password field, in the middle of the text. `validateKey` does the
     /// same for a Return or Tab, and `validatePaste` instead of `validate` right before ⌘V. `entered` runs after each chunk or paste that was sent. A cancelled call throws,
     /// however far it got.
-    func type(_ text: String, validate: @MainActor () async throws -> Void,
+    func type(_ text: String, mayPaste: Bool = true, validate: @MainActor (_ piece: String) async throws -> Void,
               validatePaste: (@MainActor () async throws -> Void)? = nil,
               validateKey: @MainActor () async throws -> Void = {},
               entered: @MainActor () -> Void = {}) async throws {
         try Task.checkCancellation()
         guard !text.isEmpty else { return }
-        if willPaste(text) {
-            try await paste(text, validate: validate, validatePaste: validatePaste)
+        if mayPaste, willPaste(text) {
+            try await paste(text, validate: { try await validate(text) }, validatePaste: validatePaste)
             entered()
             return
         }
@@ -202,7 +208,7 @@ final class InputController {
             }
             switch segment {
             case .unicode(let units):
-                try await validate()
+                try await validate(String(utf16CodeUnits: units, count: units.count))
                 try Task.checkCancellation()
                 postUnicode(units)
                 entered()
@@ -266,7 +272,8 @@ final class InputController {
     /// Moves along an ease-out cubic. Progress is time-based, so sleep jitter never stretches the
     /// glide; the final event lands exactly on `end` unless cancelled.
     private func glide(from start: CGPoint, to end: CGPoint, duration: TimeInterval,
-                       type: CGEventType, button: CGMouseButton) async {
+                       type: CGEventType, button: CGMouseButton,
+                       goOn: @MainActor (CGPoint) async -> Bool = { _ in true }) async {
         let clock = ContinuousClock()
         let begin = clock.now
         let total = Duration.seconds(duration)
@@ -274,6 +281,7 @@ final class InputController {
             let progress = min(1, (clock.now - begin) / total)
             let eased = CGFloat(1 - pow(1 - progress, 3))
             let point = CGPoint(x: start.x + (end.x - start.x) * eased, y: start.y + (end.y - start.y) * eased)
+            guard await goOn(point), !Task.isCancelled else { return }
             postMouse(type, at: point, button: button)
             if progress >= 1 { return }
             guard await pause(Self.glideFrame) else { return }
@@ -403,7 +411,7 @@ final class InputController {
         let pasteboard = pasteboardForTesting ?? .general
         let version = pasteboard.changeCount
         let original: [NSPasteboardItem]
-        if let pending = pendingPasteboardRestore, pending.changeCount == version {
+        if let pending = pendingPasteboardRestore, pending.task != nil, pending.changeCount == version {
             original = pending.items
         } else {
             guard T3DraftClipboard.canReplace(pasteboard) else { throw NoteError.restricted }
@@ -415,11 +423,17 @@ final class InputController {
         item.setData(Data(), forType: Self.transientPasteboardType)
         try await validate()
         guard pasteboard.changeCount == version else { throw NoteError.copy }
-        pendingPasteboardRestore?.task.cancel()
-        pendingPasteboardRestore = nil
+        pendingPasteboardRestore?.task?.cancel()
+        // From here on every way out gives the clipboard back first, and only then lets go of it.
+        let id = UUID()
+        pendingPasteboardRestore = PendingPasteboardRestore(id: id, items: original, changeCount: version)
+        func giveBack(ifChangeCount expected: Int) {
+            T3DraftClipboard.restore(original, to: pasteboard, ifChangeCount: expected)
+            if pendingPasteboardRestore?.id == id { pendingPasteboardRestore = nil } // not that of a later paste
+        }
         pasteboard.clearContents()
         guard pasteboard.writeObjects([item]) else {
-            T3DraftClipboard.restore(original, to: pasteboard, ifChangeCount: pasteboard.changeCount)
+            giveBack(ifChangeCount: pasteboard.changeCount)
             throw NoteError.copy
         }
         let changeCount = pasteboard.changeCount
@@ -430,7 +444,7 @@ final class InputController {
             try Task.checkCancellation()
             guard pasteboard.changeCount == changeCount else { throw NoteError.copy }
         } catch {
-            T3DraftClipboard.restore(original, to: pasteboard, ifChangeCount: changeCount)
+            giveBack(ifChangeCount: changeCount)
             throw error
         }
         pressOnce(KeyCombo(modifiers: [.command], key: "v"))
@@ -438,7 +452,7 @@ final class InputController {
         // Not tied to the caller's task: the clipboard is restored even if the action is cancelled.
         let insertedCount = text.utf16.count
         let landing = pasteLandingForTesting
-        let task = Task { [weak self] in
+        let task = Task {
             if let landing {
                 await landing()
             } else if let probe {
@@ -449,10 +463,9 @@ final class InputController {
                 try? await Task.sleep(for: .seconds(Self.pasteLandTimeout))
             }
             guard !Task.isCancelled else { return }
-            T3DraftClipboard.restore(original, to: pasteboard, ifChangeCount: changeCount)
-            self?.pendingPasteboardRestore = nil
+            giveBack(ifChangeCount: changeCount)
         }
-        pendingPasteboardRestore = PendingPasteboardRestore(items: original, changeCount: changeCount, task: task)
+        pendingPasteboardRestore = PendingPasteboardRestore(id: id, items: original, changeCount: changeCount, task: task)
     }
 
     // MARK: - Private: posting
@@ -461,7 +474,7 @@ final class InputController {
         event.setIntegerValueField(.eventSourceUserData, value: SyntheticInput.eventTag)
         if let postForTesting { return postForTesting(event) }
         event.post(tap: .cghidEventTap)
-        SyntheticInput.lastPostUptime = ProcessInfo.processInfo.systemUptime
+        SyntheticInput.lastPostUptime[event.type] = ProcessInfo.processInfo.systemUptime
     }
 
     /// Sleeps for `duration`; returns false (immediately) if the task is cancelled.
@@ -469,7 +482,7 @@ final class InputController {
     private func pause(_ duration: Duration) async -> Bool {
         do {
             try await Task.sleep(for: duration, tolerance: Self.sleepTolerance)
-            return true
+            return !Task.isCancelled
         } catch {
             return false
         }

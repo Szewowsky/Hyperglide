@@ -232,12 +232,12 @@ public enum ObservationFormatter {
     /// and a `<` that could open a tag becomes `‹`, so on-screen text can never look like the end of
     /// the `<screen>` block or a `<user>` message. Truncated to `max` characters.
     static func clean(_ s: String, max: Int) -> String {
-        var scalars = String.UnicodeScalarView()
+        var scalars: [Unicode.Scalar] = []
         var pendingSpace = false
-        var iterator = s.unicodeScalars.makeIterator()
-        var next = iterator.next()
-        while let scalar = next {
-            next = iterator.next()
+        // The last `<`, as long as nothing the model sees has followed it. What counts is what comes after it in the result:
+        // "<\u{200B}/screen>" loses its invisible character here and would come out as a tag.
+        var openBracket: Int?
+        for scalar in s.unicodeScalars {
             switch scalar.properties.generalCategory {
             case .control, .lineSeparator, .paragraphSeparator, .spaceSeparator:
                 pendingSpace = !scalars.isEmpty // Leading and trailing spaces are dropped.
@@ -252,16 +252,27 @@ public enum ObservationFormatter {
             if pendingSpace {
                 scalars.append(" ")
                 pendingSpace = false
+                openBracket = nil
             }
-            switch scalar {
-            case "\"": scalars.append("'")
-            case "<" where next.map(startsTag) ?? false: scalars.append("‹")
-            default: scalars.append(scalar)
+            if let bracket = openBracket, !isMark(scalar) {
+                if startsTag(scalar) { scalars[bracket] = "‹" }
+                openBracket = nil
             }
+            if scalar == "<" { openBracket = scalars.count }
+            scalars.append(scalar == "\"" ? "'" : scalar)
         }
-        var t = String(scalars)
+        var view = String.UnicodeScalarView()
+        view.append(contentsOf: scalars)
+        var t = String(view)
         if t.count > max { t = String(t.prefix(max - 1)) + "…" }
         return t
+    }
+
+    /// Shows nothing of its own: a variation selector, a combining mark. It stays in the text, but a tag begins after it all the same.
+    private static func isMark(_ scalar: Unicode.Scalar) -> Bool {
+        let properties = scalar.properties
+        return properties.isDefaultIgnorableCodePoint || properties.generalCategory == .nonspacingMark
+            || properties.generalCategory == .enclosingMark
     }
 
     /// `<` followed by this could read as a tag (`<screen>`, `</user>`, `<!--`, `<?xml`).

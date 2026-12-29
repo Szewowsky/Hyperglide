@@ -67,13 +67,19 @@ enum CodexTransport {
     /// newest user message with its screenshot. Screenshots of earlier turns are never sent again.
     static func input(for plan: HTTPModelRequestPlan) -> [CodexInput] {
         var messages = plan.messages
+        // Codex sees a single user message. Move just the active rules ahead of both the example and the transcript.
+        var preamble = ""
+        if let start = HTTPModelHistory.agentTaskTurn(in: messages).indices.first,
+           case let .text(first)? = messages[start].blocks.first, let separator = first.range(of: "\n\n") {
+            preamble = String(first[..<separator.upperBound])
+            messages[start].blocks[0] = .text(String(first[separator.upperBound...]))
+        }
         let latest: HTTPChatMessage
         if let last = messages.last, last.role == .user {
             latest = messages.removeLast()
         } else {
             latest = .user([.text("Continue.")])
         }
-        var preamble = ""
         let config = plan.config
         if !config.exampleUser.isEmpty, !config.exampleReply.isEmpty {
             preamble += "<example_exchange>\n[User]\n\(config.exampleUser)\n[Assistant]\n\(config.exampleReply)\n</example_exchange>\n\n"
@@ -91,7 +97,7 @@ enum CodexTransport {
             }
             preamble += "</conversation_so_far>\n\nThe newest user message follows; reply to it.\n\n"
         }
-        var input: [CodexInput] = []
+        var images: [CodexInput] = []
         var text = preamble
         for block in latest.blocks {
             switch block {
@@ -99,13 +105,13 @@ enum CodexTransport {
                 text += (text.isEmpty || text.hasSuffix("\n") ? "" : "\n\n") + part
             case let .jpeg(data):
                 if plan.sendsImages {
-                    input.append(.jpeg(data))
+                    images.append(.jpeg(data))
                 } else {
                     text += (text.isEmpty || text.hasSuffix("\n") ? "" : "\n\n") + HTTPModelHistory.imageUnsupportedNote
                 }
             }
         }
-        return [.text(text)] + input
+        return TurnMessage.orderedParts(for: text, texts: [.text(text)], images: images, backend: .codex)
     }
 
     // MARK: Session

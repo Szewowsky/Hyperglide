@@ -353,6 +353,7 @@ final class AstraClipPolicyTests: XCTestCase {
             startCapture: { starts += 1 },
             finishCapture: { (frames: [Data([0xFF, 0xD8, 0xFF])], audioWAV: Data("RIFF".utf8)) },
             cancelCapture: {},
+            rules: nil,
             bindAnalysis: AstraClipPolicy.bindAnalysis(settings: settings, account: { tracker.snapshot }) { _, _, _, _ in
                 await MainActor.run { sent += 1 }
                 return "opis"

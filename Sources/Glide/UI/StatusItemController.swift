@@ -9,6 +9,11 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     private let settings: AppSettings
     private let statusItem: NSStatusItem
+    /// Remote access with its time and the way to end it. In the menu only while it is on.
+    private let accessItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let accessOffItem: StatusMenuItem
+    private let accessSeparator = NSMenuItem.separator()
+    private var access: RemoteAccess.Status?
     /// Where the update is; hidden without one.
     private let updateItem: StatusMenuItem
     private let updateSeparator = NSMenuItem.separator()
@@ -17,6 +22,8 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     private let settingsSaveItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let settingsSaveAdviceItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let settingsSaveSeparator = NSMenuItem.separator()
+    /// Gives the keyboard to the card with an agent's code. Only while that card waits.
+    private let pairingItem: StatusMenuItem
     private let saveStatus: SettingsSaveStatus
     private let openItem: StatusMenuItem
     private let notesItem: StatusMenuItem
@@ -64,6 +71,8 @@ final class StatusItemController: NSObject, NSMenuDelegate {
          loginItem: LoginItemController? = nil,
          onLoginItemNeedsAttention: @escaping () -> Void = {},
          onShowUpdate: @escaping () -> Void = {},
+         onShowPairing: @escaping () -> Void = {},
+         onTurnOffAccess: @escaping () -> Void = {},
          saveStatus: SettingsSaveStatus? = nil,
          standby: StandbyUIState? = nil) {
         let activeLoginItem = loginItem ?? LoginItemController(service: InertLoginItemService())
@@ -73,8 +82,14 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         self.saveStatus = saveStatus ?? .clean
         self.standby = activeStandby
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        accessItem.isEnabled = false
+        accessItem.image = NSImage(systemSymbolName: RemoteAccessSign.symbol, accessibilityDescription: nil)
+        accessOffItem = StatusMenuItem(title: "", handler: onTurnOffAccess)
         updateItem = StatusMenuItem(title: "", handler: onShowUpdate)
         updateItem.image = NSImage(systemSymbolName: "arrow.down.circle", accessibilityDescription: nil)
+        pairingItem = StatusMenuItem(title: L10n.tr("menu.pairing"), handler: onShowPairing)
+        pairingItem.image = NSImage(systemSymbolName: "questionmark.circle.fill", accessibilityDescription: nil)
+        pairingItem.isHidden = true
         settingsSaveItem.isEnabled = false
         settingsSaveItem.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: nil)
         settingsSaveAdviceItem.isEnabled = false
@@ -128,6 +143,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         menu.addItem(settingsSaveItem)
         menu.addItem(settingsSaveAdviceItem)
         menu.addItem(settingsSaveSeparator)
+        menu.addItem(pairingItem)
         menu.addItem(openItem)
         menu.addItem(notesItem)
         menu.addItem(stopItem)
@@ -267,6 +283,28 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         applyUpdate()
     }
 
+    var buttonImageForTesting: NSImage? { statusItem.button?.image }
+
+    /// nil while remote access is off. Here it can also be turned off when the orb is hidden.
+    func setAccess(_ status: RemoteAccess.Status?) {
+        guard status != access else { return }
+        access = status
+        applyAccess()
+        applySymbol()
+    }
+
+    private func applyAccess() {
+        accessItem.title = access.map { $0.minutesLeft.map { L10n.format("menu.remote.left", String($0)) } ?? L10n.tr("menu.remote.until_off") } ?? ""
+        accessOffItem.title = L10n.tr("menu.remote.turn_off")
+        guard let menu = statusItem.menu, (accessItem.menu == nil) != (access == nil) else { return }
+        // At the top, right under the name.
+        for (index, item) in [accessItem, accessOffItem, accessSeparator].enumerated() {
+            if access == nil { menu.removeItem(item) } else { menu.insertItem(item, at: 1 + index) }
+        }
+    }
+
+    func setPairing(_ waits: Bool) { pairingItem.isHidden = !waits }
+
     private func applyUpdate() {
         let title = update.menuTitle
         updateItem.title = title ?? ""
@@ -318,12 +356,14 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     }
 
     func refreshLocalizedStrings() {
+        applyAccess()
         applySaveStatus()
         applyUpdate()
         applyStandby()
         applyMicrophone()
         applyOrbTitle()
         applySetupTitle()
+        pairingItem.title = L10n.tr("menu.pairing")
         notesItem.title = L10n.tr("menu.notes")
         stopItem.title = L10n.tr("menu.stop_task")
         newConversationItem.title = L10n.tr("menu.new_thread")
@@ -381,7 +421,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     private func applySymbol() {
         guard let button = statusItem.button else { return }
         let name = isListening ? "mic.fill" : isBusy ? "cursorarrow.motionlines" : "waveform"
-        let description: String
+        var description: String
         if isListening {
             description = L10n.tr("orb.menu.mic_on")
         } else if isBusy {
@@ -391,11 +431,29 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         } else {
             description = Self.brandTitle
         }
-        let image = NSImage(systemSymbolName: name, accessibilityDescription: description)
+        if access != nil { description = L10n.format("menu.remote.a11y", description) }
+        var image = NSImage(systemSymbolName: name, accessibilityDescription: description)
             ?? NSImage(systemSymbolName: "cursorarrow.rays", accessibilityDescription: Self.brandTitle)
+        if access != nil { image = image.map { Self.withAccessSign($0, description) } }
         image?.isTemplate = true
+        let length = access == nil ? NSStatusItem.squareLength : NSStatusItem.variableLength
+        if statusItem.length != length { statusItem.length = length }
         button.image = image
         button.toolTip = description
+    }
+
+    /// The usual icon and the sign of remote access beside it, as one template image.
+    private static func withAccessSign(_ icon: NSImage, _ description: String) -> NSImage {
+        guard let sign = NSImage(systemSymbolName: RemoteAccessSign.symbol, accessibilityDescription: nil) else { return icon }
+        let gap: CGFloat = 4
+        let size = NSSize(width: icon.size.width + gap + sign.size.width, height: max(icon.size.height, sign.size.height))
+        let both = NSImage(size: size, flipped: false) { _ in
+            icon.draw(in: NSRect(x: 0, y: (size.height - icon.size.height) / 2, width: icon.size.width, height: icon.size.height))
+            sign.draw(in: NSRect(x: icon.size.width + gap, y: (size.height - sign.size.height) / 2, width: sign.size.width, height: sign.size.height))
+            return true
+        }
+        both.accessibilityDescription = description
+        return both
     }
 
     /// Shows the current global shortcut next to "Open Hyperglide".

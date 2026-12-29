@@ -222,7 +222,7 @@ extension AgentController {
     // MARK: - Policy helper
 
     private func hasEligibleSuccessor(for provider: LimitedProvider) -> Bool {
-        let policy = handoverPolicy(provider)
+        let policy = policyForTask(provider)
         guard policy.mode != .stop, let successor = policy.successor else { return false }
         return successor.providerID != provider.providerID
     }
@@ -245,6 +245,12 @@ extension AgentController {
         guard case .idle = handoverState else { return }
         let runningModel = launchSettings?.model ?? settings().model
         guard let limitedProvider = LimitedProvider(modelID: runningModel) else { return }
+        // An agent's task ends here. The rest of the turn is only waited for because it brings the date of the reset.
+        if isAgentTask {
+            settleAgentTask(.because(.planLimit))
+            recordLimitOfAgentTask(limitedProvider, resetsAt: nil)
+            limitAwaitingDate = limitedProvider
+        }
 
         let hasSuccessor = hasEligibleSuccessor(for: limitedProvider)
         if hasSuccessor, session.accountMayHaveChanged || connectionHasChanged(beforeSending: true) {
@@ -304,6 +310,7 @@ extension AgentController {
     /// Called from `handleResult` when a turn finishes with `.planLimit` (or any result while `.freezing`).
     /// Returns `true` if the handover state machine consumed the result.
     func handleHandoverTurnResult(_ result: TurnResult, syntheticText: String?) -> Bool {
+        limitAwaitingDate = nil // This is that turn's result.
         // 1. If we were already freezing (after Codex `.planLimitDetected`) and a NON-limit result arrived
         //    (Stop, connection_lost, account change, auth error, etc.), abort freezing and fall back to normal handling.
         if case var .freezing(ctx) = handoverState {
@@ -312,6 +319,10 @@ extension AgentController {
                 handoverFreezeTask = nil
                 handoverState = .idle
                 if executor.isFrozen { executor.unfreeze() }
+                if agentTaskIsOver { // The turn ended well after all, but the task was settled by the sign of the limit.
+                    failTurn(result, syntheticText: syntheticText)
+                    return true
+                }
                 return false
             }
             if hasEligibleSuccessor(for: ctx.limitedProvider),
@@ -388,7 +399,7 @@ extension AgentController {
                 if accountMark?.isUnknown != true {
                     handoverStore.recordLimit(for: limitedProvider, rawResetsAt: rawResetsAt, accountMark: accountMark)
                     handoverLastPrimaryReasons[limitedProvider] = resolvedTurnErrorMessage(result, syntheticText: syntheticText)
-                    if handoverPolicy(limitedProvider).mode != .stop {
+                    if policyForTask(limitedProvider).mode != .stop {
                         ui.agentHandoverStatus(.limitReachedNoSuccessor(limitedProvider: limitedProvider))
                     }
                 }
@@ -435,7 +446,7 @@ extension AgentController {
     private func continueHandoverAfterFreezeAndResult(_ ctx: FreezingContext) {
         guard ctx.generation == generation, let result = ctx.receivedResult else { return }
 
-        let policy = handoverPolicy(ctx.limitedProvider)
+        let policy = policyForTask(ctx.limitedProvider)
         let hasSuccessor = policy.mode != .stop && policy.successor != nil
             && policy.successor?.providerID != ctx.limitedProvider.providerID
 
@@ -1104,13 +1115,19 @@ extension AgentController {
         // Observe a FRESH screen AFTER switching to the successor, under the successor's screenshot policy.
         lookTask = Task { [weak self] in
             guard let self else { return }
-            guard let observation = await self.observeOnce(successorSettings, modelAsked: false, generation: gen) else {
-                return
+            var rulesVersion = self.screenshotRulesVersion()
+            guard var observation = await self.observeOnce(successorSettings, modelAsked: false, generation: gen) else { return }
+            if self.screenshotRulesVersion() != rulesVersion { // Once more, as in `observeAndSend`.
+                rulesVersion = self.screenshotRulesVersion()
+                guard let again = await self.observeOnce(successorSettings, modelAsked: false, generation: gen) else { return }
+                observation = again
+                if self.screenshotRulesVersion() != rulesVersion { observation.screenshotJPEG = nil }
             }
             guard gen == self.generation, case let .switching(currentPending) = self.handoverState else {
                 return
             }
             if successorSettings.screenshotPolicy != .never,
+               self.ownTaskAllowsScreenshots(observation),
                !observation.screenRecordingAvailable,
                successorSettings.screenshotPolicy == .always {
                 self.revertOverrideIfNeeded(for: currentPending)

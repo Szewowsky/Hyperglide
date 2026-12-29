@@ -4,6 +4,17 @@ import GlideTestSupport
 import XCTest
 @testable import Glide
 
+extension LiveKeyCheck.Target {
+    /// For made-up windows where no two elements share a name: the name stands for the element.
+    var toldByName: Self {
+        func handle(_ info: UIElementInfo?) -> LiveKeyCheck.ElementHandle? { info.map { .init([$0.role, $0.label]) } }
+        var target = self
+        target.focusedHandle = focusedHandle ?? handle(focused)
+        target.defaultButtonHandle = defaultButtonHandle ?? handle(defaultButton)
+        return target
+    }
+}
+
 /// Synthetic before/after form tests for `ActionExecutor` live consent (ticket 11).
 /// Uses `consentEnvironmentForTesting` and `inputHooksForTesting` so zero real CGEvent,
 /// AX queries, app launches, or side effects happen.
@@ -233,13 +244,13 @@ final class ActionExecutorConsentTests: XCTestCase {
             hitElement: { point in await hitElement?(point) },
             focusedField: { ActuationAX.FocusedField(element: nil, role: "AXTextField", security: .notSecure) },
             keyTarget: { key in
-                if let keyTarget { return await keyTarget(key) }
+                if let keyTarget { return await keyTarget(key)?.toldByName }
                 let f = form()
                 return LiveKeyCheck.Target(
                     focused: UIElementInfo(id: 0, role: "AXButton", label: f.elementLabel, frame: .zero, focused: true),
                     defaultButton: nil,
                     containerText: f.warning
-                )
+                ).toldByName
             },
             elementIdentity: { _ in nil },
             dialogText: { _ in form().warning },
@@ -247,12 +258,16 @@ final class ActionExecutorConsentTests: XCTestCase {
             waitForSettle: { duration in
                 clock.now += Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
             },
+            describeField: { _ in .init(element: nil, role: nil, security: .unknown) },
+            currentFrame: { _ in .unavailable },
             textState: { _ in nil },
             focusElement: { _ in false },
             focusRelation: { _, _ in .same },
             hits: { _, _ in true },
+            isInsideWebArea: { _ in nil },
             keyFocus: { form().keyFocus(readsPage: $0) },
             clipboard: { self.clipboard("synthetic") },
+            pressMenuItem: { _ in .unsupported },
             clipboardChangeCount: { 1 }
         )
         executor.consentEnvironmentForTesting?.bundleID = { $0 == form().pid ? form().bundleID : nil }
@@ -474,6 +489,8 @@ final class ActionExecutorConsentTests: XCTestCase {
             form = terminalForm()
             form.isComplete = true
         }
+        let paste = try await answers([.set(target, long)], asksAlways: false, change: readableTerminal)
+        XCTAssertEqual(paste, [ConsentAnswer(allowsReturn: false)])
         for text in [long, "ls\n", long + "\n"] {
             let inTerminal = try await answers([.set(target, text)], asksAlways: true, change: readableTerminal)
             XCTAssertEqual(inTerminal, [ConsentAnswer(allowsReturn: false)])
@@ -483,23 +500,49 @@ final class ActionExecutorConsentTests: XCTestCase {
         // The second question, for a field whose kind showed only when it had the focus.
         let rig = try makeRig()
         defer { rig.cleanup() }
-        wireSetTarget(rig.executor, rig.resolver, rig.input, rig.clock) { self.field(4242, labels: ["Login"]) }
-        var form = FakeForm()
-        readableTerminal(&form)
-        let shown = form
-        wire(form: { shown }, into: rig.executor, input: rig.input, clock: rig.clock)
-        rig.executor.consentEnvironmentForTesting?.elementIdentity = { _ in .init(role: "AXTextField", title: "Login", description: nil, enabled: true) }
-        rig.executor.consentEnvironmentForTesting?.currentFrame = { _ in .unavailable }
-        rig.executor.consentEnvironmentForTesting?.describeField = { _ in self.field(4242, labels: ["Login"]) }
+        wireSetTarget(rig.executor, rig.resolver, rig.input, rig.clock, form: terminalForm()) { self.field(4242, labels: ["Login"]) }
         rig.executor.consentEnvironmentForTesting?.focusElement = { _ in true }
         rig.executor.consentEnvironmentForTesting?.focusedField = { self.field(4242, .unknown) }
-        rig.delegate.onPrompt = { _ in false }
-        rig.executor.enqueue(.set(.element(9), long))
+        var asked = 0
+        rig.delegate.onPrompt = { _ in asked += 1; return asked == 1 }
+        rig.executor.enqueue(.set(.element(9), long + "\n"))
         await rig.executor.drain()
-        XCTAssertEqual(rig.delegate.answers, [ConsentAnswer(allowsReturn: false)])
+        XCTAssertEqual(rig.delegate.answers, Array(repeating: ConsentAnswer(allowsReturn: false), count: 2))
+        for prompt in rig.delegate.prompts {
+            XCTAssertTrue(prompt.contains(L10n.tr("risk.consent.note.terminal_unknown")))
+            XCTAssertTrue(prompt.contains(L10n.tr("risk.consent.note.clipboard_lines")))
+        }
+        XCTAssertTrue(rig.input.keys.isEmpty && rig.input.typed.isEmpty)
     }
 
-    /// Long plain text is pasted into a terminal without a question of its own, so the model's question before it is the only one.
+    func testTerminalSetCannotBringTheApprovedAppBackToTheFront() async throws {
+        for duringQuestion in [true, false] {
+            let rig = try makeRig()
+            defer { rig.cleanup() }
+            let form = terminalForm()
+            wireSetTarget(rig.executor, rig.resolver, rig.input, rig.clock, form: form) { self.field(form.pid) }
+            var changed = false
+            rig.executor.consentEnvironmentForTesting?.frontmostApp = {
+                changed ? (77, "Notes", "com.apple.Notes") : (form.pid, form.appName, form.bundleID)
+            }
+            rig.executor.consentEnvironmentForTesting?.captureSnapshot = { request in
+                XCTAssertNil(request.expectedApp, "set must read the live front application")
+                return form.snapshot(for: request)
+            }
+            let hit = ActuationAX.HitElement(element: AXUIElementCreateApplication(form.pid), pid: form.pid,
+                                            info: try XCTUnwrap(rig.resolver.elements[9]), dialog: nil)
+            rig.executor.consentEnvironmentForTesting?.hitElement = { _ in hit }
+            rig.executor.consentEnvironmentForTesting?.hits = { _, _ in changed = true; return true }
+            rig.delegate.onPrompt = { _ in changed = duringQuestion; return true }
+            rig.executor.enqueue(.set(.element(9), String(repeating: "echo ok ", count: 60) + "\n"))
+            await rig.executor.drain()
+            XCTAssertEqual(rig.delegate.prompts.count, 1)
+            XCTAssertEqual(rig.delegate.failures.map { $0.1 }, [ConsentGuard.stopMessage(for: .changed)])
+            XCTAssertTrue(rig.input.clicks.isEmpty && rig.input.keys.isEmpty && rig.input.typed.isEmpty)
+        }
+    }
+
+    /// Return may not approve a terminal paste, even if the model asks first.
     func testReturnNeverApprovesAModelsQuestionBeforeAPasteOrALineInATerminal() async throws {
         let long = String(repeating: "echo hello ", count: 50), enter = KeyCombo(key: "return")
         let other = Target.point(CGPoint(x: 50, y: 50)), cmdV = KeyCombo(modifiers: [.command], key: "v")
@@ -1131,7 +1174,8 @@ final class ActionExecutorConsentTests: XCTestCase {
     /// Runs `actions` in a browser or terminal. The form changes while the question is up (`whileAsked`), between judging
     /// a Return and the last look (`afterJudging`), around the reading that follows a yes and that look (`beforeRecheck`,
     /// `afterRecheck`), or with a key (`onPress`).
-    private func runInBrowser(_ actions: [Action], form start: FakeForm, confirmEveryChange: Bool = false, approve: Bool = true,
+    private func runInBrowser(_ actions: [Action], form start: FakeForm, confirmEveryChange: Bool = false,
+                              approve: @autoclosure @escaping () -> Bool = true,
                               whileAsked: @escaping (inout FakeForm) -> Void = { _ in },
                               beforeJudging: ((inout FakeForm) -> Void)? = nil,
                               hit: ActuationAX.HitElement? = nil,
@@ -1168,7 +1212,7 @@ final class ActionExecutorConsentTests: XCTestCase {
         rig.input.onPress = { onPress($0, &form) }
         rig.delegate.onPrompt = { _ in
             whileAsked(&form)
-            return approve
+            return approve()
         }
         actions.forEach(rig.executor.enqueue)
         await rig.executor.drain()
@@ -1475,6 +1519,39 @@ final class ActionExecutorConsentTests: XCTestCase {
         XCTAssertNotEqual(clipboard("a b"), clipboard("a c"))
     }
 
+    func testATerminalPasteShowsTheTextAndSaysWhenAFileOrImageIsCopiedToo() async throws {
+        defer { L10n.setSelection(.system) }
+        let secret = "export DB_PASSWORD=hidden-test-value"
+        for (language, words) in [(InterfaceLanguage.polish, "plik lub obraz"), (.english, "file or image")] {
+            L10n.setSelection(language)
+            let other = L10n.tr("risk.consent.note.clipboard_other_types")
+            XCTAssertTrue(other.contains(words), other)
+            for type in ["public.png", "public.file-url"] {
+                func ask(_ text: String?, _ types: [String]) async throws -> String {
+                    let result = try await runInBrowser([.key([cmdV])], form: terminalForm(), approve: false,
+                                                         clipboard: { ActuationClipboard(changeCount: 1, types: types) { text } })
+                    XCTAssertTrue(result.input.keys.isEmpty)
+                    XCTAssertEqual(result.delegate.answers.map(\.allowsReturn), [false])
+                    return try XCTUnwrap(result.delegate.prompts.first)
+                }
+                let shown = try await ask("echo one\necho two", [type, "public.utf8-plain-text"])
+                for part in ["echo one ⏎ echo two", L10n.tr("risk.consent.note.clipboard_lines"), other] {
+                    XCTAssertTrue(shown.contains(part), "\(part) in \(shown)")
+                }
+                let hidden = try await ask(secret, [type, "public.utf8-plain-text"])
+                XCTAssertTrue(hidden.contains(L10n.tr("risk.consent.note.clipboard_secret")) && hidden.contains(other), hidden)
+                XCTAssertFalse(hidden.contains("hidden-test-value"))
+                let concealed = try await ask(secret, [type, "org.nspasteboard.ConcealedType"])
+                XCTAssertTrue(concealed.contains(L10n.tr("risk.consent.note.clipboard_secret")) && concealed.contains(other), concealed)
+                XCTAssertFalse(concealed.contains("hidden-test-value"))
+                let none = try await ask(nil, [type])
+                XCTAssertTrue(none.contains(L10n.tr("risk.consent.note.clipboard_no_text")) && none.contains(other), none)
+                let plain = try await ask("echo one two", ["public.utf8-plain-text"])
+                XCTAssertFalse(plain.contains(other), plain)
+            }
+        }
+    }
+
     func testAPasteIntoATerminalAsksWithAPreviewAndIsBoundToTheClipboard() async throws {
         L10n.setSelection(.english)
         defer { L10n.setSelection(.system) }
@@ -1562,6 +1639,121 @@ final class ActionExecutorConsentTests: XCTestCase {
         }
         let untouched = try await runInBrowser([.key([enter])], form: terminalForm()).delegate.prompts
         XCTAssertEqual(untouched.first?.contains(unknown), true)
+    }
+
+    func testRexAndHerdrMatchTerminalConsentAndDifferFromEditor() async throws {
+        L10n.setSelection(.english)
+        defer { L10n.setSelection(.system) }
+        let unknown = L10n.tr("risk.consent.note.terminal_unknown"), rest = L10n.tr("risk.consent.note.terminal_rest")
+        let longPaste = "echo " + String(repeating: "x", count: 220) + " middle " + String(repeating: "y", count: 220)
+        for (name, bundle) in [("Terminal", "com.apple.Terminal"), ("Rex", "com.superlogical.rex"), ("Herdr", "dev.herdr.app")] {
+            var form = terminalForm()
+            form.appName = name
+            form.bundleID = bundle
+            let typedDenied = try await runInBrowser([.type("echo "), .type("hello world"), .key([enter])], form: form, approve: false)
+            XCTAssertEqual(typedDenied.delegate.prompts.count, 1, "\(name) typed+return denied")
+            let typedPrompt = try XCTUnwrap(typedDenied.delegate.prompts.first)
+            XCTAssertTrue(typedPrompt.contains("Text typed by Hyperglide: echo hello world") && typedPrompt.contains(rest),
+                          "\(name): \(typedPrompt)")
+            XCTAssertFalse(sentReturn(typedDenied.input), "\(name) refusal must not run Return")
+
+            let typedAllowed = try await runInBrowser([.type("echo "), .type("hello world"), .key([enter])], form: form, approve: true)
+            XCTAssertEqual(typedAllowed.delegate.prompts.count, 1, "\(name) typed+return allowed")
+            XCTAssertTrue(sentReturn(typedAllowed.input), "\(name) approved Return")
+
+            for ending in ["\n", "\r", "\r\n"] {
+                let denied = try await runInBrowser([.type("echo ok\(ending)")], form: form, approve: false)
+                XCTAssertEqual(denied.delegate.prompts.count, 1, "\(name) ending")
+                XCTAssertEqual(denied.delegate.prompts.first?.contains("Text typed by Hyperglide: echo ok"), true, "\(name) ending prompt")
+                XCTAssertFalse(denied.input.typed.joined().contains { $0 == "\n" || $0 == "\r" || $0 == "\r\n" },
+                               "\(name) refusal must not type newline")
+                XCTAssertFalse(sentReturn(denied.input), "\(name) refusal must not press Return")
+            }
+
+            let pasteDenied = try await runInBrowser([.key([cmdV])], form: form, approve: false,
+                                                     clipboard: { self.clipboard("echo pasted\n") })
+            XCTAssertEqual(pasteDenied.delegate.prompts.count, 1, "\(name) ⌘V denied")
+            XCTAssertEqual(pasteDenied.delegate.prompts.first?.contains("echo pasted ⏎"), true, name)
+            XCTAssertTrue(pasteDenied.input.keys.isEmpty, "\(name) refusal must not paste")
+
+            // Approve only the paste. The terminal may transform it, so Return needs its own decision.
+            var pasted = false
+            let result = try await runInBrowser([.key([cmdV]), .key([enter])], form: form, approve: !pasted,
+                                                clipboard: { self.clipboard("echo pasted") },
+                                                onPress: { _, _ in pasted = true })
+            XCTAssertEqual(result.delegate.prompts.count, 2, name)
+            XCTAssertEqual(result.delegate.prompts.first?.contains("echo pasted"), true, name)
+            XCTAssertEqual(result.delegate.prompts.last?.contains(unknown), true, name)
+            XCTAssertEqual(result.input.keys, [[cmdV]], name)
+
+            let longWithNewline = longPaste + "\n"
+            let longDenied = try await runInBrowser([.type(longWithNewline)], form: form, approve: false)
+            XCTAssertEqual(longDenied.delegate.prompts.count, 1, "\(name) long paste denied")
+            XCTAssertEqual(longDenied.delegate.prompts.first?.contains(longPaste), true, "\(name) long paste preview")
+            XCTAssertTrue(longDenied.input.typed.isEmpty && longDenied.input.keys.isEmpty,
+                          "\(name) refusal must not execute long paste")
+
+            let actions: [Action] = [.type(longPaste), .key([enter])]
+            let refused = try await runInBrowser(actions, form: form, approve: false)
+            XCTAssertEqual(refused.delegate.prompts.first?.contains(longPaste), true, name)
+            XCTAssertTrue(refused.input.typed.isEmpty && refused.input.keys.isEmpty, name)
+
+            var questions = 0
+            let longReturn = try await runInBrowser(actions, form: form, approve: questions == 1,
+                                                    whileAsked: { _ in questions += 1 })
+            XCTAssertEqual(longReturn.delegate.prompts.count, 2, name)
+            XCTAssertEqual(longReturn.delegate.prompts.last?.contains(unknown), true, name)
+            XCTAssertEqual(longReturn.input.typed, [longPaste], name)
+            XCTAssertTrue(longReturn.input.keys.isEmpty, name)
+
+            let fromBoard = try await runInBrowser([.key([cmdV])], form: form, approve: false,
+                                                   clipboard: { self.clipboard(longPaste) })
+            XCTAssertEqual(fromBoard.delegate.prompts.first?.contains(longPaste), true, name)
+            XCTAssertTrue(fromBoard.input.keys.isEmpty, name)
+            let typed = String(longPaste.prefix(320))
+            let line = try await runInBrowser([.type(typed), .key([enter])], form: form, approve: false)
+            XCTAssertEqual(line.delegate.prompts.first?.contains(typed), true, name)
+            XCTAssertFalse(sentReturn(line.input), name)
+
+            let control = try await runInBrowser([.type("ls\u{1B}[A")], form: form)
+            XCTAssertTrue(control.input.typed.isEmpty && control.input.keys.isEmpty && control.delegate.prompts.isEmpty, name)
+            XCTAssertEqual(control.delegate.failures.first?.1.contains("control characters"), true, name)
+        }
+
+        var editor = FakeForm()
+        editor.appName = "Notes"
+        editor.bundleID = "com.apple.Notes"
+        let editorTyped = try await runInBrowser([.type("echo "), .type("hello world\n")], form: editor)
+        XCTAssertTrue(editorTyped.delegate.prompts.isEmpty, "editor harmless newline should not ask")
+        XCTAssertTrue(sentReturn(editorTyped.input), "editor harmless newline should run")
+        let editorPaste = try await runInBrowser([.key([cmdV])], form: editor, clipboard: { self.clipboard("echo pasted\n") })
+        XCTAssertTrue(editorPaste.delegate.prompts.isEmpty && editorPaste.input.keys == [[cmdV]], "editor paste should not ask")
+        let editorLong = try await runInBrowser([.type(longPaste + "\n")], form: editor)
+        XCTAssertTrue(editorLong.delegate.prompts.isEmpty && editorLong.input.typed == [longPaste + "\n"], "editor long paste should not ask")
+    }
+
+    func testTerminalPasteProtectsSecretsAndAsksOnlyOnceBeforeInserting() async throws {
+        let form = terminalForm()
+        let padding = String(repeating: "echo ok ", count: 70)
+        let secret = padding + "export A=1 DB_PASSWORD=hidden-test-value " + padding + "\n"
+        let target = Target.point(CGPoint(x: 50, y: 50))
+        let hit = ActuationAX.HitElement(element: AXUIElementCreateApplication(form.pid), pid: form.pid,
+                                        info: UIElementInfo(id: 9, role: "AXTextArea", label: "", frame: .zero), dialog: nil)
+        for action in [Action.type(secret), .key([cmdV]), .set(target, secret)] {
+            let result = try await runInBrowser([.confirm("Paste?"), action], form: form, approve: false,
+                                                 hit: hit, clipboard: { self.clipboard(secret) })
+            let prompt = try XCTUnwrap(result.delegate.prompts.first)
+            XCTAssertEqual(result.delegate.sources, [.app])
+            XCTAssertFalse(prompt.contains("hidden-test-value"))
+            XCTAssertTrue(prompt.contains(L10n.tr("risk.consent.note.clipboard_lines")))
+            XCTAssertTrue(prompt.contains(L10n.tr("risk.consent.note.terminal_unknown")))
+            XCTAssertTrue(result.input.typed.isEmpty && result.input.keys.isEmpty && result.input.clicks.isEmpty)
+        }
+        let pasted = try await runInBrowser([.confirm("Paste?"), .type(padding)], form: form)
+        XCTAssertEqual(pasted.delegate.sources, [.app])
+        XCTAssertEqual(pasted.input.typed, [padding])
+        let continued = try await runInBrowser([.type(padding + "\n"), .type("ls"), .key([enter])], form: form)
+        XCTAssertEqual(continued.delegate.prompts.last?.contains(L10n.tr("risk.consent.note.terminal_unknown")), true)
     }
 
     // MARK: Pages and conversations
@@ -2778,7 +2970,7 @@ final class ActionExecutorConsentTests: XCTestCase {
     // MARK: Password fields: audit round 1
 
     private let plainFieldTarget: @MainActor (String) async -> LiveKeyCheck.Target? = { _ in
-        LiveKeyCheck.Target(focused: .init(id: 1, role: "AXTextField", label: "Login", frame: .zero), defaultButton: nil)
+        LiveKeyCheck.Target(focused: .init(id: 1, role: "AXTextField", label: "Login", frame: .zero), defaultButton: nil).toldByName
     }
 
     /// What the real `InputController` would post; nothing reaches the system.
@@ -3034,11 +3226,11 @@ final class ActionExecutorConsentTests: XCTestCase {
 
     /// Element 9 as a "Login" field with a synthetic handle; every read of it is answered here.
     private func wireSetTarget(_ executor: ActionExecutor, _ resolver: FakeResolver, _ input: RecordedInput, _ clock: FakeClock,
-                               describe: @escaping () -> Field) {
+                               form: FakeForm = FakeForm(), describe: @escaping () -> Field) {
         resolver.elements[9]?.role = "AXTextField"
         resolver.elements[9]?.label = "Login"
         resolver.axElements[9] = AXUIElementCreateApplication(4242)
-        wire(form: { FakeForm() }, into: executor, input: input, clock: clock)
+        wire(form: { form }, into: executor, input: input, clock: clock)
         executor.consentEnvironmentForTesting?.elementIdentity = { _ in
             .init(role: "AXTextField", title: "Login", description: nil, enabled: true)
         }
@@ -3168,10 +3360,10 @@ final class ActionExecutorConsentTests: XCTestCase {
         defer { rig.cleanup() }
         wireSetTarget(rig.executor, rig.resolver, rig.input, rig.clock) { self.field(4242, labels: ["Login"]) }
         rig.delegate.onPrompt = { _ in false }
-        rig.executor.enqueue(.set(.element(9), "robert\tsynthetic"))
+        rig.executor.enqueue(.set(.element(9), "example\tsynthetic"))
         await rig.executor.drain()
         XCTAssertEqual(rig.delegate.prompts.count, 1)
-        XCTAssertEqual(rig.delegate.prompts.first?.contains("robert …"), true)
+        XCTAssertEqual(rig.delegate.prompts.first?.contains("example …"), true)
         XCTAssertFalse((rig.delegate.prompts + rig.delegate.descriptions).contains { $0.contains("synthetic") })
     }
 

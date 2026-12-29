@@ -45,15 +45,21 @@ public enum ConsentFieldKind: String, Sendable, Equatable, Hashable, CaseIterabl
     case subject
     case content
     case file
+    /// The next three come only from the section of one operation (`OperationSection`).
+    case attachment
+    /// What is deleted.
+    case object
+    /// How much of it, or how finally.
+    case extent
     case other
 
     var sortOrder: Int {
         switch self {
-        case .recipient: return 0
-        case .amount: return 1
+        case .recipient, .object: return 0
+        case .amount, .extent: return 1
         case .subject: return 2
         case .content: return 3
-        case .file: return 4
+        case .file, .attachment: return 4
         case .other: return 5
         }
     }
@@ -65,6 +71,9 @@ public enum ConsentFieldKind: String, Sendable, Equatable, Hashable, CaseIterabl
         case .subject: return L10n.tr("risk.consent.field.subject")
         case .content: return L10n.tr("risk.consent.field.content")
         case .file: return L10n.tr("risk.consent.field.file")
+        case .attachment: return L10n.tr("risk.consent.field.attachment")
+        case .object: return L10n.tr("risk.consent.field.object")
+        case .extent: return L10n.tr("risk.consent.field.extent")
         case .other: return L10n.tr("risk.consent.field.other")
         }
     }
@@ -311,12 +320,17 @@ public struct ConsentSnapshot: Sendable, Equatable, CustomStringConvertible, Cus
     /// The target is in a sheet, a dialog, an alert or a popover. Only for how the question is answered (`ConsentAnswer`),
     /// never compared, and not read again for the check after the yes.
     public var isInDialog: Bool
+    /// Only one section of the window was read, whole (`SectionRead`), and the question says so. For a Return.
+    public internal(set) var section: ConsentSection?
+    /// Only the section around the button was read, but that to its end (`OperationSection`). The question says so, and the
+    /// check after the yes reads the section again. Compared as strictly as a window that was read whole.
+    public var coversOnlySection: Bool
 
     public init(operation: ConsentOperation, operationDetail: String? = nil, rawOperationPayload: String = "",
                 target: ConsentTargetIdentity, fields: [ConsentField] = [], dialogWarning: String? = nil,
                 rawDialogWarning: String? = nil, salt: Data, isComplete: Bool = true, isRisky: Bool = true,
                 chatPage: ConsentChatPage? = nil, leavesWindowUnread: Bool = false, comparesTitle: Bool = false,
-                notes: [String] = [], isInDialog: Bool = false) {
+                notes: [String] = [], isInDialog: Bool = false, coversOnlySection: Bool = false) {
         self.operation = operation
         self.operationDetail = operationDetail.map { ObservationFormatter.clean($0, max: 120) }
         self.operationDigest = ConsentGuard.digest("\(operation.rawValue)|\(rawOperationPayload)", salt: salt)
@@ -338,6 +352,7 @@ public struct ConsentSnapshot: Sendable, Equatable, CustomStringConvertible, Cus
         self.comparesTitle = comparesTitle
         self.notes = notes
         self.isInDialog = isInDialog
+        self.coversOnlySection = coversOnlySection
     }
 
     private var isChatMessage: Bool { chatPage?.isMessageField == true && operation == .send }
@@ -348,6 +363,8 @@ public struct ConsentSnapshot: Sendable, Equatable, CustomStringConvertible, Cus
         guard !fields.contains(where: { !$0.isReadable }) else { return true }
         if isChatMessage || leavesWindowUnread { return target.windowIdentity == nil || target.elementIdentityKey == nil }
         guard isComplete else { return true }
+        // `SectionRead` has already refused whatever lacks a name, a message, an attachment or a line.
+        if section != nil { return target.windowIdentity == nil || target.elementIdentityKey == nil }
         func has(_ kind: ConsentFieldKind) -> Bool {
             fields.contains { $0.kind == kind && $0.displayValue?.isEmpty == false }
         }
@@ -355,15 +372,17 @@ public struct ConsentSnapshot: Sendable, Equatable, CustomStringConvertible, Cus
         case .pay: return !has(.amount) || !has(.recipient)
         case .send: return !has(.recipient) || !has(.content)
         case .publish: return !has(.content)
+        case .delete: return coversOnlySection && (!has(.object) || !has(.extent))
         default: return false
         }
     }
 
     public func matches(_ other: ConsentSnapshot) -> Bool {
-        guard !isUnverifiable, !other.isUnverifiable else { return false }
+        guard !isUnverifiable, !other.isUnverifiable, coversOnlySection == other.coversOnlySection else { return false }
         if isChatMessage || other.isChatMessage { return matchesChat(other) }
         if leavesWindowUnread || other.leavesWindowUnread { return matchesUnreadWindow(other) }
         guard operation == other.operation,
+              section == other.section,
               isSameChatPage(as: other),
               operationDigest == other.operationDigest,
               target.matches(other.target),
@@ -732,9 +751,23 @@ public enum ConsentGuard {
     }
 
     private static let secretPatterns = [
+        #"(?i)\b(?:authorization\s*[:=]|bearer\s+\S|x-token\s*[:=])"#,
         #"-----BEGIN [A-Z ]*PRIVATE KEY"#, #"\b(sk|pk|rk|ghp|gho|ghs|ghu|glpat|xox[abprs]|hf|npm)[-_][A-Za-z0-9_-]{12,}"#,
         #"\bgithub_pat_\w{12,}"#, #"\bAKIA[0-9A-Z]{12,}"#, #"\bAIza[A-Za-z0-9_-]{20,}"#, #"\beyJ[A-Za-z0-9_-]{10,}\."#,
     ]
+
+    /// Unlike a link label, text about to be entered is displayed without stripping URL credentials.
+    public static func hidesInput(_ text: String) -> Bool {
+        // Never show an unchecked middle when the secret scan is bounded.
+        text.count > 20_000 || containsCredentials(text)
+    }
+
+    public static func containsCredentials(_ text: String) -> Bool {
+        looksSecret(text)
+            || text.range(of: #"://[^/\s:@]*:[^/\s@]+@"#, options: .regularExpression) != nil
+            || text.range(of: #"(?i)(?:^|\s)--(?:pass|password|token|access-token|auth-token|client-secret|api-key)\s+"#, options: .regularExpression) != nil
+            || text.range(of: #"(?i)(?:^|\s)(?:(?:-u|--user)(?:\s+|=)\S+:|sshpass\s+-p)"#, options: .regularExpression) != nil
+    }
 
     /// Whether `text` may be a password, key or token: it has the form of a known one, names one before a `:` or `=`, or is
     /// a single word that mixes letters with digits and is no path or address. A wrong yes only hides the preview.
@@ -742,8 +775,9 @@ public enum ConsentGuard {
         let text = shortened(text, keeping: 10_000)
         if secretPatterns.contains(where: { text.range(of: $0, options: .regularExpression) != nil }) { return true }
         for line in text.split(whereSeparator: \.isNewline) {
-            guard let sign = line.firstIndex(where: { $0 == ":" || $0 == "=" }) else { continue }
-            let name = splittingCompounds(String(line[..<sign])).replacingOccurrences(of: "_", with: " ")
+            // A command may set several variables. Check all names before the last assignment.
+            guard let sign = line.lastIndex(where: { $0 == ":" || $0 == "=" }) else { continue }
+            let name = splittingCompounds(String(line[..<sign])).replacingOccurrences(of: "_", with: " ").replacingOccurrences(of: "-", with: " ")
             if isSensitiveLabel(name) || isPasswordLabel(name) { return true }
         }
         let word = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1063,7 +1097,8 @@ public enum ConsentGuard {
     /// Sensitive values are masked, hidden/bidi characters are stripped from display values (with a warning),
     /// and no snapshot, salt, or verification digest is carried into UI.
     public static func prompt(for snapshot: ConsentSnapshot) -> ConsentPrompt {
-        let isChatMessageSend = snapshot.operation == .send && snapshot.chatPage?.isMessageField == true
+        let isChatMessageSend = snapshot.operation == .send
+            && (snapshot.chatPage?.isMessageField == true || snapshot.section?.surface == .chat)
         let fileFields = snapshot.fields.filter { $0.kind == .file }
         let isFileDeletion = snapshot.operation == .delete && !fileFields.isEmpty
         let contentIsAction: Bool = switch snapshot.operation {
@@ -1141,6 +1176,16 @@ public enum ConsentGuard {
                 ))
             }
         }
+        if let section = snapshot.section {
+            let name = clean(section.name)
+            let isChat = section.surface == .chat
+            items.append(ConsentPrompt.Item(
+                role: .conversation,
+                label: L10n.tr(isChat ? "risk.consent.label.conversation" : "risk.consent.label.session"),
+                value: L10n.format("risk.consent.quoted", name),
+                flatLine: L10n.format(isChat ? "risk.consent.line.conversation" : "risk.consent.line.session", name)
+            ))
+        }
         let windowName = snapshot.target.windowTitle.flatMap { $0.isEmpty ? nil : $0 }
         if let rawWindow = windowName {
             let cleanedWindow = clean(rawWindow)
@@ -1192,6 +1237,19 @@ public enum ConsentGuard {
             } else {
                 rawValueText = L10n.tr("risk.consent.redacted")
             }
+            if snapshot.section != nil, field.kind == .file {
+                let label = ConsentFieldKind.attachment.localizedLabel
+                items.append(ConsentPrompt.Item(role: .field(.other), label: label, value: rawValueText,
+                                                flatLine: L10n.format("risk.consent.line.field", label, rawValueText)))
+                continue
+            }
+            if snapshot.coversOnlySection, field.kind == .other, field.label.isEmpty {
+                // A text of the section that nobody knows is no field.
+                let label = L10n.tr("risk.consent.label.other")
+                items.append(ConsentPrompt.Item(role: .field(.other), label: label, value: rawValueText,
+                                                flatLine: L10n.format("risk.consent.line.field", label, rawValueText)))
+                continue
+            }
             let cleanedSublabel = field.label.isEmpty ? nil : clean(field.label)
             let flatLine: String
             if let cleanedSublabel, !cleanedSublabel.isEmpty {
@@ -1217,8 +1275,9 @@ public enum ConsentGuard {
                 flatLine: flat
             ))
         }
-        if snapshot.chatPage != nil, !snapshot.isComplete {
-            let text = L10n.tr("risk.consent.line.incomplete")
+        let coversSection = snapshot.section != nil || snapshot.coversOnlySection
+        if coversSection || (snapshot.chatPage != nil && !snapshot.isComplete) {
+            let text = L10n.tr(coversSection ? "risk.consent.line.section_only" : "risk.consent.line.incomplete")
             items.append(ConsentPrompt.Item(
                 role: .incompleteWarning,
                 label: "",
@@ -1237,8 +1296,12 @@ public enum ConsentGuard {
         }
         for rawNote in snapshot.notes {
             let note = clean(rawNote)
+            let warning = rawNote == L10n.tr("risk.consent.note.terminal_unknown")
+                || rawNote == L10n.tr("risk.consent.note.terminal_rest")
+                || rawNote == L10n.tr("risk.consent.note.clipboard_lines")
+                || rawNote == L10n.tr("risk.consent.note.clipboard_other_types")
             items.append(ConsentPrompt.Item(
-                role: .note,
+                role: warning ? .incompleteWarning : .note,
                 label: "",
                 value: note,
                 flatLine: note

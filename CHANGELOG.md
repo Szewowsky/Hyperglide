@@ -6,6 +6,39 @@ All notable changes to Hyperglide, and to Glide before the fork took its own nam
 
 This version is being delivered as a series of Preview builds for testing.
 
+### Preview 11 - 2026-12-29 (build 45)
+
+DMG with Developer ID signature and Apple notarization for Apple Silicon (macOS 14+). Update from Preview 8 or newer in **Settings → Behavior → Updates → Check Now**. If you use Preview 7.1 or earlier, download and install Preview 11 manually.
+
+#### Added
+
+- **Tasks from T3 Code.** Connect **T3 Code** in **Settings → Agents** and enable **Tasks**. Each task runs in one chosen non-browser app from **Allowed apps**.
+- **Card, agent, and Hyperglide model.** The T3 card is for you (state, steps, optional preview depending on settings and permissions, or steps only with **No screenshots**). The agent gets task progress details without the screen or answer. It receives the answer only after you choose **Pass to agent** and confirm sending in T3 Code. Hyperglide's own AI model reads the target app's screen and text. **Stop** ends work, and **Show result** wakes a sleeping thread by asking T3 to send a short message (recovery after closing a thread is not guaranteed).
+- **Remote access.** Enable it for one hour, eight hours, or until turned off once **Tasks**, a checked allowed app, a ready AI model, and macOS Accessibility access are met. While remote access is on, tasks can start without asking again.
+- **Connections and separate consent.** **Shelf**, **Skills**, and **Tasks** start off. Persistent T3 setup uses **Remember connection**, a key pasted as a variable value with **Secret** enabled under **All projects**, and a code card. It covers all current and future T3 projects on this Mac. Standalone Claude Code and Codex use one-time connections. **Disconnect** ends access immediately.
+- **Local Skills library.** Open **Skills** from the orb menu or **Settings → Commands → Skills library** to create, import, compare (**Side by side** or **Line by line**), export, and delete skill folders containing `SKILL.md` without running scripts. Skills can be shared with an agent to propose changes.
+- **No screenshots.** **Settings → Behavior → No screenshots** omits chosen apps from new screenshots (tasks, Shelf, cards).
+
+#### Changed
+
+- **Task boundaries.** Tasks are meant to stop before sending, buying, deleting, publishing, overwriting, or entering a password, and may miss an unlabeled button. Mouse movement, key presses, or screen lock also end the task. **Always off limits** blocks browsers, terminals, Finder, System Settings, password managers, and agent apps.
+- **Terminals and chats.** Hyperglide asks for approval before pasting and before pressing Return in terminals, including Rex and Herdr. T3 Code and Claude chats stop before Return.
+- **Cues and voice.** Sketch and pen arrows look more hand-drawn, and voice transitions preserve quiet starts.
+
+#### Fixed
+
+- Improved handling of on-screen text and Shelf requests.
+- Improved click recognition in Calculator.
+- Folder import skips macOS metadata files, and Settings asks macOS to exclude its window from capture when **Agents** is present.
+
+#### Known limits
+
+- One phone task in Calculator was checked, and the card stayed without an image throughout. Other apps, image cards, and full live media protection are not yet verified.
+- **Remote access** turns off on every Hyperglide or Mac restart, requires turning off **Ask before every external change** (also affects your own tasks), and keeps the screen awake without changing lock settings.
+- If a protected app runs during any part of a recording, the entire Astra clip has no audio. Changing the list during recording discards the clip. The app's text can still reach the selected AI model.
+- Tasks require **Claude Code 2.1.358+** in **T3 Code**. Hyperglide itself still cannot run skills.
+- The first T3 thread after updating may once show an MCP start error (**Restart agent session** resolves it).
+
 ### Preview 10 - 2026-12-25 (build 39)
 
 #### Added

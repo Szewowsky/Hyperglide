@@ -61,6 +61,7 @@ struct CommandPanelView: View {
             && !model.phase.isBusy
             && model.confirmation == nil
             && model.appleSpeechRequestID == nil
+            && model.skillStartCard == nil
             && model.handoverOffer == nil
             && model.clipStatus == nil
             && !(model.isListening && model.isPushToTalkSession)
@@ -69,7 +70,7 @@ struct CommandPanelView: View {
             && (model.surface != .finished || model.latestReply != nil)
         let substitutionLine = (surface != .confirming && surface != .resting && surface != .clip)
             ? model.substitutionText() : nil
-        VStack(spacing: 0) {
+        let rows = VStack(spacing: 0) {
             if model.usesHybridCard && model.latestReply != nil {
                 HybridCommandBar(model: model, controlHeight: controlHeight)
             } else if model.newThreadNotice && model.surface != .resting {
@@ -92,17 +93,37 @@ struct CommandPanelView: View {
             }
             if model.usesHybridCard, model.checkingModelID == nil, let hint = model.setupHint,
                !model.phase.isBusy, !model.isListening, model.confirmation == nil,
-               model.appleSpeechRequestID == nil, model.handoverOffer == nil, model.clipStatus == nil {
+               model.appleSpeechRequestID == nil, model.skillStartCard == nil,
+               model.handoverOffer == nil, model.clipStatus == nil {
                 CommandBarHint(text: hint, actionTitle: model.setupHintActionTitle,
                                actionHintKey: model.setupHintActionHintKey, onAction: model.onSetupHintAction)
                     .padding(.bottom, CommandPanelView.sheetBottom)
                     .transition(.identity)
             }
+            if model.isShowingSkillSlash {
+                CommandBarSkillSlashList(
+                    state: model.skillSlash,
+                    onSelect: model.onSkillSlashSelect
+                )
+                .transition(.identity)
+            }
             if !model.usesHybridCard && model.sheetIsVisible {
                 CommandBarSheet(model: model, meter: meter)
                     .transition(.identity)
             }
+            if let task = model.remoteTask, model.surface == .working {
+                CommandBarSubstitutionRow(text: task.title, hybrid: false)
+                CommandBarSubstitutionRow(text: L10n.tr("task.bar.mouse"), hybrid: false, symbol: "computermouse")
+            } else if model.remoteTask != nil, model.surface == .finished, model.latestReply != nil {
+                CommandBarSubstitutionRow(text: L10n.tr("task.bar.share"), hybrid: model.usesHybridCard, symbol: "link")
+            }
+            if model.showsAccess {
+                CommandBarAccessRow(minutes: model.remoteAccess?.minutesLeft, action: model.onTurnOffAccess)
+                    .transition(.identity)
+            }
         }
+        let limit = model.showsAccess && model.showsHistory ? model.maxCardHeight + CommandBarAccessRow.height : nil
+        CommandBarHeight(limit: limit) { rows }
         .frame(width: model.width)
         .background {
             if model.usesHybridCard {
@@ -117,7 +138,6 @@ struct CommandPanelView: View {
                     .overlay(shape.strokeBorder(.white.opacity(0.13), lineWidth: 0.75))
             }
         }
-        .fixedSize(horizontal: false, vertical: true)
         // The window follows this height (a preference key never reached the window here).
         .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { height in
             model.onContentHeightChange(height)
@@ -128,12 +148,26 @@ struct CommandPanelView: View {
         // being centered and cut off at the top.
         .frame(maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: model.displayAnchor.alignment)
         .inWindowHintHost(host: hintHost, pointer: pointer)
-        .inWindowHintsDisabled(surface == .confirming)
+        .inWindowHintsDisabled(surface == .confirming || model.isShowingSkillSlash)
         .coordinateSpace(name: CommandBarPointer.space)
         .environmentObject(pointer)
         .followsLook()
         .environment(\.colorScheme, .dark)
         .environment(\.commandBarAnimates, model.isOnScreen)
+    }
+}
+
+/// Propose the available height to the stack, but let a short conversation use only what it needs.
+/// With no limit the stack chooses its natural height, as with vertical fixedSize.
+private struct CommandBarHeight: Layout {
+    let limit: CGFloat?
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        subviews[0].sizeThatFits(.init(width: proposal.width, height: limit))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews[0].place(at: bounds.origin, proposal: .init(width: bounds.width, height: limit))
     }
 }
 
@@ -384,7 +418,13 @@ private struct CommandBarStatusRow: View {
         case .error:
             if case .unknownCritical = model.errorKind { return .notice }
             return .error
-        case .finished: return model.outcome == .stopped ? .stopped : .check
+        case .finished:
+            switch model.remoteTask?.state {
+            case .yourTurn: return .hand
+            case .error: return .error
+            case .interrupted: return .stopped
+            default: return model.outcome == .stopped ? .stopped : .check
+            }
         default:
             switch model.phase {
             case .acting: return .arc
@@ -488,6 +528,9 @@ private struct CommandBarFieldRow: View {
                     fontSize: 15,
                     onReturn: { model.onReturn() },
                     onEscape: { model.onEscape() },
+                    onMoveUp: { model.onSkillSlashMove(-1) },
+                    onMoveDown: { model.onSkillSlashMove(1) },
+                    onTab: { model.onSkillSlashTab() },
                     onEdit: { model.onTextEdited() },
                     onCreate: {
                         model.textField = $0
@@ -1038,6 +1081,18 @@ private struct CommandBarSheet: View {
                         )
                         .id(standbyCard.id)
                         .transition(.identity)
+                    } else if let skillCard = model.skillStartCard {
+                        CommandBarSkillStartCard(
+                            card: skillCard,
+                            showsEscapeKey: model.panelIsKey,
+                            showsStop: model.phase.isBusy,
+                            focus: model.skillStartFocus,
+                            onStop: model.onStop,
+                            onMinimize: model.onMinimize,
+                            onAnswer: model.onSkillStartAnswer
+                        )
+                        .id(skillCard.id)
+                        .transition(.identity)
                     } else if let question = model.confirmation {
                         let confirmationID = model.confirmationID ?? UUID()
                         VStack(spacing: 0) {
@@ -1495,15 +1550,43 @@ struct CommandBarHandoverDivider: View {
     }
 }
 
+/// Remote access while it is on, with the button that ends it: the same words as under the orb.
+struct CommandBarAccessRow: View {
+    static let height: CGFloat = 36
+    /// Room for it in either language, with eight hours left.
+    static let leastWidth: CGFloat = 288
+
+    let minutes: Int?
+    let action: () -> Void
+    @ObservedObject private var l10n = AppLocalization.shared
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Image(systemName: RemoteAccessSign.symbol).font(.system(size: 11, weight: .semibold)).foregroundStyle(Color.uiSoft)
+                .frame(width: CommandPanelView.glyphWidth).padding(.trailing, CommandPanelView.glyphGap).accessibilityHidden(true)
+            OrbAccessRow.text(minutes: minutes).layoutPriority(1)
+            Spacer(minLength: CommandPanelView.controlGap)
+            CommandBarTextButton(title: l10n.tr("remote.turn_off"), prominent: false, action: action)
+                .accessibilityLabel(l10n.tr("remote.turn_off.a11y"))
+        }
+        .padding(.leading, CommandPanelView.leadingPadding)
+        .padding(.trailing, CommandPanelView.controlTrailing)
+        .frame(height: Self.height)
+        .overlay(alignment: .top) { Rectangle().fill(SettingsTheme.hairline).frame(height: 1).accessibilityHidden(true) }
+        .accessibilityElement(children: .contain)
+    }
+}
+
 /// Subtle footer row naming the active plan-limit substitute (under controls, above History when shown).
 struct CommandBarSubstitutionRow: View {
     let text: String
     let hybrid: Bool
     var hasSheetBelow = false
+    var symbol = "arrow.turn.down.right"
 
     var body: some View {
         HStack(spacing: 6) {
-            Image(systemName: "arrow.turn.down.right")
+            Image(systemName: symbol)
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(SettingsTheme.inkSecondary)
                 .accessibilityHidden(true)
@@ -2244,9 +2327,9 @@ private struct ConsentPromptSections {
                 windows.append(item)
             case .field(let kind):
                 switch kind {
-                case .recipient:
+                case .recipient, .object:
                     recipients.append(item)
-                case .amount, .subject:
+                case .amount, .extent, .subject, .attachment:
                     summaryFields.append(item)
                 case .file:
                     files.append(item)
@@ -3391,8 +3474,7 @@ struct CommandBarFadingScroll<Content: View>: View {
     let pinnedID: UUID?
     @ViewBuilder let content: () -> Content
     @State private var contentHeight: CGFloat = 0
-    @State private var showTopFade = false
-    @State private var showBottomFade = false
+    @State private var edges = Edges()
     private let space = "commandBarScroll"
 
     static func edges(offset: CGFloat, contentHeight: CGFloat, maxHeight: CGFloat) -> Edges {
@@ -3401,7 +3483,8 @@ struct CommandBarFadingScroll<Content: View>: View {
     }
 
     var body: some View {
-        let overflows = contentHeight > maxHeight
+        let height = min(max(contentHeight, 1), maxHeight)
+        let overflows = edges.top || edges.bottom
         ScrollViewReader { proxy in
             ScrollView(.vertical) {
                 content()
@@ -3413,24 +3496,23 @@ struct CommandBarFadingScroll<Content: View>: View {
                     .onGeometryChange(for: Edges.self, of: { proxy in
                         Self.edges(offset: proxy.frame(in: .named(space)).minY,
                                    contentHeight: proxy.size.height,
-                                   maxHeight: maxHeight)
-                    }) { edges in
-                        if showTopFade != edges.top { showTopFade = edges.top }
-                        if showBottomFade != edges.bottom { showBottomFade = edges.bottom }
-                    }
+                                   maxHeight: proxy.bounds(of: .named(space))?.height ?? maxHeight)
+                    }) { edges = $0 }
             }
             .coordinateSpace(name: space)
             .scrollIndicators(overflows ? .automatic : .never)
             .scrollDisabled(!overflows)
-            .frame(height: min(max(contentHeight, 1), maxHeight))
+            // The stack gives history what remains after every other row, including remote access.
+            .frame(minHeight: 1, idealHeight: height, maxHeight: height)
+            .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { _ in scrollToPinned(proxy) }
             .mask {
                 VStack(spacing: 0) {
-                    if overflows && showTopFade {
+                    if edges.top {
                         LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
                             .frame(height: fade)
                     }
                     Color.black
-                    if overflows && showBottomFade {
+                    if edges.bottom {
                         LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
                             .frame(height: fade)
                     }
@@ -3439,7 +3521,6 @@ struct CommandBarFadingScroll<Content: View>: View {
             .onAppear { scrollToPinned(proxy) }
             .onChange(of: pinnedID) { scrollToPinned(proxy) }
             .onChange(of: contentHeight) { scrollToPinned(proxy) }
-            .onChange(of: maxHeight) { scrollToPinned(proxy) }
         }
     }
 
@@ -3513,6 +3594,9 @@ struct CommandPanelTextField: NSViewRepresentable {
     var fontSize: CGFloat = 15
     let onReturn: () -> Void
     let onEscape: () -> Void
+    var onMoveUp: () -> Bool = { false }
+    var onMoveDown: () -> Bool = { false }
+    var onTab: () -> Bool = { false }
     var onEdit: () -> Void = {}
     let onCreate: (NSTextField) -> Void
 
@@ -3580,9 +3664,299 @@ struct CommandPanelTextField: NSViewRepresentable {
             case #selector(NSResponder.cancelOperation(_:)):
                 parent.onEscape()
                 return true
+            case #selector(NSResponder.moveUp(_:)):
+                return parent.onMoveUp()
+            case #selector(NSResponder.moveDown(_:)):
+                return parent.onMoveDown()
+            case #selector(NSResponder.insertTab(_:)):
+                return parent.onTab()
             default:
                 return false
             }
         }
+    }
+}
+
+// MARK: - Skill Start Card (§8) & Local Slash List (Preview 11, ticket 14)
+
+/// Local `/` filtered list of verified skills. Always hidden from external capture (`sharingType = .none`).
+/// Uses zero `.help()` / `toolTip` so macOS never spawns a separate tooltip window.
+private struct CommandBarSkillSlashList: View {
+    let state: SkillSlashListState
+    let onSelect: (SkillSlashCandidate) -> Void
+    @ObservedObject private var l10n = AppLocalization.shared
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Rectangle()
+                .fill(SettingsTheme.hairline)
+                .frame(height: 1)
+                .padding(.horizontal, CommandPanelView.leadingPadding)
+                .accessibilityHidden(true)
+
+            if let notice = state.notice {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Color.uiNotice)
+                        .accessibilityHidden(true)
+                    Text(notice)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(SettingsTheme.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.horizontal, CommandPanelView.leadingPadding)
+                .padding(.vertical, 10)
+            } else if state.items.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 12))
+                        .foregroundStyle(SettingsTheme.inkSecondary)
+                        .accessibilityHidden(true)
+                    Text(l10n.tr("skills.slash.empty"))
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(SettingsTheme.inkSecondary)
+                }
+                .padding(.horizontal, CommandPanelView.leadingPadding)
+                .padding(.vertical, 10)
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView(.vertical) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(Array(state.items.enumerated()), id: \.element.id) { index, item in
+                                let isSelected = state.selectedIndex == index
+                                Button {
+                                    onSelect(item)
+                                } label: {
+                                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                        Text("/\(item.name)")
+                                            .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                                            .foregroundStyle(SettingsTheme.ink)
+                                            .lineLimit(1)
+                                        Text(item.description)
+                                            .font(.system(size: 11.5))
+                                            .foregroundStyle(SettingsTheme.inkSecondary)
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                        Text("v\(item.revision)")
+                                            .font(.system(size: 11, weight: .medium).monospacedDigit())
+                                            .foregroundStyle(SettingsTheme.inkSecondary)
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 7)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .fill(isSelected ? SettingsTheme.rowActive : .clear)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .strokeBorder(isSelected ? Color.uiAccent : .clear, lineWidth: 1)
+                                    )
+                                    .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                }
+                                .id(item.id)
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("/\(item.name), \(item.description), v\(item.revision)")
+                                .accessibilityAddTraits(isSelected ? .isSelected : [])
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                    }
+                    .frame(maxHeight: 220)
+                    .onChange(of: state.selectedIndex) { _, newValue in
+                        guard let newValue, state.items.indices.contains(newValue) else { return }
+                        withAnimation(nil) {
+                            proxy.scrollTo(state.items[newValue].id, anchor: nil)
+                        }
+                    }
+                }
+            }
+
+            Rectangle()
+                .fill(SettingsTheme.hairline)
+                .frame(height: 1)
+                .padding(.horizontal, CommandPanelView.leadingPadding)
+                .accessibilityHidden(true)
+
+            HStack(spacing: 10) {
+                HStack(spacing: 4) {
+                    Image(systemName: "eye.slash.fill")
+                        .font(.system(size: 10))
+                        .accessibilityHidden(true)
+                    Text(l10n.tr("bar.confirm.private_badge"))
+                }
+                .foregroundStyle(SettingsTheme.inkSecondary)
+                Spacer(minLength: 8)
+                Text(l10n.tr("skills.slash.keys_hint"))
+                    .foregroundStyle(SettingsTheme.inkSecondary)
+            }
+            .font(.system(size: 11))
+            .padding(.horizontal, CommandPanelView.leadingPadding)
+            .padding(.vertical, 7)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(l10n.tr("skills.slash.a11y"))
+    }
+}
+
+/// Public skill start consent card on the command bar (spec v6 §8).
+/// Shows ONLY:
+/// - fixed action name (`skills.start_card.title`)
+/// - source type and material count (`SkillPublicSummary`)
+/// - fixed one-time consent & privacy lines
+/// Never displays skill names, descriptions, targets, arguments, accounts, secrets, or field values.
+/// Hidden from external recordings by default; Return and voice never approve.
+private struct CommandBarSkillStartCard: View {
+    let card: SkillStartConsentCard
+    let showsEscapeKey: Bool
+    let showsStop: Bool
+    let focus: SkillStartConsentButton?
+    let onStop: () -> Void
+    let onMinimize: () -> Void
+    let onAnswer: (UUID, Bool) -> Void
+    @ObservedObject private var l10n = AppLocalization.shared
+
+    private var title: String { l10n.tr(card.opensReview ? "skills.agent.card.title" : "skills.start_card.title") }
+    private var startTitle: String { l10n.tr(card.opensReview ? "skills.agent.card.open" : "skills.run.start") }
+
+    private var scopeAttributedText: AttributedString {
+        let full = l10n.format(card.opensReview ? "skills.agent.card.scope" : "bar.confirm.scope_note", String(Int(CommandPanelController.confirmTimeout)))
+        var result = AttributedString(full)
+        result.font = .system(size: 11.5, weight: .regular)
+        result.foregroundColor = SettingsTheme.inkSecondary
+        let lead = l10n.tr("bar.confirm.one_time_badge") + "."
+        if let range = result.range(of: lead) {
+            result[range].font = .system(size: 11.5, weight: .medium)
+            result[range].foregroundColor = SettingsTheme.ink
+        }
+        return result
+    }
+
+    private var refusalText: String {
+        if let voice = card.voiceRefusal, !voice.isEmpty { return voice }
+        return l10n.format("bar.confirm.attempt_refused_no_return", startTitle)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .top, spacing: 0) {
+                Image(systemName: "questionmark.circle.fill")
+                    .font(.system(size: 16))
+                    .foregroundStyle(Color.uiNotice)
+                    .frame(width: CommandPanelView.glyphWidth)
+                    .padding(.top, 2)
+                    .padding(.leading, ConsentCardMetrics.inset)
+                    .padding(.trailing, CommandPanelView.glyphGap)
+                    .accessibilityHidden(true)
+                Text(title)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(SettingsTheme.ink)
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityAddTraits(.isHeader)
+                HStack(spacing: 6) {
+                    if showsStop {
+                        CommandBarQuietStopButton(action: onStop)
+                    }
+                    CommandBarQuietMinimizeButton(action: onMinimize)
+                }
+                .fixedSize()
+                .padding(.leading, 8)
+            }
+            .padding(.trailing, ConsentCardMetrics.inset)
+
+            VStack(alignment: .leading, spacing: 0) {
+                if card.privateInCapture {
+                    HStack(spacing: 6) {
+                        Image(systemName: "eye.slash.fill")
+                            .font(.system(size: 11))
+                            .accessibilityHidden(true)
+                        Text(l10n.tr("bar.confirm.private_badge"))
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .foregroundStyle(SettingsTheme.inkSecondary)
+                    .padding(.top, ConsentCardMetrics.titleToBadgeGap)
+                    .accessibilityElement(children: .combine)
+                }
+
+                // Strictly public metadata only (spec v6 §8): fixed source type + material count.
+                Text(card.summary.text)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(SettingsTheme.ink)
+                    .monospacedDigit()
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, ConsentCardMetrics.titleToFirstGroup)
+
+                Text(l10n.tr("skills.start_card.private_hint"))
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(SettingsTheme.inkSecondary)
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, ConsentCardMetrics.rowGap)
+
+                Text(scopeAttributedText)
+                    .lineSpacing(1.5)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, ConsentCardMetrics.contentToScopeGap)
+
+                ZStack(alignment: .leading) {
+                    // Always reserved so buttons never shift when an attempt is refused.
+                    CommandBarAttemptRefusedNote(text: l10n.format("bar.confirm.attempt_refused_no_return", startTitle))
+                        .opacity(0)
+                        .accessibilityHidden(true)
+                    if let voice = card.voiceRefusal, !voice.isEmpty {
+                        CommandBarAttemptRefusedNote(text: voice)
+                    } else if card.attemptRefused {
+                        CommandBarAttemptRefusedNote(text: refusalText)
+                    }
+                }
+                .padding(.top, ConsentCardMetrics.rowGap)
+
+                HStack(spacing: 8) {
+                    Spacer(minLength: 0)
+                    CommandBarTextButton(
+                        title: l10n.tr(card.opensReview ? "mcp.card.decline" : "bar.confirm.cancel"),
+                        prominent: false,
+                        key: showsEscapeKey ? "Esc" : nil,
+                        action: { onAnswer(card.id, false) }
+                    )
+                    .overlay {
+                        if focus == .cancel {
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.9), lineWidth: 2)
+                                .padding(-2)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                    // No Return shortcut badge: Return never approves a skill start.
+                    CommandBarTextButton(
+                        title: startTitle,
+                        prominent: true,
+                        key: nil,
+                        action: { onAnswer(card.id, true) }
+                    )
+                    .overlay {
+                        if focus == .start {
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.9), lineWidth: 2)
+                                .padding(-2)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                    .accessibilityHint(l10n.tr(card.opensReview ? "skills.agent.card.hint" : "bar.confirm.continue_hint_no_return"))
+                }
+                .padding(.top, ConsentCardMetrics.scopeToButtonsGap)
+            }
+            .padding(.leading, ConsentCardMetrics.textLeading)
+            .padding(.trailing, ConsentCardMetrics.inset)
+        }
+        .padding(.top, ConsentCardMetrics.inset)
+        .padding(.bottom, ConsentCardMetrics.inset)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(title)
     }
 }

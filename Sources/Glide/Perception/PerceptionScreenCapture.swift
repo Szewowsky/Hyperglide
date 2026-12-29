@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import CoreImage
 import CoreMedia
 import CoreVideo
@@ -25,6 +26,17 @@ protocol PerceptionScreenCaptureBackend: AnyObject {
                      crop: CGRect?,
                      encoder: PerceptionJPEGEncoder,
                      perfSlot: PerfTrace.Slot) async -> Data?
+    /// For a task from an agent. `isAllowed` is asked again after every wait: a step that isn't allowed any more doesn't begin.
+    func captureOnce(key: PerceptionScreenCapture.StreamKey, crop: CGRect?, encoder: PerceptionJPEGEncoder, perfSlot: PerfTrace.Slot,
+                     isAllowed: @MainActor () -> Bool) async -> Data?
+}
+
+extension PerceptionScreenCaptureBackend {
+    func captureOnce(key: PerceptionScreenCapture.StreamKey, crop: CGRect?, encoder: PerceptionJPEGEncoder, perfSlot: PerfTrace.Slot,
+                     isAllowed: @MainActor () -> Bool) async -> Data? {
+        guard isAllowed() else { return nil }
+        return await captureOnce(key: key, crop: crop, encoder: encoder, perfSlot: perfSlot)
+    }
 }
 
 /// Screenshots for observations.
@@ -36,6 +48,9 @@ protocol PerceptionScreenCaptureBackend: AnyObject {
 /// stream is stopped when the task finishes (or after `idleTimeout` when the opt-in
 /// `keepScreenStreamWarm` flag is enabled) and restarted on demand.
 ///
+/// What a picture may show comes from `ScreenshotRules`, asked before every picture. One taken under rules that changed meanwhile
+/// is thrown away, wherever it got to.
+///
 /// Callers must check Screen Recording permission first; this type never prompts.
 @MainActor
 final class PerceptionScreenCapture {
@@ -43,6 +58,12 @@ final class PerceptionScreenCapture {
         var displayID: CGDirectDisplayID
         var width: Int
         var height: Int
+        /// What it may show, and the version of the rules that said so. Other rules make it another stream.
+        var scope = PictureScope.everythingButHyperglide
+        var rulesVersion: UInt64 = 0
+        /// The display's size in points, for a picture of listed apps only: without an explicit area macOS starts such a picture at
+        /// the corner of a window, not of the display, and every click would be off.
+        var area: CGSize?
     }
 
     typealias Sleep = @MainActor (Duration) async throws -> Void
@@ -56,11 +77,14 @@ final class PerceptionScreenCapture {
 
     private(set) static var instanceCount = 0
 
+    /// nil: pictures of the whole screen, whatever the switches say. Only with a made-up system: the real one needs rules.
+    let rules: ScreenshotRules?
+    private var rulesSubscription: AnyCancellable?
     private let backend: any PerceptionScreenCaptureBackend
     private let sleep: Sleep
     private let keepWarmDuringIdle: @MainActor () -> Bool
     private let frames = PerceptionFrameStore()
-    private let encoder = PerceptionJPEGEncoder()
+    private let encoder: PerceptionJPEGEncoder
     private let sampleQueue = DispatchQueue(label: "app.hyperglide.perception.frames", qos: .userInitiated)
 
     private(set) var isEnabled = false
@@ -75,21 +99,24 @@ final class PerceptionScreenCapture {
     private var idleTask: Task<Void, Never>?
     private var lastFailure: (key: StreamKey, uptime: TimeInterval)?
 
-    convenience init() {
-        self.init(backend: LivePerceptionScreenCaptureBackend())
+    convenience init(rules: ScreenshotRules) {
+        self.init(backend: LivePerceptionScreenCaptureBackend(), rules: rules)
     }
 
     /// - Parameters:
     ///   - keepWarmDuringIdle: Keeping `SCStream` open during `.idle` keeps macOS's screen
     ///     capture session (and menu bar indicator) alive for `idleTimeout`, so it stays
     ///     off unless opted into (`defaults write app.hyperglide.mac keepScreenStreamWarm -bool YES`).
-    init(backend: any PerceptionScreenCaptureBackend,
+    init(backend: any PerceptionScreenCaptureBackend, rules: ScreenshotRules? = nil, encoder: PerceptionJPEGEncoder = PerceptionJPEGEncoder(),
          sleep: @escaping Sleep = { try await Task.sleep(for: $0) },
          keepWarmDuringIdle: @escaping @MainActor () -> Bool = { UserDefaults.standard.bool(forKey: "keepScreenStreamWarm") }) {
         Self.instanceCount += 1
         self.backend = backend
+        self.rules = rules
+        self.encoder = encoder
         self.sleep = sleep
         self.keepWarmDuringIdle = keepWarmDuringIdle
+        rulesSubscription = rules?.changes.sink { [weak self] in self?.dropStreamOfOtherRules() }
     }
 
     func waitForLifecycle() async {
@@ -154,10 +181,27 @@ final class PerceptionScreenCapture {
     ///   cropped to the front window (`WindowCrop`). The stream keeps capturing the whole display either way.
     /// - Parameter startStreamIfNeeded: False for one-off captures (such as notes) that should reuse an
     ///   already warm matching stream and share display/encoder caches without launching a new stream.
+    /// - Parameter encoder: Another one than the model's pictures get, with a `taskPicture` only.
+    /// - Parameter isStillAllowed: What else has to hold with a `taskPicture`, up to the moment of the shot.
     /// - Parameter perfSlot: Whose interaction the encoding time counts for.
     func jpeg(displayID: CGDirectDisplayID, canvas: Canvas, crop: CGRect? = nil, notBefore: UInt64,
-              startStreamIfNeeded: Bool = true, perfSlot: PerfTrace.Slot = .agent) async -> Data? {
-        let key = Self.key(displayID: displayID, canvas: canvas)
+              startStreamIfNeeded: Bool = true, perfSlot: PerfTrace.Slot = .agent,
+              taskPicture: TaskPicture? = nil, encoder: PerceptionJPEGEncoder? = nil,
+              isStillAllowed: @MainActor () -> Bool = { true }) async -> Data? {
+        // A task needs the current list from macOS on EVERY shot, even with a warm stream of the same display.
+        if let taskPicture {
+            guard case let .visible(pid, scope, version) = taskPicture, pid > 0,
+                  case let .only(apps) = scope, apps.count == 1, let rules, rules.taskVersion == version,
+                  !Task.isCancelled else { return nil }
+            let key = key(displayID: displayID, canvas: canvas, scope: scope)
+            let data = await backend.captureOnce(key: key, crop: crop, encoder: encoder ?? self.encoder, perfSlot: perfSlot) {
+                rules.taskVersion == version && isStillAllowed() && !Task.isCancelled
+            }
+            return rules.taskVersion == version && !Task.isCancelled ? data : nil
+        }
+        let key = key(displayID: displayID, canvas: canvas)
+        dropStreamOfOtherRules()
+        guard key.scope != .nothing else { return nil }
         if isEnabled && startStreamIfNeeded {
             ensureStream(key)
             scheduleIdleStop()
@@ -174,11 +218,32 @@ final class PerceptionScreenCapture {
                     defer { PerfTrace.end(encode) }
                     return encoder.jpeg(from: frame.buffer, size: size, crop: crop)
                 }.value
-                if let data { return data }
+                if let data { return isCurrent(key) ? data : nil }
             }
         }
-        guard !Task.isCancelled else { return nil }
-        return await backend.captureOnce(key: key, crop: crop, encoder: encoder, perfSlot: perfSlot)
+        guard !Task.isCancelled, isCurrent(key) else { return nil }
+        let data = await backend.captureOnce(key: key, crop: crop, encoder: self.encoder, perfSlot: perfSlot)
+        return isCurrent(key) ? data : nil
+    }
+
+    /// No switch changed since `key` was made.
+    private func isCurrent(_ key: StreamKey) -> Bool { key.rulesVersion == rules?.version ?? 0 }
+
+    /// Ends a stream, running or still starting, that shows something else than a picture may show now. Its frames go at once.
+    private func dropStreamOfOtherRules() {
+        guard let rules, let key = requestedKey ?? streamKey,
+              !isCurrent(key) || key.scope != rules.scope else { return }
+        requestedKey = nil
+        frames.invalidate(generation: generation)
+        enqueueLifecycle { await $0.tearDownStream() }
+    }
+
+    /// The steps of one picture: what it may show, the shot, the JPEG. After a loss meanwhile the next one doesn't begin.
+    static func shoot<Filter>(isAllowed: @MainActor () -> Bool, filter: @MainActor () async -> Filter?,
+                              capture: @MainActor (Filter) async throws -> CGImage, encode: @MainActor (CGImage) async -> Data?) async -> Data? {
+        guard let filter = await filter(), isAllowed() else { return nil }
+        guard let image = try? await capture(filter), isAllowed() else { return nil }
+        return await encode(image)
     }
 
     // MARK: - Stream lifecycle
@@ -268,13 +333,19 @@ final class PerceptionScreenCapture {
         }
     }
 
-    private static func key(displayID: CGDirectDisplayID, canvas: Canvas) -> StreamKey {
-        StreamKey(displayID: displayID,
-                  width: max(1, Int(canvas.size.width.rounded())),
-                  height: max(1, Int(canvas.size.height.rounded())))
+    private func key(displayID: CGDirectDisplayID, canvas: Canvas, scope: PictureScope? = nil) -> StreamKey {
+        var key = StreamKey(displayID: displayID,
+                            width: max(1, Int(canvas.size.width.rounded())),
+                            height: max(1, Int(canvas.size.height.rounded())))
+        if let rules {
+            key.scope = scope ?? rules.scope
+            key.rulesVersion = rules.version
+        }
+        if case .only = key.scope { key.area = canvas.displayFrame.size }
+        return key
     }
 
-    fileprivate static func configuration(for key: StreamKey, streaming: Bool) -> SCStreamConfiguration {
+    static func configuration(for key: StreamKey, streaming: Bool) -> SCStreamConfiguration {
         let configuration = SCStreamConfiguration()
         // ScreenCaptureKit scales to the canvas size on the GPU.
         configuration.width = key.width
@@ -283,6 +354,7 @@ final class PerceptionScreenCapture {
         configuration.colorSpaceName = CGColorSpace.sRGB
         configuration.showsCursor = true
         configuration.capturesAudio = false
+        if let area = key.area { configuration.sourceRect = CGRect(origin: .zero, size: area) }
         if streaming {
             configuration.queueDepth = 3
             configuration.minimumFrameInterval = CMTime(value: 1, timescale: framesPerSecond)
@@ -320,7 +392,7 @@ private final class LivePerceptionScreenCaptureBackend: PerceptionScreenCaptureB
     private var content: SCShareableContent?
     private var ownApp: SCRunningApplication?
     private var contentUptime: TimeInterval = 0
-    private var contentTask: Task<Void, Never>?
+    private var contentTask: Task<SCShareableContent?, Never>?
 
     func invalidateDisplays() {
         content = nil
@@ -331,9 +403,8 @@ private final class LivePerceptionScreenCaptureBackend: PerceptionScreenCaptureB
                      generation: UInt64,
                      sampleQueue: DispatchQueue,
                      onStop: @escaping @Sendable (UInt64) -> Void) async -> (any PerceptionStreamHandle)? {
-        guard let target = await captureTarget(for: key.displayID) else { return nil }
+        guard let filter = await filter(for: key) else { return nil }
         let output = PerceptionStreamOutput(store: frames, generation: generation, onStop: onStop)
-        let filter = SCContentFilter(display: target.display, excludingApplications: target.excludedApps, exceptingWindows: [])
         let newStream = SCStream(filter: filter,
                                  configuration: PerceptionScreenCapture.configuration(for: key, streaming: true),
                                  delegate: output)
@@ -350,18 +421,36 @@ private final class LivePerceptionScreenCaptureBackend: PerceptionScreenCaptureB
                      crop: CGRect?,
                      encoder: PerceptionJPEGEncoder,
                      perfSlot: PerfTrace.Slot) async -> Data? {
-        guard let target = await captureTarget(for: key.displayID) else { return nil }
-        let filter = SCContentFilter(display: target.display, excludingApplications: target.excludedApps, exceptingWindows: [])
-        let configuration = PerceptionScreenCapture.configuration(for: key, streaming: false)
-        do {
-            let image = PerceptionImageBox(image: try await SCScreenshotManager.captureImage(contentFilter: filter,
-                                                                                             configuration: configuration))
+        await captureOnce(key: key, crop: crop, encoder: encoder, perfSlot: perfSlot, isAllowed: { true })
+    }
+
+    func captureOnce(key: PerceptionScreenCapture.StreamKey, crop: CGRect?, encoder: PerceptionJPEGEncoder, perfSlot: PerfTrace.Slot,
+                     isAllowed: @MainActor () -> Bool) async -> Data? {
+        await PerceptionScreenCapture.shoot(isAllowed: isAllowed, filter: { await filter(for: key) }, capture: { filter in
+            try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: PerceptionScreenCapture.configuration(for: key, streaming: false))
+        }, encode: { image in
+            let image = PerceptionImageBox(image: image)
             return await Task.detached(priority: .userInitiated) {
                 let encode = PerfTrace.begin(.jpegEncode, slot: perfSlot)
                 defer { PerfTrace.end(encode) }
                 return encoder.jpeg(from: image.image, crop: crop)
             }.value
-        } catch {
+        })
+    }
+
+    /// The one place where a decision becomes a filter. nil: no picture.
+    private func filter(for key: PerceptionScreenCapture.StreamKey) async -> SCContentFilter? {
+        switch key.scope {
+        case .everythingButHyperglide:
+            guard let target = await captureTarget(for: key.displayID) else { return nil }
+            return SCContentFilter(display: target.display, excludingApplications: target.excludedApps, exceptingWindows: [])
+        case .only:
+            // Read now, never from the cache: an app that started since then would be missing.
+            guard let content = await refreshContent(),
+                  let display = content.displays.first(where: { $0.displayID == key.displayID }),
+                  let apps = key.scope.picked(from: content.applications, processID: \.processID, bundleID: \.bundleIdentifier) else { return nil }
+            return SCContentFilter(display: display, including: apps, exceptingWindows: [])
+        case .nothing:
             return nil
         }
     }
@@ -379,19 +468,19 @@ private final class LivePerceptionScreenCaptureBackend: PerceptionScreenCaptureB
         return CaptureTarget(display: display, excludedApps: ownApp.map { [$0] } ?? [])
     }
 
-    /// Fetches the display and app lists; concurrent callers share one request.
-    private func refreshContent() async {
-        if let pending = contentTask {
-            await pending.value
-            return
-        }
+    /// Fetches the display and app lists; concurrent callers share one request. nil when macOS didn't answer.
+    @discardableResult
+    private func refreshContent() async -> SCShareableContent? {
+        if let pending = contentTask { return await pending.value }
         let task = Task { [weak self] in
             let fresh = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
             self?.applyContent(fresh)
+            return fresh
         }
         contentTask = task
-        await task.value
+        let fresh = await task.value
         contentTask = nil
+        return fresh
     }
 
     private func applyContent(_ fresh: SCShareableContent?) {
@@ -562,7 +651,7 @@ private final class PerceptionStreamOutput: NSObject, SCStreamOutput, SCStreamDe
 // MARK: - JPEG encoding
 
 /// Converts frames to JPEG with one shared CIContext. Thread-safe; used from background tasks.
-final class PerceptionJPEGEncoder: @unchecked Sendable {
+class PerceptionJPEGEncoder: @unchecked Sendable {
     static let defaultQuality: CGFloat = 0.55
 
     private let context = CIContext(options: [.cacheIntermediates: false])
@@ -610,7 +699,9 @@ final class PerceptionJPEGEncoder: @unchecked Sendable {
         return jpeg(from: part)
     }
 
-    func jpeg(from image: CGImage) -> Data? {
+    func jpeg(from image: CGImage) -> Data? { jpeg(from: image, quality: quality) }
+
+    func jpeg(from image: CGImage, quality: CGFloat) -> Data? {
         let data = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(data as CFMutableData, "public.jpeg" as CFString, 1, nil) else {
             return nil

@@ -17,6 +17,7 @@ final class OrbController: NSObject {
     /// What the main shortcut does.
     private let toggleBar: @MainActor () -> Void
     private let openAppearance: @MainActor () -> Void
+    private let openSkills: @MainActor () -> Void
     private let offscreen: Bool
 
     let stage = OrbStageModel()
@@ -35,6 +36,14 @@ final class OrbController: NSObject {
     var announce: @MainActor (String) -> Void = { text in
         NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested,
                              userInfo: [.announcement: text, .priority: NSAccessibilityPriorityLevel.medium.rawValue])
+    }
+    /// Presses in every window: of other apps and of Hyperglide's own.
+    var watchPresses: (@escaping (NSEvent) -> Void) -> [Any] = { handle in
+        [NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown, handler: handle),
+         NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { event in
+             handle(event)
+             return event
+         }].compactMap { $0 }
     }
     var sleep: @MainActor (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }
     var reduceMotion: @MainActor () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
@@ -57,7 +66,9 @@ final class OrbController: NSObject {
          recents: RecentModelPairs? = nil,
          studioMode: GlideStudioMode? = nil,
          standby: StandbyUIState? = nil,
-         toggleBar: @escaping @MainActor () -> Void, openAppearance: @escaping @MainActor () -> Void) {
+         toggleBar: @escaping @MainActor () -> Void,
+         openAppearance: @escaping @MainActor () -> Void,
+         openSkills: @escaping @MainActor () -> Void = {}) {
         self.bar = bar
         self.settings = settings
         let resolvedStudio = studioMode ?? .shared
@@ -68,6 +79,7 @@ final class OrbController: NSObject {
         self.screens = screens
         self.toggleBar = toggleBar
         self.openAppearance = openAppearance
+        self.openSkills = openSkills
         places = .load(from: defaults)
         stage.style = settings.appearance
         bubble.style = settings.appearance
@@ -120,6 +132,7 @@ final class OrbController: NSObject {
     private func wireViews() {
         stage.onPress = { [weak self] in self?.press() }
         stage.onStop = { [weak self] in self?.stop() }
+        stage.onTurnOffAccess = { [weak self] in self?.remote?.turnOff() }
         stage.onGoHome = { [weak self] in self?.goHome() }
         stage.onOpenCard = { [weak self] in self?.toggleCard() }
         bubble.onClose = { [weak self] in self?.closeBubble() }
@@ -149,7 +162,11 @@ final class OrbController: NSObject {
         isStarted = true
         // An answer from before belongs to the bar.
         passed = bar.model.latestReply.map { Passed(id: $0.id, text: $0.text) }
-        bar.orbFrame = { [weak self] in self.flatMap { $0.isOn ? $0.orbFrame : nil } }
+        bar.orbFrame = { [weak self] in
+            guard let self, self.isOn else { return nil }
+            // The row under the orb goes away once the bar has its own.
+            return self.bar.model.showsAccess ? self.orbFrame : self.orbFrame.union(self.accessFrame ?? .null)
+        }
         bar.showsReplyElsewhere = { [weak self] in self?.isOn ?? false }
         bar.onBarChanged = { [weak self] in self?.barChanged() }
         bar.onConversationCleared = { [weak self] in self?.forgetAnswer() }
@@ -217,6 +234,7 @@ final class OrbController: NSObject {
             if stage.state != .idle { stage.state = .idle }
             if stage.label != nil { stage.label = nil }
             if stage.showsStop { stage.showsStop = false }
+            updateAccess()
             orbSurface.hide(fade: 0.14)
             return
         }
@@ -228,6 +246,7 @@ final class OrbController: NSObject {
         if stage.state != status.state { stage.state = status.state }
         if stage.showsStop != status.canStop { stage.showsStop = status.canStop }
         updateOpener()
+        updateAccess()
         updateBubble()
         updateLabel()
         updateVisibility()
@@ -263,7 +282,7 @@ final class OrbController: NSObject {
                      standby: standby.orbDisplay, transientNotice: transientNotice,
                      asksHandover: model.handoverOffer != nil,
                      clip: model.clipStatus?.stage,
-                     writingReply: model.isWritingReply, ending: currentEnding(), activity: model.displayActivity,
+                     writingReply: model.isWritingReply, ending: currentEnding(), remoteTask: model.remoteTask, activity: model.displayActivity,
                      escapeArmed: model.escapeArmed)
     }
 
@@ -283,11 +302,79 @@ final class OrbController: NSObject {
             if stage.label != nil { stage.label = nil }
             return
         }
+        // Past the row with remote access, or on the other side of the orb when there is no room for both.
+        var taken = orbFrame
+        if let accessFrame { taken = CGRect(x: taken.minX, y: min(taken.minY, accessFrame.minY), width: taken.width, height: taken.union(accessFrame).height) }
         let place = screen.map {
-            OrbPlacement.label(orb: orbFrame, width: OrbStage.labelWidth(text), height: OrbStage.labelHeight, visible: $0.visible)
+            OrbPlacement.label(orb: taken, width: OrbStage.labelWidth(text), height: OrbStage.labelHeight, visible: $0.visible)
         }
-        let label = OrbStageModel.Label(text: text, symbol: status.symbol, shift: place?.shift ?? 0, above: place?.above ?? false)
+        var label = OrbStageModel.Label(text: text, symbol: status.symbol, shift: place?.shift ?? 0, above: place?.above ?? false)
+        if let access = stage.access, access.above == label.above { label.beyond = OrbAccessRow.height + OrbStage.labelGap }
         if stage.label != label { stage.label = label }
+    }
+
+    // MARK: Remote access
+
+    private weak var remote: RemoteAccess?
+    /// While the row is there.
+    private var accessPresses: [Any] = []
+
+    /// From now on the orb shows it while it is on.
+    func follow(_ remote: RemoteAccess) {
+        self.remote = remote
+        remote.$status.sink { [weak self] _ in MainActor.assumeIsolated { self?.scheduleRefresh() } }.store(in: &subscriptions)
+    }
+
+    /// In one place at a time: the open bar has a row of its own. Here its place depends only on where the orb stands, so the button never
+    /// moves for anything else.
+    private func updateAccess() {
+        let next = isOn && !(bar.isVisible && bar.model.showsAccess) ? remote?.status.map { status in
+            let place = screen.map {
+                OrbPlacement.label(orb: orbFrame, width: OrbAccessRow.width(minutes: status.minutesLeft), height: OrbAccessRow.height, visible: $0.visible)
+            }
+            return OrbStageModel.Access(minutes: status.minutesLeft, shift: place?.shift ?? 0, above: place?.above ?? false)
+        } : nil
+        guard stage.access != next else { return }
+        let isNews = (stage.access == nil) != (next == nil)
+        stage.access = next
+        if isNews {
+            accessPresses.forEach(NSEvent.removeMonitor)
+            accessPresses = next == nil ? [] : watchPresses { [weak self] event in MainActor.assumeIsolated { self?.pressedElsewhere(event) } }
+        }
+        guard isNews, isOn else { return }
+        // The window grows or shrinks around the orb, and what stands beside it makes room.
+        closeCard()
+        setCenter(center)
+        bar.orbMoved()
+        placeBubble(again: true)
+    }
+
+    /// While the agent's pointer goes through the window, the user's press on “Turn off” goes to the window below. It counts all the same,
+    /// by the event itself: the pointer may be elsewhere by now.
+    private func pressedElsewhere(_ event: NSEvent) {
+        guard orbSurface.isLettingThrough, event.window !== orbSurface.panel, !UISyntheticInputFilter.isSynthetic(event), let row = accessFrame else { return }
+        let place = event.window?.convertPoint(toScreen: event.locationInWindow) ?? event.locationInWindow
+        // As wide as the button is drawn in `OrbAccessRow`.
+        let text = (L10n.tr("remote.turn_off") as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 12, weight: .medium)]).width
+        let width = ceil(text) + 18 + 5
+        guard CGRect(x: row.maxX - width, y: row.minY, width: width, height: row.height).contains(place) else { return }
+        remote?.turnOff()
+    }
+
+    /// The row on the screen.
+    var accessFrame: CGRect? {
+        guard let access = stage.access else { return nil }
+        let width = OrbAccessRow.width(minutes: access.minutes), height = OrbAccessRow.height
+        let y = access.above ? orbFrame.maxY + OrbStage.labelGap : orbFrame.minY - OrbStage.labelGap - height
+        return CGRect(x: center.x + access.shift - width / 2, y: y, width: width, height: height)
+    }
+
+    /// The label on the screen.
+    var labelFrame: CGRect? {
+        guard let label = stage.label else { return nil }
+        let width = OrbStage.labelWidth(label.text), height = OrbStage.labelHeight, gap = OrbStage.labelGap + label.beyond
+        let y = label.above ? orbFrame.maxY + gap : orbFrame.minY - gap - height
+        return CGRect(x: center.x + label.shift - width / 2, y: y, width: width, height: height)
     }
 
     /// A bar standing over the orb covers it whole: the orb steps aside and comes back when the bar goes.
@@ -378,6 +465,7 @@ final class OrbController: NSObject {
         model.isEnabled = canOpenCard
         menu.addItem(model)
         menu.addItem(StatusMenuItem(title: L10n.tr("orb.menu.show_bar")) { [weak self] in self?.showBar() })
+        menu.addItem(StatusMenuItem(title: L10n.tr("orb.menu.skills")) { [weak self] in self?.openSkills() })
         if let status = standby.menuStatusLine {
             let statusItem = NSMenuItem(title: status.title, action: nil, keyEquivalent: "")
             statusItem.isEnabled = false
@@ -435,7 +523,8 @@ final class OrbController: NSObject {
 
     private func setCenter(_ point: CGPoint) {
         center = point
-        let size = OrbStage.windowSize(stage.body)
+        updateAccess()
+        let size = OrbStage.windowSize(stage.body, hasAccess: stage.access != nil)
         orbSurface.setFrame(NSRect(x: (point.x - size.width / 2).rounded(), y: (point.y - size.height / 2).rounded(),
                                    width: size.width, height: size.height))
         let body = stage.body
@@ -630,12 +719,7 @@ final class OrbController: NSObject {
             let side = OrbPlacement.stopDiameter
             parts.append(CGRect(x: center.x - stage.body.side, y: center.y - side / 2, width: side, height: side))
         }
-        if let label = stage.label {
-            let width = OrbStage.labelWidth(label.text), height = OrbStage.labelHeight
-            let y = label.above ? orbFrame.maxY + OrbStage.labelGap : orbFrame.minY - OrbStage.labelGap - height
-            parts.append(CGRect(x: center.x + label.shift - width / 2, y: y, width: width, height: height))
-        }
-        return parts
+        return parts + [labelFrame, accessFrame].compactMap { $0 }
     }
     private var hoverSuppressedUntil: TimeInterval = 0
 
@@ -673,7 +757,11 @@ final class OrbController: NSObject {
 
     func openCard() {
         guard isOn, !isCardOpen, canOpenCard, let screen else { return }
-        if bar.isVisible { bar.hide() }
+        if bar.isVisible {
+            bar.hide()
+            // The row comes back under the orb before the card takes its place.
+            updateAccess()
+        }
         isCardOpen = true
         replyBeforeCard = bar.model.latestReply.map { Passed(id: $0.id, text: $0.text) }
         cardOpenings += 1
@@ -682,7 +770,7 @@ final class OrbController: NSObject {
         let height = NSHostingView(rootView: card).fittingSize.height
         // Another model may bring its levels while the card is open.
         let place = OrbPlacement.bubble(at: center, body: stage.body, width: OrbModelCard.width, reserve: min(height + 90, screen.visible.height - 2 * OrbPlacement.edge),
-                                        visible: screen.visible)
+                                        visible: screen.visible, access: accessFrame)
         let margin = OrbModelCard.shadowMargin, size = Self.cardWindowSize
         cardSurface.setFrame(NSRect(x: place.topLeft.x - margin, y: place.topLeft.y + margin - size.height, width: size.width, height: size.height))
         // A new identity each time: the card opens and reads the pairs anew.
@@ -772,6 +860,10 @@ final class OrbController: NSObject {
     /// An answer is in one place: in the bar while the bar is on the screen, else here.
     private func updateBubble() {
         let model = bar.model, reply = model.latestReply, writing = model.isWritingReply
+        if model.remoteTask != nil {
+            if isBubbleShown { hideBubble(animated: true, keepsPin: true) }
+            return
+        }
         if isCardOpen {
             if let reply, Passed(id: reply.id, text: reply.text) != replyBeforeCard {
                 // Nothing would show an answer that comes now: the card makes room for it.
@@ -872,7 +964,7 @@ final class OrbController: NSObject {
     /// Follows the orb. `again` also picks the side again; while the orb only moves, the bubble keeps its side.
     private func placeBubble(again: Bool = false) {
         guard isBubbleShown, let screen else { return }
-        var place = OrbPlacement.bubble(at: center, body: stage.body, width: bubble.width, visible: screen.visible)
+        var place = OrbPlacement.bubble(at: center, body: stage.body, width: bubble.width, visible: screen.visible, access: accessFrame)
         if !again, let old = bubblePlace, old.side != place.side { place = old }
         bubblePlace = place
         if bubble.side != place.side { bubble.side = place.side }

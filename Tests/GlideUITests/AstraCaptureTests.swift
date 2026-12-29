@@ -2,6 +2,7 @@ import AppKit
 import AVFoundation
 import CoreMedia
 import CoreVideo
+import GlideCore
 import XCTest
 @testable import Glide
 
@@ -1083,6 +1084,8 @@ private final class FakeAstraCaptureBackend: AstraCaptureBackend {
         recorder: AstraCaptureRecorder,
         maxDimension: Int,
         frameInterval: TimeInterval,
+        scope: PictureScope,
+        capturesAudio: Bool,
         onUnexpectedError: @escaping @Sendable (Error) -> Void
     ) async throws -> any AstraCaptureStream {
         createStreamCallCount += 1

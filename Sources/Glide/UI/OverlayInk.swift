@@ -73,7 +73,7 @@ struct OverlayMotion {
     /// In `CACurrentMediaTime`.
     let start: CFTimeInterval
 
-    private var bounce: Double { kind == .springy ? 0.52 : 0.86 }
+    private var bounce: Double { kind == .springy ? 0.42 : 0.86 }
     private var period: Double { kind == .springy ? 0.36 : 0.28 }
 
     static func pen(_ t: Double) -> Double {
@@ -88,7 +88,7 @@ struct OverlayMotion {
     }
 
     /// How long a line of `length` points takes to draw.
-    static func duration(ofLine length: CGFloat) -> Double { 0.17 + min(0.1, Double(length) / 1500) }
+    static func duration(ofLine length: CGFloat) -> Double { 0.22 + min(0.1, Double(length) / 1000) }
     static func duration(ofCaption text: String) -> Double { min(0.26, Double(text.count) / 95) }
 
     func animate(_ layer: CALayer, _ keyPath: String, after delay: Double, for duration: Double, _ value: (Double) -> Any) {
@@ -153,9 +153,8 @@ struct OverlayPen {
     func line(_ points: [CGPoint], color: NSColor? = nil, blend: Bool = true, duration: Double?) -> [CALayer] {
         guard points.count > 1 else { return [] }
         let color = color ?? ink.line
-        let points = style == .sketch ? OverlayShapes.wobbled(points, by: min(1.9, CGFloat(points.count) * 0.07)) : points
-        let path = OverlayShapes.path([points])
-        func stroke(_ color: NSColor, _ width: CGFloat) -> CAShapeLayer {
+        let path = OverlayShapes.path([style == .sketch ? OverlayShapes.wobbled(points) : points])
+        func stroke(_ color: NSColor, _ width: CGFloat, along path: CGPath) -> CAShapeLayer {
             let shape = CAShapeLayer()
             shape.name = Self.lineName
             shape.path = path
@@ -168,9 +167,14 @@ struct OverlayPen {
             if let motion, let duration { motion.draw(shape, after: delay, for: duration) }
             return shape
         }
+        func stroke(_ color: NSColor, _ width: CGFloat) -> CAShapeLayer { stroke(color, width, along: path) }
         switch style {
-        case .clean, .sketch:
+        case .clean:
             return [stroke(color, width)]
+        case .sketch:
+            // Gone over twice, the way a hand does it: the two part along the way and meet at the end.
+            let again = OverlayShapes.path([OverlayShapes.wobbled(points, by: OverlayShapes.tremble(points.count) * 1.3, pass: 1)])
+            return [stroke(color.withAlphaComponent(color.alphaComponent * 0.6), width * 0.6, along: again), stroke(color, width * 0.85)]
         case .glow:
             return glowing(stroke(color, width), stroke(core, width * 0.5))
         case .gradient where blend:
@@ -187,7 +191,7 @@ struct OverlayPen {
             mask.frame = CGRect(x: -area.minX, y: -area.minY, width: 0, height: 0)
             gradient.mask = mask
             return [gradient]
-        case .gradient, .pen where !blend:
+        case .gradient:
             return [stroke(color, width)]
         case .pen:
             let shape = CAShapeLayer()
@@ -195,7 +199,7 @@ struct OverlayPen {
             shape.fillColor = color.cgColor
             shape.contentsScale = scale
             // An outline cannot draw itself: a mask along the middle of the stroke uncovers it.
-            if motion != nil { shape.mask = stroke(.black, width * 2 + 4) }
+            if motion != nil, duration != nil { shape.mask = stroke(.black, width * 2 + 4) }
             return [shape]
         }
     }
@@ -203,14 +207,37 @@ struct OverlayPen {
     /// The small open head, its tip at `tip`.
     func head(at tip: CGPoint, angle: CGFloat, after delay: Double) -> CALayer {
         let length = Self.headLength(width)
-        let path = CGMutablePath()
-        path.addLines(between: [CGPoint(x: -length * 0.82, y: -length * 0.62), .zero, CGPoint(x: -length * 0.82, y: length * 0.62)])
+        var path: CGPath = CGMutablePath()
+        let ends = [CGPoint(x: -length * 0.82, y: -length * 0.62), CGPoint(x: -length * 0.82, y: length * 0.62)]
+        switch style {
+        case .clean, .gradient, .glow:
+            let chevron = CGMutablePath()
+            chevron.addLines(between: [ends[0], .zero, ends[1]])
+            path = chevron
+        case .sketch:
+            // Two strokes, the first one a little past the tip.
+            let strokes = CGMutablePath()
+            strokes.addLines(between: [CGPoint(x: -length * 0.95, y: -length * 0.56), CGPoint(x: length * 0.1, y: length * 0.07)])
+            strokes.addLines(between: [CGPoint(x: length * 0.04, y: -length * 0.04), CGPoint(x: -length * 0.74, y: length * 0.72)])
+            path = strokes
+        case .pen:
+            // Full at the tip, thin where the pen leaves the paper.
+            for end in ends {
+                let nx = -end.y / hypot(end.x, end.y), ny = end.x / hypot(end.x, end.y), full = width * 0.68, thin = width * 0.2
+                let barb = CGMutablePath()
+                barb.addLines(between: [CGPoint(x: nx * full, y: ny * full), CGPoint(x: end.x * 1.12 + nx * thin, y: end.y * 1.12 + ny * thin),
+                                        CGPoint(x: end.x * 1.12 - nx * thin, y: end.y * 1.12 - ny * thin), CGPoint(x: -nx * full, y: -ny * full)])
+                barb.closeSubpath()
+                path = path.union(barb)
+            }
+            path = path.union(CGPath(ellipseIn: CGRect(x: -width * 0.68, y: -width * 0.68, width: width * 1.36, height: width * 1.36), transform: nil))
+        }
         var turn = CGAffineTransform(rotationAngle: angle)
         func stroke(_ color: NSColor, _ width: CGFloat) -> CAShapeLayer {
             let shape = CAShapeLayer()
             shape.path = path.copy(using: &turn)
-            shape.fillColor = nil
-            shape.strokeColor = color.cgColor
+            shape.fillColor = style == .pen ? color.cgColor : nil
+            shape.strokeColor = style == .pen ? nil : color.cgColor
             shape.lineWidth = width
             shape.lineCap = .round
             shape.lineJoin = .round

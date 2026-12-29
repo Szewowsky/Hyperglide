@@ -189,7 +189,7 @@ final class NoteShelfTests: XCTestCase {
     }
 
     func testScreenshotStreamIsDisabledAtLaunchAndOutsideActiveTasks() {
-        let capture = PerceptionScreenCapture()
+        let capture = PerceptionScreenCapture(rules: ScreenshotRules(settings: AppSettings(defaults: InMemoryDefaults())))
         XCTAssertFalse(capture.isEnabled)
         for phase in [AgentPhase.starting, .thinking, .acting] {
             capture.updateStreaming(phase: phase, policy: .auto)

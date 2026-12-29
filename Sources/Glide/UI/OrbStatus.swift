@@ -26,6 +26,7 @@ struct OrbStatus: Equatable {
         var clip: CommandBarClipStatus.Stage?
         var writingReply = false
         var ending: Ending?
+        var remoteTask: CommandPanelModel.RemoteTask?
         var activity: String?
         var escapeArmed = false
     }
@@ -68,6 +69,15 @@ struct OrbStatus: Equatable {
         }
         if inputs.transcribing { return status(.thinking, L10n.tr("orb.state.thinking"), "sparkles") }
         if inputs.writingReply { return status(.answering, L10n.tr("orb.state.answering"), "text.bubble.fill") }
+        if inputs.ending != nil, let task = inputs.remoteTask {
+            switch task.state {
+            case .done: return status(.done, task.title, "checkmark")
+            case .yourTurn: return status(.asking, task.title, "hand.raised.fill")
+            case .interrupted: return status(.stopped, task.title, "stop.fill")
+            case .error: return status(.failed, task.title, "exclamationmark.triangle.fill")
+            case .running: break
+            }
+        }
         switch inputs.ending {
         case .done: return status(.done, L10n.tr("orb.state.done"), "checkmark")
         case .stopped: return status(.stopped, L10n.tr("orb.state.stopped"), "stop.fill")

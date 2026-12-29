@@ -951,6 +951,247 @@ final class SettingsSaveMonitorTests: XCTestCase {
         }
     }
 
+    // MARK: The apps without screenshots, one marker each
+
+    private static let messages = "com.apple.mobilesms", notes = "com.apple.notes", screenshotApps = "appsWithoutScreenshots"
+
+    /// Hyperglide starts on `d`, as at a launch: markers first, then the settings, then the monitor.
+    private func launch(_ d: FakeSettingsDisk, _ markers: PrivacyMarkerStore, clock: FakeSettingsSaveClock? = nil) -> (settings: AppSettings, monitor: SettingsSaveMonitor) {
+        let result = PrivacyMarkers.applyAtLaunch(store: d, domain: d.domain, fileURL: d.plistURL, markerStore: markers)
+        d.trackedDefaults.setPrivacyOverlays(result.activeMarkers)
+        let settings = AppSettings(defaults: d.trackedDefaults, preferredLanguages: ["pl-PL"])
+        let monitor = makeMonitor(disk: d, clock: clock ?? FakeSettingsSaveClock(), status: SettingsSaveStatus(), markerStore: markers, launchResult: result)
+        settings.privacyMarkerHandler = monitor
+        return (settings, monitor)
+    }
+
+    /// Hyperglide or the Mac goes down before macOS wrote anything: what is on disk is all there is.
+    private func crash(_ d: FakeSettingsDisk, _ monitor: SettingsSaveMonitor) throws {
+        monitor.stop()
+        d.defaults.setPersistentDomain(try XCTUnwrap(SettingsFile.read(d.plistURL).values), forName: d.domain)
+    }
+
+    func testAnAppWithoutScreenshotsSurvivesACrashAndItsMarkerGoesOnceItIsOnDisk() async throws {
+        disk.defaults.set([Self.notes: "Notatki"], forKey: Self.screenshotApps)
+        try disk.flushToDisk()
+        var wasFirst = true
+        let markers = PrivacyMarkerStore(folder: disk.folder, writeAtomically: { [disk] data, url in
+            let saved = disk!.defaults.dictionary(forKey: "appsWithoutScreenshots") ?? [:]
+            if saved["com.apple.mobilesms"] != nil { wasFirst = false }
+            return PrivacyMarkerStore.writeVerified(data, to: url)
+        })
+        var (settings, monitor) = launch(disk, markers)
+        settings.appsWithoutScreenshots.set(true, "com.apple.MobileSMS", name: "Wiadomości")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: markers.url.path))
+        XCTAssertTrue(wasFirst, "the marker is written before the setting")
+        XCTAssertEqual(disk.defaults.dictionary(forKey: Self.screenshotApps) as? [String: String], [Self.notes: "Notatki", Self.messages: "Wiadomości"])
+
+        try crash(disk, monitor)
+        let later = FakeSettingsSaveClock()
+        (settings, monitor) = launch(disk, markers, clock: later)
+        XCTAssertEqual(settings.appsWithoutScreenshots.names.keys.sorted(), [Self.messages, Self.notes], "nothing else was lost either")
+        XCTAssertEqual(settings.appsWithoutScreenshots.names[Self.notes], "Notatki")
+        XCTAssertFalse(settings.appsWithoutScreenshots.isUnreadable)
+
+        try disk.flushToDisk()
+        await later.advance(by: 15)
+        XCTAssertEqual(markers.load(), .missing)
+        XCTAssertEqual(monitor.phase, .idle)
+        XCTAssertFalse(logs.contains { $0.contains(Self.messages) || $0.contains("Wiadomo") }, "\(logs)")
+    }
+
+    /// Going back while macOS hasn't written the switch yet: build 42 doesn't know the marker and takes the whole file for damaged.
+    /// Once the setting is on disk there is no marker, and 42 reads what it always did.
+    func testBuild42CannotReadTheMarkerOfAnAppWithoutScreenshots() async throws {
+        try disk.flushToDisk()
+        let markers = PrivacyMarkerStore(folder: disk.folder), clock = FakeSettingsSaveClock()
+        XCTAssertTrue(markers.record(.screenshotPolicy))
+        XCTAssertEqual(Build42Markers.isDamaged(markers.url), false, "a marker of its own")
+        markers.removeFile()
+        // Something that can't be read stands there: for 42, as for this build, that isn't the same as no file.
+        try FileManager.default.createDirectory(at: markers.url, withIntermediateDirectories: false)
+        XCTAssertEqual(Build42Markers.isDamaged(markers.url), true)
+        XCTAssertEqual(markers.load(), .damaged)
+        try FileManager.default.removeItem(at: markers.url)
+        XCTAssertNil(Build42Markers.isDamaged(markers.url))
+        let (settings, monitor) = launch(disk, markers, clock: clock)
+        settings.appsWithoutScreenshots.set(true, Self.messages, name: "Wiadomości")
+        XCTAssertEqual(Build42Markers.isDamaged(markers.url), true)
+        try disk.flushToDisk()
+        await clock.advance(by: 15)
+        XCTAssertEqual(monitor.phase, .idle)
+        XCTAssertNil(Build42Markers.isDamaged(markers.url), "nothing is left for 42 to stumble over")
+        XCTAssertEqual(SettingsFile.read(disk.plistURL).values?[Self.screenshotApps] as? [String: String], [Self.messages: "Wiadomości"])
+    }
+
+    /// The file, macOS and the marker may each know something else. Whatever one of them protects is protected, also when macOS takes no writes.
+    func testProtectionAtLaunchIsTheSumOfWhatIsKnown() async throws {
+        for known in 0..<8 {
+            for refuses in [false, true] {
+                let d = try FakeSettingsDisk()
+                defer { d.cleanup() }
+                let name = "\(known), refuses \(refuses)"
+                var expected: [String] = []
+                if known & 1 != 0 { expected.append("com.apple.mail") }
+                try d.writeDiskValues(["model": "sonnet", Self.screenshotApps: known & 1 != 0 ? ["com.apple.mail": "Mail"] : [:]])
+                if known & 2 != 0 { expected.append(Self.notes) }
+                d.defaults.setPersistentDomain(["model": "sonnet", Self.screenshotApps: known & 2 != 0 ? [Self.notes: "Notatki"] : [:]], forName: d.domain)
+                let markers = PrivacyMarkerStore(folder: d.folder)
+                if known & 4 != 0 {
+                    expected.append(Self.messages)
+                    XCTAssertTrue(markers.record(.appWithoutScreenshots(id: Self.messages)))
+                }
+                d.refusesMemoryWrites = refuses
+                let (settings, monitor) = launch(d, markers)
+                XCTAssertEqual(settings.appsWithoutScreenshots.names.keys.sorted(), expected.sorted(), name)
+                XCTAssertFalse(settings.appsWithoutScreenshots.isUnreadable, name)
+                XCTAssertEqual(settings.model, "sonnet")
+                monitor.stop()
+            }
+        }
+        // The same for a list the file says can't be read.
+        try disk.writeDiskValues([Self.screenshotApps: ["": ""]])
+        disk.defaults.setPersistentDomain([Self.screenshotApps: [Self.notes: "Notatki"]], forName: disk.domain)
+        let (settings, monitor) = launch(disk, PrivacyMarkerStore(folder: disk.folder))
+        XCTAssertTrue(settings.appsWithoutScreenshots.isUnreadable)
+        XCTAssertTrue(settings.appsWithoutScreenshots.contains(Self.notes))
+        monitor.stop()
+    }
+
+    /// Only the file has the app. macOS returns an older list, takes no writes, and at last puts that list into the file.
+    func testAMarkerStaysUntilMacOSReturnsTheAppToo() async throws {
+        for hasMarker in [true, false] {
+            let d = try FakeSettingsDisk()
+            defer { d.cleanup() }
+            try d.writeDiskValues([Self.screenshotApps: [Self.messages: "Wiadomości"]])
+            d.defaults.setPersistentDomain([Self.screenshotApps: [String: String]()], forName: d.domain)
+            let markers = PrivacyMarkerStore(folder: d.folder)
+            if hasMarker { XCTAssertTrue(markers.record(.appWithoutScreenshots(id: Self.messages))) }
+            d.refusesMemoryWrites = true
+            var later = FakeSettingsSaveClock()
+            var (settings, monitor) = launch(d, markers, clock: later)
+            XCTAssertTrue(settings.appsWithoutScreenshots.contains(Self.messages))
+            await later.advance(by: 60)
+            XCTAssertNotEqual(markers.load(), .missing, "the file has it, macOS doesn't: \(hasMarker)")
+            monitor.stop()
+
+            try d.flushToDisk()
+            later = FakeSettingsSaveClock()
+            (settings, monitor) = launch(d, markers, clock: later)
+            XCTAssertTrue(settings.appsWithoutScreenshots.contains(Self.messages), "\(hasMarker)")
+            monitor.stop()
+
+            d.refusesMemoryWrites = false
+            later = FakeSettingsSaveClock()
+            (settings, monitor) = launch(d, markers, clock: later)
+            try d.flushToDisk()
+            await later.advance(by: 15)
+            XCTAssertTrue(settings.appsWithoutScreenshots.contains(Self.messages))
+            XCTAssertEqual(markers.load(), .missing, "both have it")
+            XCTAssertEqual(monitor.phase, .idle)
+            monitor.stop()
+        }
+    }
+
+    func testAnAppTurnedOffAgainDoesNotComeBack() throws {
+        disk.defaults.set([Self.notes: "Notatki"], forKey: Self.screenshotApps)
+        try disk.flushToDisk()
+        let markers = PrivacyMarkerStore(folder: disk.folder)
+        var (settings, monitor) = launch(disk, markers)
+        for id in [Self.messages, "com.apple.mail"] { settings.appsWithoutScreenshots.set(true, id, name: id) }
+        settings.appsWithoutScreenshots.set(false, Self.messages, name: "")
+        try crash(disk, monitor)
+        (settings, monitor) = launch(disk, markers)
+        XCTAssertEqual(settings.appsWithoutScreenshots.names.keys.sorted(), ["com.apple.mail", Self.notes], "only the one that is still on")
+        settings.appsWithoutScreenshots.set(false, "com.apple.mail", name: "")
+        XCTAssertEqual(markers.load(), .missing)
+        try crash(disk, monitor)
+        XCTAssertEqual(launch(disk, markers).settings.appsWithoutScreenshots.names, [Self.notes: "Notatki"])
+    }
+
+    func testAnAppWithoutScreenshotsSurvivesWhenMacOSTakesNoWrites() throws {
+        disk.defaults.set(["com.apple.mail": "Mail"], forKey: Self.screenshotApps)
+        try disk.flushToDisk()
+        let markers = PrivacyMarkerStore(folder: disk.folder)
+        disk.refusesMemoryWrites = true
+        var (settings, monitor) = launch(disk, markers)
+        settings.appsWithoutScreenshots.set(true, Self.messages, name: "Wiadomości")
+        for _ in 0..<3 {
+            monitor.stop()
+            (settings, monitor) = launch(disk, markers)
+            XCTAssertEqual(settings.appsWithoutScreenshots.names.keys.sorted(), ["com.apple.mail", Self.messages])
+            XCTAssertEqual((disk.trackedDefaults.dictionaryRepresentation()[Self.screenshotApps] as? [String: String])?.keys.sorted(), ["com.apple.mail", Self.messages])
+        }
+    }
+
+    /// Which apps the damaged file named is unknown, so there are no pictures until the user confirms the list. Those that were saved stay on it.
+    func testADamagedMarkerFileStopsPicturesAndKeepsTheSavedApps() async throws {
+        for payload in ["{\"entries\":[{\"setting\":\"appsWithoutScreenshots\",\"app\":\"  \",\"date\":\"2026-12-28T10:00:00Z\"}]}",
+                        "{\"entries\":[{\"setting\":\"appsWithoutScreenshots\",\"app\":\"com.apple mail\",\"date\":\"2026-12-28T10:00:00Z\"}]}",
+                        "{not json", "{\"entries\":[{\"setting\":\"appsWithoutScreenshots\",\"date\":\"2026-12-28T10:00:00Z\"}]}",
+                        "{\"entries\":[{\"setting\":\"screenshotPolicy\",\"app\":\"com.apple.mail\",\"date\":\"2026-12-28T10:00:00Z\"}]}"] {
+            let d = try FakeSettingsDisk()
+            defer { d.cleanup() }
+            d.defaults.set([Self.notes: "Notatki"], forKey: Self.screenshotApps)
+            try d.flushToDisk()
+            let markers = PrivacyMarkerStore(folder: d.folder)
+            try Data(payload.utf8).write(to: markers.url)
+            let later = FakeSettingsSaveClock()
+            var (settings, monitor) = launch(d, markers, clock: later)
+            XCTAssertTrue(settings.appsWithoutScreenshots.isUnreadable, payload)
+            XCTAssertEqual(settings.appsWithoutScreenshots.names, [Self.notes: "Notatki"], payload)
+            try d.flushToDisk()
+            await later.advance(by: 15)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: markers.url.path), payload)
+
+            settings.appsWithoutScreenshots.set(true, Self.messages, name: "Wiadomości")
+            settings.appsWithoutScreenshots.confirm()
+            try d.flushToDisk()
+            try crash(d, monitor)
+            (settings, monitor) = launch(d, markers)
+            XCTAssertFalse(settings.appsWithoutScreenshots.isUnreadable, "the user's word stays")
+            XCTAssertEqual(settings.appsWithoutScreenshots.names.keys.sorted(), [Self.messages, Self.notes])
+            monitor.stop()
+        }
+    }
+
+    /// A marker adds its app and never makes a list that can't be read look whole.
+    func testAMarkerDoesNotRepairAnUnreadableList() throws {
+        disk.defaults.set(5, forKey: Self.screenshotApps)
+        try disk.flushToDisk()
+        let markers = PrivacyMarkerStore(folder: disk.folder)
+        var (settings, monitor) = launch(disk, markers)
+        settings.appsWithoutScreenshots.set(true, Self.messages, name: "Wiadomości")
+        try crash(disk, monitor)
+        (settings, monitor) = launch(disk, markers)
+        XCTAssertTrue(settings.appsWithoutScreenshots.isUnreadable)
+        XCTAssertTrue(settings.appsWithoutScreenshots.contains(Self.messages))
+        settings.appsWithoutScreenshots.confirm()
+        try crash(disk, monitor)
+        XCTAssertTrue(launch(disk, markers).settings.appsWithoutScreenshots.contains(Self.messages), "confirming takes no app off")
+    }
+
+    func testARetryNeverTakesAnAppOffTheList() async throws {
+        for (name, saved, change, isRetried) in [
+            ("off", [Self.notes: "Notatki", Self.messages: "Wiadomości"], { $0.appsWithoutScreenshots.set(false, Self.messages, name: "") }, false),
+            ("on", [Self.notes: "Notatki"], { $0.appsWithoutScreenshots.set(true, Self.messages, name: "Wiadomości") }, true),
+            ("confirmed", ["": "", Self.notes: "Notatki"], { $0.appsWithoutScreenshots.confirm() }, false),
+        ] as [(String, [String: String], (AppSettings) -> Void, Bool)] {
+            let d = try FakeSettingsDisk()
+            defer { d.cleanup() }
+            d.defaults.set(saved, forKey: Self.screenshotApps)
+            try d.flushToDisk()
+            let later = FakeSettingsSaveClock()
+            let (settings, monitor) = launch(d, PrivacyMarkerStore(folder: d.folder), clock: later)
+            await later.advance(by: 15)
+            change(settings)
+            await later.advance(by: 100) // macOS never writes the file.
+            XCTAssertEqual(d.setCalls.contains(Self.screenshotApps), isRetried, name)
+            XCTAssertEqual(monitor.phase, .failed, name)
+            monitor.stop()
+        }
+    }
+
     func testConsciousChangeBackClearsMarkerForAllSix() throws {
         disk.defaults.set(true, forKey: "astraClipConsent")
         disk.defaults.set("granted", forKey: "appleSpeechConsent")
@@ -1571,5 +1812,42 @@ final class SettingsSaveMonitorTests: XCTestCase {
         XCTAssertEqual(disk.setCalls, [])
         XCTAssertNil(status.issue)
         XCTAssertEqual(clock.activeTimerCount, 0)
+    }
+}
+
+/// `privacy-markers.json` as build 42 reads it: `PrivacyMarkerStore.load` and `PrivacyMarkerEntry.isValid` of 750bdc8b.
+private struct Build42Markers: Decodable {
+    struct Entry: Decodable {
+        let setting: String
+        var provider: String?
+        var engine: String?
+        var handoverMode: String?
+        let date: Date
+
+        var isValid: Bool {
+            switch setting {
+            case "astraClipConsent", "appleSpeechConsent", "screenshotPolicy", "modelInterpretsCommands", "confirmEveryChange", "mcpAccessBlocked":
+                return provider == nil && engine == nil && handoverMode == nil
+            case "providerImageModes":
+                return provider?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false && engine == nil && handoverMode == nil
+            case "localPushToTalk":
+                return provider == nil && handoverMode == nil && (engine == nil || PrivacyMarkerEntry.validatedLocalEngine(engine) != nil)
+            case "handoverMode":
+                return provider == nil && engine == nil && ["ask", "stop"].contains(handoverMode)
+            default: return false
+            }
+        }
+    }
+    let entries: [Entry]
+
+    /// nil: there is no file. One that is there and can't be read is damaged for 42 as well.
+    static func isDamaged(_ url: URL) -> Bool? {
+        guard let data = try? Data(contentsOf: url) else {
+            var info = stat()
+            return lstat(url.path, &info) == 0 || (errno != ENOENT && errno != ENOTDIR) ? true : nil
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return (try? decoder.decode(Self.self, from: data))?.entries.allSatisfy(\.isValid) != true
     }
 }

@@ -111,7 +111,7 @@ final class SettingsWindowTests: XCTestCase {
             NSSize(width: 1120, height: 780),
         ]
 
-        let dir = URL(fileURLWithPath: "/private/tmp/hyperglide-settings-renders", isDirectory: true)
+        let dir = URL(fileURLWithPath: ProcessInfo.processInfo.environment["HG_RENDERS"] ?? "/private/tmp/hyperglide-settings-renders", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         for size in sizes {
             window.setContentSize(size)
@@ -145,6 +145,7 @@ final class SettingsWindowTests: XCTestCase {
         )
         let mirrorWindow = Mirror(reflecting: controller).children.first { $0.label == "window" }?.value as? UIEditableWindow
         let window: NSWindow = try XCTUnwrap(mirrorWindow)
+        XCTAssertNotEqual(window.sharingType, .none, "without connections there is no private folder to show, so recordings keep the window")
         window.alphaValue = 0
 
         // A frame autosaved by the old 460×420 window.

@@ -366,6 +366,7 @@ final class ActionParserTests: XCTestCase {
             switch event {
             case let .sayDelta(delta): open += delta
             case .sayDropped: open = ""
+            case .ending: XCTFail("only in a task from an agent")
             case .result:
                 if !open.isEmpty { texts.append(open) }
                 open = ""

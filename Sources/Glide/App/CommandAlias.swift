@@ -69,6 +69,8 @@ struct CommandAlias: Identifiable, Codable, Equatable, Sendable {
     private func isLocalInstruction(_ text: String, among aliases: [CommandAlias]) -> Bool {
         // Tolerant, as the router reads the expanded text: a misheard command would still run locally.
         if LocalCommand.recognize(text) != nil || CommandFamily.owner(of: text) != nil { return true }
+        // A prompt about a file may open with its path. Where skills can be started, `submitToAgent` still refuses it.
+        if SkillInvocationParser.isSkillCommand(text, startsSkills: false) { return true }
         let now = Date()
         if InstantCommands.actions(for: text, frontmostBundleID: "com.apple.Safari",
                                    lastScroll: (at: now, dy: 1), now: now, tolerant: true) != nil { return true }

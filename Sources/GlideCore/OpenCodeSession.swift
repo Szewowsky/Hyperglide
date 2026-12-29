@@ -43,6 +43,8 @@ public final class OpenCodeSession: ClaudeSessioning {
     private var launchTask: Task<Void, Never>?
     private var eventTask: Task<Void, Never>?
     private var sessionID: String?
+    /// The conversation is about a task from an agent.
+    private var isAgentTask = false
     private var generation: UInt64 = 0
 
     private var queue: [QueuedTurn] = []
@@ -171,6 +173,7 @@ public final class OpenCodeSession: ClaudeSessioning {
         lossMessage = nil
         sessionID = nil
         conversationStarted = false
+        isAgentTask = false
         if let server, server.isRunning, server.agentPrompt == currentAgentPrompt(), sameAccount {
             createSession(generation: generation, server: server)
         } else {
@@ -185,6 +188,7 @@ public final class OpenCodeSession: ClaudeSessioning {
         isRunning = false
         lossMessage = nil
         conversationStarted = false
+        isAgentTask = false
         signIns = nil
     }
 
@@ -465,12 +469,20 @@ public final class OpenCodeSession: ClaudeSessioning {
     private func begin(_ next: QueuedTurn, config: HTTPModelConfig, server: OpenCodeServerProcess, sessionID: String) {
         let turn = ActiveTurn(id: next.id, config: config, sessionID: sessionID)
         active = turn
-        var parts: [[String: Any]] = []
+        let startsAgentTask = TurnMessage.startsAgentTask(next.text)
+        if TurnMessage.bringsInstruction(next.text) { isAgentTask = startsAgentTask }
+        var images: [[String: Any]] = []
         if let image = next.imageJPEG, config.sendsImages {
-            parts.append(["type": "file", "mime": "image/jpeg", "filename": "screen.jpg",
-                          "url": "data:image/jpeg;base64," + image.base64EncodedString()])
+            images.append(["type": "file", "mime": "image/jpeg", "filename": "screen.jpg",
+                           "url": "data:image/jpeg;base64," + image.base64EncodedString()])
         }
-        parts.append(["type": "text", "text": next.text])
+        let text = startsAgentTask && !config.sendsImages ? TurnMessage.withoutImages(next.text) : next.text
+        var parts = TurnMessage.orderedParts(for: text, texts: [["type": "text", "text": text]], images: images)
+        if isAgentTask, !config.sendsImages, next.imageJPEG != nil {
+            // As with API models: the model reads why there is no picture, and the agent loop counts the request.
+            parts.append(["type": "text", "text": HTTPModelHistory.imageUnsupportedNote])
+            deliverLater([.pictureNotRead])
+        }
         let model = OpenCodeCLI.split(model: config.model)
         let body: [String: Any] = [
             "agent": OpenCodeCLI.agentName,

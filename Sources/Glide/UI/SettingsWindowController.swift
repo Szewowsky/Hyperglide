@@ -17,7 +17,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private let audioDevices: AudioInputDeviceCatalog
     private let shortcuts: ShortcutCenter
     private let loginItem: LoginItemController
-    private let navigation = SettingsNavigationModel()
+    private let navigation: SettingsNavigationModel
     private let aiCenter: AIProviderCenterState
     private let standby: StandbyUIState
     private var hasBeenShown = false
@@ -39,8 +39,11 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
          standby: StandbyUIState? = nil,
          onOpenPermissionCard: ((PermissionKind) -> Void)? = nil,
          onRelaunchForScreenPermission: (() -> String?)? = nil,
+         onOpenSkills: (() -> Void)? = nil,
+         agents: MCPAgents? = nil,
          onLicenses: @escaping () -> Void = {}, autosavesFrame: Bool = true) {
         self.autosavesFrame = autosavesFrame
+        navigation = SettingsNavigationModel(hasAgents: agents != nil)
         permissionMonitor = UIPermissionMonitor(permissions: permissions)
         let claude = claudeCheck.map { UIClaudeStatusModel(check: $0) } ?? UIClaudeStatusModel(fetch: claudeStatus)
         self.claudeStatus = claude
@@ -76,6 +79,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         }
 
         window.title = SettingsBrand.wordmark
+        // The connections section can contain a private path even before a folder is shared.
+        if agents != nil { window.sharingType = .none }
         window.isReleasedWhenClosed = false
         window.contentMinSize = Self.minimumContentSize
         window.appearance = NSAppearance(named: .darkAqua)
@@ -98,6 +103,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             onSelectSection: { [weak self] section in self?.selectSection(section) },
             onOpenPermissionCard: onOpenPermissionCard,
             onRelaunchForScreenPermission: onRelaunchForScreenPermission,
+            onOpenSkills: onOpenSkills,
+            agents: agents,
             onLicenses: onLicenses,
             onDone: { [weak self] in _ = self?.requestClose() }))
         // Only enforce the minimum size; the user may resize the window freely.
@@ -323,6 +330,10 @@ struct SettingsView: View {
     var onOpenPermissionCard: ((PermissionKind) -> Void)? = nil
     /// Relaunches Hyperglide for Screen Recording, returning an error message if relaunch failed.
     var onRelaunchForScreenPermission: (() -> String?)? = nil
+    /// Opens the shared local Skills library window.
+    var onOpenSkills: (() -> Void)? = nil
+    /// Agents connected over MCP. Without it there is no such section.
+    var agents: MCPAgents? = nil
     /// Opens the Licenses window.
     var onLicenses: () -> Void = {}
     /// Closes the window (Done button, Esc).
@@ -345,6 +356,8 @@ struct SettingsView: View {
         onSelectSection: ((SettingsSection) -> Void)? = nil,
         onOpenPermissionCard: ((PermissionKind) -> Void)? = nil,
         onRelaunchForScreenPermission: (() -> String?)? = nil,
+        onOpenSkills: (() -> Void)? = nil,
+        agents: MCPAgents? = nil,
         onLicenses: @escaping () -> Void = {},
         onDone: @escaping () -> Void = {}
     ) {
@@ -367,6 +380,8 @@ struct SettingsView: View {
         self.onSelectSection = onSelectSection
         self.onOpenPermissionCard = onOpenPermissionCard
         self.onRelaunchForScreenPermission = onRelaunchForScreenPermission
+        self.onOpenSkills = onOpenSkills
+        self.agents = agents
         self.onLicenses = onLicenses
         self.onDone = onDone
     }
@@ -464,7 +479,7 @@ struct SettingsView: View {
                 shortcuts: shortcuts
             )
         case .commands:
-            SettingsCommandsSectionView(settings: settings, compact: isCompactWidth)
+            SettingsCommandsSectionView(settings: settings, compact: isCompactWidth, onOpenSkills: onOpenSkills)
         case .astraClips:
             SettingsAstraClipsSectionView(
                 settings: settings,
@@ -485,6 +500,8 @@ struct SettingsView: View {
                 onOpenPermissionCard: onOpenPermissionCard,
                 onRelaunchForScreenPermission: onRelaunchForScreenPermission
             )
+        case .agents:
+            if let agents { MCPConnectionsView(connections: agents.connections, t3: agents.t3) }
         }
     }
 
@@ -505,7 +522,7 @@ struct SettingsView: View {
             let grantedCount = all.filter { permissions.state($0) == .granted }.count
             let missingRequired = all.contains { $0.isRequired && permissions.state($0) != .granted }
             return (L10n.format("permissions.header.badge", String(grantedCount), String(all.count)), missingRequired ? .warning : .positive)
-        case .appearance, .ai, .voice, .shortcuts, .commands, .behavior:
+        case .appearance, .ai, .voice, .shortcuts, .commands, .behavior, .agents:
             return nil
         }
     }

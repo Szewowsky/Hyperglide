@@ -177,9 +177,8 @@ public final class HTTPModelSession: ClaudeSessioning {
     public func send(text: String, imageJPEG: Data?, priority: MessagePriority?) throws {
         if !isRunning { try start() }
         nextTurnID += 1
-        var blocks: [HTTPChatMessage.Block] = []
-        if let imageJPEG { blocks.append(.jpeg(imageJPEG)) }
-        blocks.append(.text(text))
+        let blocks: [HTTPChatMessage.Block] = TurnMessage.orderedParts(for: text, texts: [.text(text)],
+                                                                     images: imageJPEG.map { [.jpeg($0)] } ?? [])
         queue.append(QueuedTurn(id: nextTurnID, connection: (try? validConfig()).map { Connection($0) }, blocks: blocks))
         if priority == .now, active != nil {
             interrupt() // Also starts the next queued turn.
@@ -471,6 +470,10 @@ public final class HTTPModelSession: ClaudeSessioning {
         history = HTTPModelHistory.appendingUser(blocks, to: history, compactOlderScreens: config.compactOlderScreens)
         history = HTTPModelHistory.trimmed(history, maxTurns: historyTurnLimit, targetTurns: historyTrimTarget)
         history = HTTPModelHistory.budgeted(history, budgetTokens: config.effectiveHistoryTokenBudget)
+        if blocks != next.blocks, next.blocks.contains(where: { if case .jpeg = $0 { return true } else { return false } }),
+           HTTPModelHistory.isAgentTask(history) {
+            deliverLater([.pictureNotRead])
+        }
 
         let codexAccount = account
         let expectedRevision = expectedAccount
@@ -553,7 +556,10 @@ public final class HTTPModelSession: ClaudeSessioning {
         case let .featureRejected(feature):
             rejectedFeatures[feature, default: []].insert(modelKey(turn.config))
             turn.disabledFeatures.insert(feature)
-            if feature == .images { history = HTTPModelHistory.withoutImages(history) }
+            if feature == .images {
+                history = HTTPModelHistory.withoutImages(history)
+                if HTTPModelHistory.isAgentTask(history) { outbox.append(.pictureNotRead) }
+            }
             if feature == .reasoningEffort {
                 // Every step of the ladder was rejected: the field is left out, and nothing is remembered.
                 loweredEffort[modelKey(turn.config)] = nil

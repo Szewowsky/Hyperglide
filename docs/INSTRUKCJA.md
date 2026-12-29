@@ -4,9 +4,9 @@
 
 ## Instalacja
 
-**[Pobierz Hyperglide 0.6.0 Preview 10 (DMG)](https://github.com/Szewowsky/Hyperglide/releases/download/v0.6.0-preview.10/Hyperglide-0.6.0-preview.10-arm64.dmg)** · build 39 · Apple Silicon · macOS 14 lub nowszy
+**[Pobierz Hyperglide 0.6.0 Preview 11 (DMG)](https://github.com/Szewowsky/Hyperglide/releases/download/v0.6.0-preview.11/Hyperglide-0.6.0-preview.11-arm64.dmg)** · build 45 · Apple Silicon · macOS 14 lub nowszy
 
-To wersja testowa podpisana certyfikatem Developer ID i notaryzowana przez Apple. Publiczny kod na gałęzi `main` odpowiada tej wersji (0.6.0 Preview 10, build 39). Suma SHA-256 instalatora wynosi `6c96dfd2f00a94f0f0278c13186119d027f35fb39b115a1804b5e21ecab5c0ee`.
+To wersja testowa podpisana certyfikatem Developer ID i notaryzowana przez Apple. Publiczny kod na gałęzi `main` odpowiada tej wersji (0.6.0 Preview 11, build 45). Suma SHA-256 instalatora wynosi `e32e3a791bb5eae197a76c6c7e357ff2d8331d0836d0ab06a159b18cc924c74a`.
 
 1. Pobierz DMG z linku powyżej i zamknij działającą kopię Hyperglide.
 2. Otwórz obraz DMG i przeciągnij `Hyperglide.app` na skrót folderu `Applications`. Jeśli masz uruchomione starsze `Glide.app`, zamknij je wcześniej; przy pierwszym starcie Hyperglide przeniesie automatycznie Twoje ustawienia, klucze z Pęku kluczy, notatki i pobrane modele mowy (bez usuwania starych ustawień Glide).
@@ -92,7 +92,7 @@ Kulka to mały znak Hyperglide pod notchem. Na ekranie bez notcha stoi u góry n
 | Zmienić model lub effort | Najedź na kulkę i kliknij **⋯** |
 | Otworzyć menu | Kliknij kulkę prawym przyciskiem |
 
-**Stany.** Gdy pasek jest schowany, pod kulką widać krótki podpis, np. „Słucham”, „Myślę”, „Czekam na zgodę”, „Gotowe” albo „Nie udało się”. W spoczynku podpisu nie ma. Na pytanie o zgodę odpowiadasz w karcie paska, nie na kulce.
+**Stany.** Gdy pasek jest schowany, pod kulką widać krótki podpis, np. „Słucham”, „Myślę”, „Czekam na zgodę”, „Gotowe” albo „Nie udało się”. W spoczynku podpisu nie ma. Pytania o czynności w zadaniu pojawiają się w karcie paska. Parowanie z agentem ma osobną kartę.
 
 **Dymek z odpowiedzią.** Odpowiedź jest w jednym miejscu: w pasku, gdy jest otwarty, a w dymku, gdy jest schowany. W dymku możesz skopiować odpowiedź, przypiąć ją albo zamknąć. Przy długiej odpowiedzi kliknij **Pokaż całość**. Kliknięcie tekstu otwiera pasek. Nieprzypięty dymek po pewnym czasie znika sam. Najechanie myszą go zatrzymuje. Przypięty znika razem z rozmową, gdy zaczniesz nową.
 
@@ -153,7 +153,7 @@ Własne frazy i instrukcje są zapisane lokalnie w ustawieniach aplikacji. Nie u
 
 <p align="center"><a href="images/consent-pl.png"><img src="images/consent-pl.png" alt="Trzy pytania: wysłanie wiadomości, usunięcie pliku bez skrótu Return i start nagrywania" width="820"></a></p>
 
-W nowszych wydaniach nie ma osobnych trybów pracy - bezpieczeństwo opiera się na pytaniach o zgodę przed konkretną czynnością. W **Ustawienia → Zachowanie → Potwierdzanie działań** możesz włączyć **Pytaj przed każdą zmianą zewnętrzną**. Po 60 sekundach bez odpowiedzi pytanie wygasa jako odmowa.
+W nowszych wydaniach nie ma osobnych trybów pracy - bezpieczeństwo opiera się na pytaniach o zgodę przed konkretną czynnością. W **Ustawienia → Zachowanie → Potwierdzanie działań** możesz włączyć **Pytaj przed każdą zmianą zewnętrzną**. Po 60 sekundach bez odpowiedzi pytanie wygasa jako odmowa. Włączenie **Zdalnego dostępu** wymaga wyłączenia tego przełącznika, co wpływa też na Twoje własne zadania.
 
 Karta pytania o zgodę nazywa na przycisku to, co naprawdę się stanie: **Wyślij**, **Opublikuj**, **Usuń**, **Zapłać**, **Otwórz**, **Wklej**, **Nagrywaj** albo **Kontynuuj** (zawsze **Kontynuuj** dla pytań od AI, podpisanych **Pytanie od AI**). Ostrzeżenia i cel czynności zostają przypięte nad przewijaną treścią, a strona, aplikacja, element i okno stoją w osobnych wierszach. Ukryte znaki sterujące są usuwane z podglądu z ostrzeżeniem. Gdy karta jest ukryta przed nagraniem, a działa Tryb prezentacji albo zgoda na pokazanie paska lub pytań, nosi podpis **Poproszono o ukrycie**.
 
@@ -199,9 +199,9 @@ Wpisy trafiają na ten Mac. Po zapisie zobaczysz „Zapisano na Półce Hypergli
 | „Pokaż półkę” | Wyszukiwarkę, podgląd, edycję i kopiowanie |
 | „Skopiuj ostatni wpis z półki” | Najnowszy obraz albo tekst w schowku macOS, gotowy do wklejenia |
 
-Hyperglide odczytuje schowek macOS wyłącznie na polecenie. Pomija pliki i treść oznaczoną jako poufna lub tymczasowa. Gdy aplikacja nie udostępnia zaznaczenia, użyj **⌘C** i powiedz „Zapisz schowek na półce”. W **Settings → Behavior** ustawienie **Screenshots → Never** blokuje zapis nowych zrzutów.
+Hyperglide odczytuje schowek macOS wyłącznie na polecenie. Pomija pliki i treść oznaczoną jako poufna lub tymczasowa. Gdy aplikacja nie udostępnia zaznaczenia, użyj **⌘C** i powiedz „Zapisz schowek na półce”. W **Settings → Behavior** ustawienie **Screenshots → Never** blokuje zapis nowych zrzutów. Dla pojedynczych aplikacji możesz użyć **Ustawienia → Zachowanie → Bez zrzutów**.
 
-Materiały są w `~/Library/Application Support/Hyperglide/Notes/`. Każdy folder zawiera `note.json` i opcjonalnie `image.jpg`. Pliki są lokalne i nie mają osobnego szyfrowania. Wyszukiwanie obejmuje treść, opis i nazwę aplikacji, bez OCR zdjęć. W oknie Półki **⌘N** tworzy wpis. Kliknięcie kosza wymaga potwierdzenia i przenosi cały folder wpisu do Kosza macOS. Domyślnie okno Półki prosi system macOS o pominięcie podczas przechwytywania ekranu; aby pokazać je na nagraniu lub transmisji, włącz **Ustawienia → Zachowanie → Nagrywanie i transmisje → Pokaż Półkę Hyperglide w nagraniach i transmisjach**.
+Materiały są w `~/Library/Application Support/Hyperglide/Notes/`. Każdy folder wpisu zawiera `note.json` i opcjonalnie `image.jpg`. Przy obrazach od agentów `image.jpg` to podgląd, a obok niego jest oryginał w pliku `original.png` lub `original.jpg`. Pliki są lokalne i nie mają osobnego szyfrowania. Wyszukiwanie obejmuje treść, opis i nazwę aplikacji, bez OCR zdjęć. W oknie Półki **⌘N** tworzy wpis. Kliknięcie kosza wymaga potwierdzenia i przenosi cały folder wpisu do Kosza macOS. Domyślnie okno Półki prosi system macOS o pominięcie podczas przechwytywania ekranu; aby pokazać je na nagraniu lub transmisji, włącz **Ustawienia → Zachowanie → Nagrywanie i transmisje → Pokaż Półkę Hyperglide w nagraniach i transmisjach**.
 
 **Kilka wpisów naraz.** Na liście Półki zaznaczasz jak w Finderze. **⌘-klik** dodaje lub odejmuje wpis, **⇧-klik** zaznacza zakres, a **⌘A** albo **Zaznacz wszystkie** bierze wszystkie wpisy widoczne przy obecnym filtrze i wyszukiwaniu. Strzałki zmieniają wpis, a z **⇧** rozszerzają zaznaczenie. Klawisz **Delete**, **⌘Delete** lub przycisk **Usuń** pyta raz, np. „Przenieść 5 wpisów do Kosza?”. Jeśli któregoś wpisu nie da się przenieść, zostaje zaznaczony, a komunikat podaje, ilu wpisów to dotyczy. **Esc** albo **Odznacz** wraca do jednego wpisu, a kolejny Esc zamyka okno. Wpis ukryty przez zmianę filtra lub wyszukiwania wypada z zaznaczenia.
 
@@ -216,7 +216,7 @@ To samo zrobisz przy kulce. Najedź na nią i kliknij **⋯** albo wybierz z jej
 - „Wróć do Sonneta” przywraca Claude Code.
 - Wybierz **Ustawienia → AI → Dodaj dostawcę → Codex (logowanie ChatGPT)**. Jeśli masz już aktywną sesję w Codex CLI, Hyperglide pobierze listę modeli. W przeciwnym razie wybierz **Zaloguj przez ChatGPT** i dokończ logowanie w przeglądarce. Zmiana konta dotyczy również Codex CLI. OpenAI rozlicza dostęp przez API osobno.
 
-**Astra Clips** wymaga osobnej zgody w ustawieniach, wybranej Astry, dostępnego skrótu, dozwolonych zrzutów, wejścia obrazu i uprawnienia do nagrywania ekranu. Włącz klipy, odtwórz materiał i trzymaj **⌃⌥V**. Po zwolnieniu skrótu lub po 10 sekundach Hyperglide przesyła do OpenAI do 20 klatek z ekranu pod kursorem i dźwięk systemowy. Mogą być widoczne i słyszalne inne aplikacje. Klip nie zawiera mikrofonu. W czasie nagrywania **Esc** odrzuca materiał. Po wysłaniu zatrzymanie analizy nie cofa transmisji. Wynik jest opisem do czytania, bez wykonywania poleceń.
+**Astra Clips** wymaga osobnej zgody w ustawieniach, wybranej Astry, dostępnego skrótu, dozwolonych zrzutów, wejścia obrazu i uprawnienia do nagrywania ekranu. Włącz klipy, odtwórz materiał i trzymaj **⌃⌥V**. Po zwolnieniu skrótu lub po 10 sekundach Hyperglide przesyła do OpenAI do 20 klatek z ekranu pod kursorem i dźwięk systemowy. Mogą być widoczne i słyszalne inne aplikacje. Jeśli aplikacja z włączonym **Bez zrzutów** działa choćby przez część nagrania, cały klip jest bez dźwięku. Zmiana tej listy podczas nagrania odrzuca klip. Klip nie zawiera mikrofonu. W czasie nagrywania **Esc** odrzuca materiał. Po wysłaniu zatrzymanie analizy nie cofa transmisji. Wynik jest opisem do czytania, bez wykonywania poleceń.
 
 ### Gdy skończy się limit
 
@@ -268,7 +268,7 @@ Do nagrywania strzałek i podpisów wybierz **ekran albo obszar**. Przy pojedync
 
 **Z Półki do T3**. „Wklej z półki do nowego wątku w T3” otwiera nowy szkic w bieżącym kontekście T3 Code. Możesz też powiedzieć „Skopiuj ostatni wpis z półki i wklej go do nowego wątku w T3 bez wysyłania”. Jeśli masz już otwarte puste pole wiadomości, użyj „Wklej z półki do T3” lub „Półka do T3”. Obie komendy rozpoznają również wymowę „te trzy”.
 
-**Jak liczyć wpisy.** Półka numeruje od najnowszego. „Wpis” liczy całą listę, „screen” liczy obrazy, a „tekst” wpisy bez obrazu. Obraz ze schowka też ma numer screena. Filtry **Wszystkie**, **Screeny** i **Teksty** oraz wyszukiwanie zachowują oba numery. Po dodaniu lub usunięciu wpisu numery mogą się zmienić.
+**Jak liczyć wpisy.** Półka numeruje Twoje wpisy od najnowszego. Grupa **Od agentów** ma osobne oznaczenia A1, A2… Dodanie wpisu przez agenta nie zmienia Twojej numeracji. „Wpis” liczy wszystkie Twoje wpisy, „screen” liczy obrazy, a „tekst” wpisy bez obrazu. Obraz ze schowka też ma numer screena. Filtry **Wszystkie**, **Screeny** i **Teksty** oraz wyszukiwanie zachowują oba numery. Po dodaniu lub usunięciu wpisu numery mogą się zmienić.
 
 Załóżmy, że na Półce masz od góry obraz A, tekst, obraz B z opisem „Poprawić przycisk”, obraz C i obraz D. Gdy T3 jest na pierwszym planie i masz otwarte puste pole wiadomości, możesz użyć krótkiej komendy.
 
@@ -340,15 +340,64 @@ Sześć ostrzejszych wyborów prywatności jest zapisanych także osobno, więc 
 
 Gdy przy starcie nie da się odczytać ustawień, Hyperglide niczego nie zmienia, robi kopię (trzyma najwyżej trzy) i otwiera okno **„Nie mogę odczytać Twoich ustawień. Nic nie zostało zmienione.”** z przyciskami **Pokaż kopię**, **Spróbuj ponownie** i **Zamknij**. **Zacznij od nowych ustawień** pojawia się od razu przy uszkodzonym pliku, a przy nieudanym odczycie dopiero, gdy nie pomogło ponowne uruchomienie Maca. Klucze API i Półka zostają, a o zgody aplikacja zapyta od nowa.
 
+## Agenci i zadania
+
+W **Ustawienia → Agenci** zgody **Półka**, **Skille** i **Zadania** są na każdej nowej karcie parowania domyślnie wyłączone i ustawiane osobno. Zgoda **Zadania** działa wyłącznie przy trwałym połączeniu **T3 Code na tym Macu** z zaznaczoną opcją **Zapamiętaj połączenie** i wymaga **Claude Code 2.1.358+** w T3 Code. Połączenie obejmuje wszystkie obecne i przyszłe projekty T3 na tym Macu. Przy włączonym **Zdalnym dostępie** zadania mogą ruszać bez osobnego pytania w jednej dozwolonej aplikacji. Klucz wkleja się tylko jako wartość zmiennej z zaznaczonym **Secret**.
+
+### Co wybrać na Macu
+
+1. W **Ustawienia → Agenci** połącz **T3 Code na tym Macu** z opcją **Zapamiętaj połączenie** i włącz zgodę **Zadania** osobno od **Półki** i **Skilli**.
+2. W sekcji **Dozwolone aplikacje** kliknij **Dodaj aplikację…** i wybierz zainstalowaną aplikację, którą chcesz dodać, na przykład Notatki. Na macOS 27.3 lub nowszym użyj **Uruchom i sprawdź**, jeśli przycisk jest widoczny. Działająca aplikacja może zostać sprawdzona automatycznie.
+3. Jeśli chcesz ukryć obraz wybranej aplikacji, włącz ją w **Ustawienia → Zachowanie → Bez zrzutów**. Przy takiej pozycji na liście pojawi się dopisek **Bez zrzutów, na karcie same kroki**.
+4. W sekcji **Zdalny dostęp** wybierz **Godzina**, **8 godzin** albo **Do wyłączenia** i kliknij **Włącz zdalny dostęp**. Gdy masz włączone **Pytaj przed każdą zmianą zewnętrzną**, trzeba najpierw kliknąć **Wyłącz pytanie**, co dotyczy również Twoich własnych zadań.
+
+### Przykład polecenia
+
+W rozmowie z Claude Code w T3 Code możesz wysłać takie polecenie dla jednej dozwolonej aplikacji, tutaj Notatek.
+
+```text
+Użyj Hyperglide w aplikacji Notatki, sprawdź najnowszą notatkę ze słowem „Zakupy” i streść jej pozycje bez zmieniania treści.
+```
+
+### Co robić na telefonie
+
+Otwórz ten sam wątek w T3 Code i wyślij polecenie. Na karcie widzisz stan zadania (**W trakcie**, **Gotowe**, **Twoja kolej**, **Przerwane** albo **Nie udało się**) i listę kroków. Podgląd aplikacji i zrzuty zależą od ustawień oraz uprawnień macOS. Przy włączonym **Bez zrzutów** albo gdy aplikacja nie jest na wierzchu, widzisz same kroki bez obrazu. **Pokaż wynik** służy do obudzenia uśpionej rozmowy, a T3 prosi wtedy o wysłanie krótkiej wiadomości. Odzyskanie wyniku po zamknięciu wątku nie jest gwarantowane. Sprawdzono z telefonu jedno zadanie w Kalkulatorze. Karta przez całą próbę pozostawała bez obrazu.
+
+### Kto co widzi
+
+- Agent zlecający (Claude Code w T3 Code) dostaje identyfikator zadania, stan, powód zakończenia i pole `changed`, bez obrazu i odpowiedzi. Pole `changed` mówi, czy Hyperglide wpisywał, zmieniał pole lub przeciągał (`yes`), tylko klikał lub naciskał klawisze (`unknown`), czy nic z tych rzeczy (`no`), bez potwierdzania skutku. Przy odmowie może też dostać listę dozwolonych aplikacji, więc nie dodawaj aplikacji o nazwach, których nie chcesz ujawniać. Tekst odpowiedzi otrzyma dopiero po wybraniu **Przekaż agentowi** i potwierdzeniu wysyłki w T3 Code, co może przekazać tę treść dostawcy modelu agenta.
+- Właściciel widzi kartę w rozmowie, czyli stan, listę kroków, podgląd aplikacji (zależnie od ustawień i uprawnień, albo same kroki przy **Bez zrzutów**) oraz treść odpowiedzi.
+- Model Hyperglide dostaje polecenie, listę elementów i możliwy tekst z tej jednej aplikacji. Otrzymuje też jej zrzuty, chyba że aplikacja ma włączone **Bez zrzutów**. Nie zostawiaj czułych danych w aplikacji, w której pozwalasz pracować zadaniom.
+
+### Jak przerwać i wyłączyć zdalny dostęp
+
+Trwające zadanie zatrzymasz przyciskiem **Zatrzymaj** na karcie albo ruchem myszy lub klawiszem na Macu. Usunięcie aplikacji z listy **Dozwolone aplikacje** także od razu kończy zadanie. Aby zakończyć dostęp, kliknij **Wyłącz** w **Ustawienia → Agenci → Zdalny dostęp** albo wybierz **Wyłącz zdalny dostęp** w menu ikony fali. Wyłączenie działa od razu i kończy trwające zadanie, a wyniki zakończonych zadań nadal odczytasz w T3 Code.
+
+### Bez zrzutów
+
+W **Ustawienia → Zachowanie → Bez zrzutów** wyłączasz obraz wybranych aplikacji z nowych zrzutów. Gdy chroniona aplikacja działa choćby przez część nagrania, cały klip Astry jest bez dźwięku. Zmiana listy podczas nagrania odrzuca klip. Gdy choć jedna aplikacja ma ten przełącznik, ze zrzutów znikają też powiadomienia, Dock i tapeta. Tekst aplikacji nadal może trafić do wybranego modelu AI, a wcześniejsze wpisy na Półce zostają. Jeśli nie da się odczytać listy, Hyperglide nie robi żadnych zrzutów, dopóki nie włączysz wybranych aplikacji i nie klikniesz **Zatwierdź listę**.
+
+### Ograniczenia prywatności i czasu
+
+Zadanie ma się zatrzymać przed wysłaniem, zakupem, usunięciem, publikacją, nadpisaniem lub wpisaniem hasła. Może przeoczyć nieopisany przycisk.
+
+Aplikacje z grupy **Zawsze zamknięte** nie mogą trafić na listę dozwolonych. Należą do nich Hyperglide, agenci, terminale, edytory uruchamiające kod, przeglądarki, aplikacje obsługujące adresy WWW, strony zapisane jako aplikacje, Finder, Ustawienia systemowe, menedżery haseł, automatyzacja i zdalny ekran.
+
+**Zdalny dostęp** jest zawsze wyłączony po restarcie Hyperglide albo Maca. Gdy jest włączony, Hyperglide trzyma włączony ekran i nie zmienia ustawień blokady Maca, więc każda osoba, która podejdzie, może go użyć.
+
+Jedno zadanie działa w jednej aplikacji i kończy się najpóźniej po 10 minutach. Przerywa się też po 3 minutach bez pytania agenta o wynik, po zablokowaniu lub uśpieniu Maca, gdy inny program będzie na wierzchu drugi raz albo dłużej niż 5 sekund, a także po użyciu myszy lub klawiatury na Macu. Podgląd na karcie zakrywa się po 5 sekundach bez nowego obrazu. Wyniki pozostają w pamięci do 24 godzin od początku zadania i mogą zniknąć wcześniej po cofnięciu zgody, zamknięciu Hyperglide lub przekroczeniu 50 wpisów.
+
 ## Prywatność
 
-Polecenia rozpoznane lokalnie obsługuje aplikacja. Swobodny tekst trafia do wybranego modelu wraz z kontekstem ekranu zgodnie z ustawieniami. Błąd rozpoznania mowy może sprawić, że fraza zostanie potraktowana jako swobodny tekst. Do poufnych zapisków używaj **⌘N** w schowku. Rozpoznawanie na żywo używa mechanizmów Apple, które mogą skorzystać z serwerów Apple. W zwykłym trybie gotowy model lokalny przygotowuje ostateczny tekst. Jeśli nie zdąży lub zwróci nieprawdopodobny zapis, Hyperglide korzysta z transkrypcji Apple. W trybie przytrzymania bez Apple nie ma tego przełączenia. Codex może dołączać globalne instrukcje z `~/.codex/AGENTS.md`. Konto ChatGPT ma własne limity.
+**Połączeni agenci.** Dostęp do **Półki**, **Skilli** i **Zadań** jest domyślnie wyłączony. Po Twojej zgodzie agent z dostępem do **Półki** lub **Skilli** może czytać całą Półkę lub zatwierdzone skille, a odczytana treść może trafić do dostawcy jego modelu. Może też dodawać wpisy i proponować dodanie, zmianę lub usunięcie skilla, przy czym każdą propozycję zatwierdzasz osobno. Zgoda **Zadania** dotyczy tylko trwałego połączenia **T3 Code na tym Macu** przy włączonym **Zdalnym dostępie**, co opisuje sekcja [Agenci i zadania](#agenci-i-zadania). **Odłącz** kończy dostęp od razu, ale nie cofa tego, co agent już dostał.
+
+Polecenia rozpoznane lokalnie obsługuje aplikacja. Swobodny tekst trafia do wybranego modelu wraz z kontekstem ekranu zgodnie z ustawieniami. Błąd rozpoznania mowy może sprawić, że fraza zostanie potraktowana jako swobodny tekst. Wpis dodany przez **⌘N** na Półce też może przeczytać agent z dostępem do Półki. Rozpoznawanie na żywo używa mechanizmów Apple, które mogą skorzystać z serwerów Apple. W zwykłym trybie gotowy model lokalny przygotowuje ostateczny tekst. Jeśli nie zdąży lub zwróci nieprawdopodobny zapis, Hyperglide korzysta z transkrypcji Apple. W trybie przytrzymania bez Apple nie ma tego przełączenia. Codex może dołączać globalne instrukcje z `~/.codex/AGENTS.md`. Konto ChatGPT ma własne limity.
 
 **Czuwanie.** Gdy je włączysz, mikrofon jest otwarty, dopóki go nie wyłączysz albo nie zamkniesz Hyperglide. Dźwięk zostaje w pamięci, a mowę rozpoznaje model Parakeet na tym Macu. Zdania bez „Hej Hyperglide” znikają od razu: nie trafiają do logów, na dysk, do Apple ani do AI. Polecenie po haśle działa jak wpisane, więc może trafić do wybranego modelu.
 
 **Gdy zadanie przejmuje inne AI.** Jeśli limit Claude lub Codex skończy się w trakcie zadania, a Ty zgodzisz się na karcie albo masz włączone **Przejmij sam**, wskazane AI dostaje Twoje polecenia z tego zadania, listę wykonanych kroków i ekran. Listę pisze Hyperglide. Tekst wpisany w pola (od trzech znaków) jest z niej usuwany, także gdy powtarza go przycisk albo podpowiedź. Wcześniejsza rozmowa i odpowiedzi poprzedniego modelu nie są wysyłane. Dopóki karta czeka, nic z zadania nigdzie nie trafia.
 
-**Półka i model.** Gdy poprosisz o wpis z Półki słowami, których Hyperglide nie zna („Weź, proszę, wklej screen jeden z półki”), a aktywny jest model podłączony przez API albo Claude Code, wybrany model dostaje osobne, jednorazowe zapytanie. Zawiera ono Twoje zdanie, spis najwyżej 50 najnowszych wpisów (numer, rodzaj, aplikacja, zaznaczony wiersz) i **opisy screenów**, skrócone do 120 znaków. Obrazy oraz treść tekstów, zaznaczeń i wpisów ze schowka nie wychodzą z Maca. Spis nie trafia do zwykłych zadań asystenta. Zanim pójdzie pierwszy raz, Hyperglide raz o tym poinformuje. Wyłączysz to przełącznikiem **Ustawienia → Komendy → Model rozpoznaje komendy, których nie znam**; wtedy spis nie jest wysyłany nigdy. Przy Claude Code spis trafia do osobnego, jednorazowego procesu bez narzędzi. Codex i OpenCode na razie nie dostają spisu.
+**Półka i model.** Gdy poprosisz o wpis z Półki słowami, których Hyperglide nie zna („Weź, proszę, wklej screen jeden z półki”), a aktywny jest model podłączony przez API albo Claude Code, wybrany model dostaje osobne, jednorazowe zapytanie. Zawiera ono Twoje zdanie, spis najwyżej 50 Twoich najnowszych wpisów bez grupy **Od agentów** (numer, rodzaj, aplikacja, zaznaczony wiersz) i **opisy screenów**, skrócone do 120 znaków. To zapytanie nie zawiera obrazów ani treści notatek tekstowych, zaznaczeń i wpisów ze schowka. Spis nie trafia do zwykłych zadań asystenta. Zanim pójdzie pierwszy raz, Hyperglide raz o tym poinformuje. Wyłączysz to przełącznikiem **Ustawienia → Komendy → Model rozpoznaje komendy, których nie znam**. Ten przełącznik nie zmienia dostępu agentów do Półki. Przy Claude Code spis trafia do osobnego, jednorazowego procesu bez narzędzi. Codex i OpenCode nie rozpoznają tych komend.
 
 Wpis wklejony do aplikacji jest od tej chwili na ekranie. Może trafić do modelu w kolejnym zadaniu, tak jak po ręcznym wklejeniu.
 

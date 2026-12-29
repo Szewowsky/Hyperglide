@@ -12,6 +12,8 @@ Every prompt is answered with "done". Magic words in its text:
     LOOK  answer with "look" instead, so that the agent takes another step
     HOLD  wait with the answer until there is a file `release` in the support folder
 
+With a file `answers.json` (a list) the nth prompt of a session is answered with its nth entry, as long as there is one.
+
 The version it reports is the content of `version` there ("1.18.3" without the file; an empty file: it doesn't say).
 A file `fails` there makes it exit before it listens ("launch"), run without ever saying where it listens ("noport"),
 refuse to create sessions ("session", or quoting SECRET: "session-secret"), take prompts without ever answering them
@@ -50,6 +52,7 @@ def read_file(name, missing):
 ACCOUNT = read_file("auth.json", "")
 VERSION = read_file("version", "1.18.3")
 FAILS = read_file("fails", "")
+ANSWERS = json.loads(read_file("answers.json", "[]"))
 # "wrapper…": like an npm or bun shim, this process only starts the server (or `models`) as its child, which acts on
 # the rest of the word ("wrapper-noport", "wrapper-models-hang"); a signal to it doesn't reach the child.
 CHILD = os.environ.get("FAKE_OPENCODE_CHILD") == "1"
@@ -83,7 +86,7 @@ def prompt(session, body):
     said = "".join(part.get("text", "") for part in body["parts"])
     while "HOLD" in said and not os.path.exists(os.path.join(ROOT, "release")):
         time.sleep(0.002)
-    answer = "look\n" if "LOOK" in said else "done"
+    answer = ANSWERS[number - 1] if number <= len(ANSWERS) else "look\n" if "LOOK" in said else "done"
     message = "msg_%d" % number
     emit("session.status", session, status={"type": "busy"})
     emit("message.updated", session, info={"id": message, "role": "assistant"})

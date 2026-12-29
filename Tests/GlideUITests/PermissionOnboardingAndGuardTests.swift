@@ -304,13 +304,15 @@ final class PermissionOnboardingAndGuardTests: XCTestCase {
         trialVoiceSession: TrialVoiceSession? = nil,
         trialGate: TrialShortcutGate? = nil
     ) -> OnboardingWindowController {
+        let keys = APIKeyStore(allowsEnvironment: false, environment: { [:] })
+        keys.usesKeychain = false
         let controller = OnboardingWindowController(
             settings: settings,
             initialPage: initialPage,
             claudeStatus: { ClaudeStatus() },
             permissions: permissions,
             hotKeyName: "⌃⌥Space",
-            keys: APIKeyStore(allowsEnvironment: false, environment: { [:] }),
+            keys: keys,
             codexStatusProvider: { nil },
             codexAccount: { CodexAccountMark(revision: 0, signedIn: false) },
             permissionCard: permissionCard,

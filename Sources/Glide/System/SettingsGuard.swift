@@ -306,7 +306,7 @@ struct SettingsGuard {
         return replaceSettings()
     }
 
-    /// Keeps the previous settings that macOS returned, tightening only the seven privacy settings and consents.
+    /// Keeps the previous settings that macOS returned, tightening only the eight privacy settings and consents.
     /// Re-verifies all A.3 preconditions and a complete copy before writing anything. The note stays open until `confirmSave`.
     func keepPreviousSettings() -> NewSettings {
         guard case let .problem(problem) = check(), problem.kind == .newSettingsLost else { return .lookAgain }

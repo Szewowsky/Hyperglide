@@ -38,8 +38,8 @@ public enum ActionParser {
         return payload.contains("DSML") ? "" : payload
     }
 
-    /// Parses one line. Returns nil for blank lines, comments and code fences.
-    public static func parse(line raw: String) -> ParseResult? {
+    /// A line's command word, and the line without list markers and backticks. nil for blank lines, comments and code fences.
+    private static func command(in raw: String) -> (name: String, first: Token, line: String, arguments: ArgCursor)? {
         var line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if line.isEmpty || line.hasPrefix("```") || line.hasPrefix("//") || line == "#" || line.hasPrefix("# ") {
             return nil
@@ -54,7 +54,7 @@ public enum ActionParser {
         }
         guard !line.isEmpty else { return nil }
         if let markup = toolCallMarkup(line) {
-            return markup.isEmpty ? nil : parse(line: markup)
+            return markup.isEmpty ? nil : command(in: markup)
         }
 
         let tokens = tokenize(line)
@@ -62,9 +62,46 @@ public enum ActionParser {
         var command = first.text.lowercased()
         // "click:", "done." and "Done!" are still commands.
         while command.count > 1, let last = command.last, ":.!".contains(last) { command.removeLast() }
-        let args = Array(tokens.dropFirst())
-        var cursor = ArgCursor(line: line, tokens: args)
+        return (command, first, line, ArgCursor(line: line, tokens: Array(tokens.dropFirst())))
+    }
 
+    /// What a line means only in a task from an agent: one of its
+    /// ends, or a word that ends other tasks but not this one. nil: it means what `parse` says.
+    static func parseEnding(line raw: String) -> StreamingActionParser.Event? {
+        guard case let (command, first, line, arguments)? = command(in: raw) else { return nil }
+        let ending: (String) -> AgentTaskEnding
+        if first.quoted { // A quoted word is only mentioned. (Elsewhere `"done"` still counts as `done`.)
+            let word = command.trimmingCharacters(in: CharacterSet(charactersIn: "”“»").union(.whitespaces)) // „done” keeps its last one.
+            return quotedEndings.contains(word) ? .result(.invalid(line: line, reason: notAnEndingReason)) : nil
+        }
+        switch command {
+        case "question", "ask", "askuser", "ask_user": ending = AgentTaskEnding.question
+        case "blocked": ending = AgentTaskEnding.blocked
+        case "confirm", "approve": ending = AgentTaskEnding.confirm
+        case "stop", "exit", "end": return .result(.invalid(line: line, reason: notAnEndingReason))
+        case _ where successWords.contains(command):
+            // Prose gets the usual reminder and leaves a later `blocked` on the same turn in force.
+            let original = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            return .result(line == first.text ? .action(.done) : .prose(original))
+        default: return nil
+        }
+        var rest = arguments
+        let words = (rest.restAsString() ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return words.isEmpty ? .result(.invalid(line: line, reason: wordlessEndingReason)) : .ending(ending(words))
+    }
+
+    private static let successWords: Set<String> = ["done", "finish", "finished", "complete", "completed"]
+    private static let quotedEndings = successWords.union([
+        "question", "ask", "askuser", "ask_user", "blocked", "confirm", "approve",
+        "end", "stop", "exit",
+    ])
+    static let notAnEndingReason = "this doesn't end the task: write done, question \"…\", blocked \"…\" or confirm \"…\""
+    static let wordlessEndingReason = "it needs words for the user, such as question \"Which note?\""
+
+    /// Parses one line. Returns nil for blank lines, comments and code fences.
+    public static func parse(line raw: String) -> ParseResult? {
+        guard case let (command, first, line, arguments)? = command(in: raw) else { return nil }
+        var cursor = arguments
         switch command {
         case "click", "tap", "leftclick", "left-click", "left_click":
             return parseClick(&cursor, line: line, count: 1, button: .left)
@@ -156,7 +193,7 @@ public enum ActionParser {
             }
             return .action(.confirm(text))
 
-        case "done", "finish", "finished", "complete", "completed", "end", "stop", "exit":
+        case _ where successWords.contains(command), "end", "stop", "exit":
             return .action(.done)
 
         default:
@@ -624,13 +661,19 @@ public struct StreamingActionParser: Sendable {
         /// The line whose deltas came out is complete and is not a `say` after all: forget them.
         case sayDropped
         case result(ParseResult)
+        /// How an agent's task ended (`init(inAgentTask:)`).
+        case ending(AgentTaskEnding)
     }
 
     private var buffer = ""
     /// The text of the unfinished `say` line that already came out as deltas.
     private var streamed = ""
+    private let inAgentTask: Bool
 
-    public init() {}
+    public init() { self.init(inAgentTask: false) }
+
+    /// In a task from an agent some words end the task that mean something else, or nothing, in the user's own.
+    init(inAgentTask: Bool) { self.inAgentTask = inAgentTask }
 
     /// Feed a text delta; returns results for every line completed by it.
     public mutating func feed(_ chunk: String) -> [ParseResult] { Self.results(stream(chunk)) }
@@ -668,6 +711,10 @@ public struct StreamingActionParser: Sendable {
     public var pending: String { buffer }
 
     private mutating func complete(_ line: String, into events: inout [Event]) {
+        if inAgentTask, let ending = ActionParser.parseEnding(line: line) {
+            events.append(ending) // Never a `say`, so none of it came out as deltas.
+            return
+        }
         let result = ActionParser.parse(line: line)
         if case let .action(.say(text)) = result {
             if !streamed.isEmpty || ActionParser.openSayText(in: line) != nil { streamSay(text, into: &events) }

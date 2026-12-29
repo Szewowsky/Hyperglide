@@ -331,6 +331,10 @@ final class CommandBarComposerSnapshotTests: XCTestCase {
     }
 
     func barElements(in window: NSWindow) -> [BarElement] {
+        Self.accessibleElements(in: window)
+    }
+
+    static func accessibleElements(in window: NSWindow) -> [BarElement] {
         guard let content = window.contentView else { return [] }
         var found: [BarElement] = []
         var seen = Set<ObjectIdentifier>()

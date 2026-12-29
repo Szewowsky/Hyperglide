@@ -1,12 +1,13 @@
 import Foundation
+import GlideCore
 
 /// Thin `UserDefaults` wrapper used by the live app (`AppSettings`, `GlideStudioMode`, `RecentModelPairs`,
 /// `APIKeyStore`) so `SettingsSaveMonitor` observes the app's intent at the source (every controlled-key write) and
 /// active privacy markers always win on READ regardless of what macOS returns.
 ///
 /// Every write forwards directly to `backing` (the normal system API). While a privacy marker exists, every read
-/// method returns the marker's stricter value (merging single-provider entries into `providerImageModes` without
-/// touching other providers). Conscious relaxation and disk confirmation remove the overlay together with the marker.
+/// method returns the marker's stricter value (merging single-provider entries into `providerImageModes` and single apps
+/// into `appsWithoutScreenshots` without touching the others). Conscious relaxation and disk confirmation remove the overlay together with the marker.
 final class TrackedSettingsDefaults: UserDefaults, @unchecked Sendable {
     /// Live app defaults wrapping `UserDefaults.standard`. Unit tests construct isolated instances over `InMemoryDefaults`.
     static let live = TrackedSettingsDefaults(backing: .standard)
@@ -47,7 +48,7 @@ final class TrackedSettingsDefaults: UserDefaults, @unchecked Sendable {
                 if entry.setting == "providerImageModes" {
                     return existing.provider == entry.provider
                 }
-                return true
+                return existing.app == entry.app
             }
             privacyOverlays.append(entry)
         }
@@ -59,9 +60,9 @@ final class TrackedSettingsDefaults: UserDefaults, @unchecked Sendable {
         }
     }
 
-    func prunePrivacyOverlays(confirmedAgainst diskValues: [String: Any]) {
+    func prunePrivacyOverlays(file: [String: Any], returned: [String: Any]) {
         lock.withLock {
-            privacyOverlays.removeAll { $0.matchesValues(diskValues) }
+            privacyOverlays.removeAll { $0.isConfirmed(file: file, returned: returned) }
         }
     }
 
@@ -81,6 +82,13 @@ final class TrackedSettingsDefaults: UserDefaults, @unchecked Sendable {
                 merged[provider] = ProviderImageMode.never.rawValue
             }
             return merged
+        }
+        if key == "appsWithoutScreenshots" {
+            let apps = entries.filter { $0.setting == key }.compactMap(\.app)
+            guard !apps.isEmpty else { return nil }
+            var list = AppsWithoutScreenshots(saved: backing.object(forKey: key))
+            for app in apps { list.protect(app) }
+            return list.saved
         }
         if key == "voiceAccuracy" {
             return entries.last(where: { $0.setting == "localPushToTalk" && $0.engine != nil })?.engine

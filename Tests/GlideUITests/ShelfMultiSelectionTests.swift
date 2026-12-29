@@ -31,10 +31,10 @@ final class ShelfMultiSelectionTests: XCTestCase {
         try FileManager.default.createDirectory(at: trash, withIntermediateDirectories: true)
         let refusals = Refusals(), trash = self.trash!
         self.refusals = refusals
-        archive = NoteArchive(root: root) { url in
+        archive = NoteArchive(root: root, trashItem: { url in
             if refusals.contains(url.lastPathComponent) { throw CocoaError(.fileWriteNoPermission) }
             try FileManager.default.moveItem(at: url, to: trash.appendingPathComponent(url.lastPathComponent))
-        }
+        })
         notes = (0..<5).map { index in
             let isImage = index % 2 == 0
             return ClipNote(created: Date(timeIntervalSince1970: Double(500 - index)), kind: isImage ? .screen : .text,

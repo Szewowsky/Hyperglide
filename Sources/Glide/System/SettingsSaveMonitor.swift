@@ -109,7 +109,7 @@ enum SettingsSaveIssue: Equatable, Sendable {
     case saveFailed
     /// Writing or clearing a privacy-tightening marker in the app folder failed immediately.
     case markerSaveFailed
-    /// The privacy markers file was damaged at launch; all seven privacy settings were forced stricter.
+    /// The privacy markers file was damaged at launch; all nine privacy settings were forced stricter.
     case damagedPrivacyMarkers
 }
 
@@ -705,9 +705,11 @@ final class SettingsSaveMonitor: PrivacyMarkerHandling {
             failedMarkerKeys.remove(key)
         }
 
-        markerStore.pruneConfirmed(against: diskValues)
-        trackedDefaults?.prunePrivacyOverlays(confirmedAgainst: diskValues)
-        if intended.isEmpty && hasPendingDamagedMarkersCleanup {
+        let returned = store.values(of: domain)
+        markerStore.pruneConfirmed(file: diskValues, returned: returned)
+        trackedDefaults?.prunePrivacyOverlays(file: diskValues, returned: returned)
+        if intended.isEmpty && hasPendingDamagedMarkersCleanup,
+           PrivacyMarkers.appsOnlyInFile(diskValues, returned: returned).isEmpty {
             markerStore.removeFile()
             trackedDefaults?.clearAllPrivacyOverlays()
             hasPendingDamagedMarkersCleanup = false
@@ -728,7 +730,7 @@ final class SettingsSaveMonitor: PrivacyMarkerHandling {
     }
 
     /// Retries ONLY keys with an app intent that are missing from disk. NEVER removes any key, NEVER writes while
-    /// another copy of Hyperglide is running, and NEVER writes a milder value for any of the seven privacy settings.
+    /// another copy of Hyperglide is running, and NEVER writes a milder value for any of the nine privacy settings.
     private func retryKeys(_ keys: Set<String>, diskValues: [String: Any]?) {
         let sorted = keys.sorted()
         guard !sorted.isEmpty else { return }

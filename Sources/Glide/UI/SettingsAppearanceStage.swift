@@ -38,9 +38,8 @@ struct AppearanceStage: View {
                         .position(x: geometry.size.width / 2, y: orbCenter)
                         .transition(reduceMotion ? .opacity : .scale(scale: 0.6).combined(with: .opacity))
                 }
-                HintSampleView(style: style, kind: kind, caption: AppearanceCopy.caption(kind),
-                               target: kind == .highlight && sentence != .zero ? sentence : button, replay: replay,
-                               stepTargets: rows, avoiding: kind == .steps || kind == .highlight ? [] : [sentence], onLight: light, flows: !isDragging)
+                HintSampleView(style: style, kind: kind, caption: AppearanceCopy.caption(kind), target: target(button, in: window), replay: replay,
+                               stepTargets: rows, avoiding: avoiding(button, in: window), onLight: light, flows: !isDragging, fullReach: true)
                     .frame(width: geometry.size.width, height: geometry.size.height)
                     .allowsHitTesting(false)
             }
@@ -57,6 +56,30 @@ struct AppearanceStage: View {
     }
 
     private static let space = "appearance-stage"
+
+    private func target(_ button: CGRect, in window: CGRect) -> CGRect {
+        switch kind {
+        case .highlight: sentence == .zero ? button : sentence
+        case .path: Self.trail(beside: button, in: window)
+        default: button
+        }
+    }
+
+    /// What a caption must not cover: the other words, and the window's upper edge.
+    private func avoiding(_ button: CGRect, in window: CGRect) -> [CGRect] {
+        let edge = CGRect(x: window.minX, y: window.minY - 12, width: window.width, height: 22)
+        switch kind {
+        case .steps: return []
+        case .highlight: return [button, edge]
+        case .arrow: return [sentence, edge]
+        case .box, .circle, .path: return [sentence]
+        }
+    }
+
+    /// Room for a line drawn freely beside the button, with its caption after it.
+    static func trail(beside button: CGRect, in window: CGRect) -> CGRect {
+        CGRect(x: button.maxX + 14, y: button.midY - 17, width: min(140, window.maxX - button.maxX - 74), height: 34)
+    }
 
     /// The sample window: centered, running off the bottom edge.
     static func window(in stage: CGSize, compact: Bool) -> CGRect {

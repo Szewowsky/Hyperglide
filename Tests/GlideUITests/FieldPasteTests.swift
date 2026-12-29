@@ -472,6 +472,38 @@ final class FieldPasteTests: XCTestCase {
         assertPasted("Dwa\nwiersze", "elsewhere")
     }
 
+    func testRexAndHerdrMatchTerminalShelfRulesAndDifferFromEditor() async throws {
+        let png = try await saveScreen(at: 400)
+        for bundle in ["com.apple.Terminal", "com.superlogical.rex", "dev.herdr.app"] {
+            XCTAssertTrue(FieldPaste.terminalBundleIDs.contains(bundle), bundle)
+            var terminal = place
+            terminal.bundleID = bundle
+            terminal.element = app.element
+            // Multi-line text refused.
+            reset()
+            await run("Wklej tekst 2", target: finished(terminal), bundle)
+            assertRefused(.multilineInTerminal, bundle)
+            // Image refused without even looking at the field.
+            reset()
+            app.look.isEditable = false
+            await run("Wklej screen 1", target: finished(terminal), bundle)
+            assertRefused(.imageInTerminal, bundle)
+            XCTAssertEqual(app.looks, 0, bundle)
+            // Single-line text still allowed even when isEditable == false.
+            reset()
+            app.look.isEditable = false
+            await run("Wklej tekst 1", target: finished(terminal), bundle)
+            assertPasted("Nowszy tekst", bundle)
+        }
+        // Ordinary editor keeps multi-line text and image paste unchanged.
+        reset()
+        await run("Wklej tekst 2", target: finished(place))
+        assertPasted("Dwa\nwiersze", "editor multiline")
+        reset()
+        await run("Wklej screen 1", target: finished(place))
+        assertImagePasted(png, captionSkipped: false, "editor image")
+    }
+
     /// A terminal inside a code editor has the editor's identifier.
     func testTerminalIsAlsoToldByItsField() async {
         for (label, known, reason) in [("terminal", true, .multilineInTerminal), ("unknown", nil, .unreadable)]

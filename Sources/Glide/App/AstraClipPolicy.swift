@@ -12,6 +12,11 @@ enum AstraClipPolicy {
     czytany na głos.
     """
 
+    /// `prompt` for a clip whose sound was left out, so that it isn't described as silence. It doesn't say why, or because of what.
+    static func withoutSound(_ prompt: String) -> String {
+        prompt + "\n\nTen klip celowo nie ma dźwięku. Opisz tylko to, co widać, i nie pisz, że było cicho ani co mogło być słychać."
+    }
+
     /// A clip that may no longer be sent (consent, model, Screenshots or Codex's Image input changed).
     struct Blocked: LocalizedError, Equatable {
         let message: String
@@ -28,9 +33,17 @@ enum AstraClipPolicy {
         return nil
     }
 
+    @MainActor
+    static func checkSkillBeforeCapture(sheets: SkillSheetGuard?, isWorking: () -> Bool) async throws {
+        if isWorking() { throw Blocked(message: L10n.tr("astra.refusal.agent_busy")) }
+        if let sheets, !(await sheets.isGone()) { throw Blocked(message: L10n.tr("skills.file.sheet_open")) }
+        try Task.checkCancellation()
+        if isWorking() { throw Blocked(message: L10n.tr("astra.refusal.agent_busy")) }
+    }
+
     /// What the bar's clip row shows while a clip is prepared, recorded or analyzed; nil when idle. A short
     /// title and one line saying how it ends, so neither has to be cut.
-    static func panelStatus(_ status: AstraClipController.Status, shortcut: String,
+    static func panelStatus(_ status: AstraClipController.Status, shortcut: String, hasSound: Bool = true,
                             recordingStartedAt: Date? = nil) -> CommandBarClipStatus? {
         switch status {
         case .idle:
@@ -39,7 +52,7 @@ enum AstraClipPolicy {
             return CommandBarClipStatus(stage: .preparing, title: L10n.tr("astra.status.preparing.title"),
                                         detail: L10n.tr("astra.status.preparing.detail"))
         case .recording:
-            return CommandBarClipStatus(stage: .recording, title: L10n.tr("astra.status.recording.title"),
+            return CommandBarClipStatus(stage: .recording, title: L10n.tr(hasSound ? "astra.status.recording.title" : "astra.status.recording.title_no_sound"),
                                         detail: L10n.format("astra.status.recording.detail", shortcut),
                                         startedAt: recordingStartedAt)
         case .analyzing:
@@ -88,6 +101,8 @@ enum AstraClipPolicy {
                                analyze: @escaping AstraClipController.AnalyzeClip) -> AstraClipController.AnalyzeClip {
         { prompt, frames, audioWAV in
             if let message = await settings.astraClipBlocker { throw Blocked(message: message) }
+            // Cancelled meanwhile, for example by a “No screenshots” switch: nothing is sent.
+            try Task.checkCancellation()
             return try await analyze(prompt, frames, audioWAV)
         }
     }

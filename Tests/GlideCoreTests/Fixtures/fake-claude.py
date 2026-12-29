@@ -174,6 +174,9 @@ def main():
         kind = msg.get("type")
         if kind == "user":
             text, has_image = message_text_and_image(msg)
+            if model_from_args() == "test-conversation-boundaries":
+                with open("claude.jsonl", "a") as log:
+                    log.write(json.dumps([SESSION_ID, text]) + "\n")
             run_turn(text, has_image)
         elif kind == "control_request":
             answer_idle_control(msg)

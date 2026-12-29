@@ -1,0 +1,256 @@
+<!doctype html>
+<!--
+  Local form for ticket 10 of Preview 11: when does an edit leave the computer and when is it saved?
+  Made-up data only. It is not a copy of YouTube Studio and proves nothing about it.
+
+  In the tests it is served from memory (SaveMomentForm.swift). Opened as a file it sends nothing: a list
+  at the bottom shows what would have been sent, and when.
+
+  ?variant=  existing       every field is saved only by Save
+             existingEager  saved only by Save, but the title and the file leave the computer at once
+             draft          no Save button, every field saves itself
+             twinManual     looks exactly like the two below, saved only by Save
+             twinSilent     saves itself after 20 s without a sign
+             twinSignal     saves itself when a field is left, and says so
+  &lang=pl|en  &panel=open|collapsed|account  &film=  &panelFilm=  &channel=  &server=ok|refuse  &duplicate=1  &preview=off
+  &views=1   two views of the form with tabs between them, for ticket 12. Changing the view sends and saves nothing.
+  &brief=1   every change is saved at once, and the sign of it is gone again right after, for ticket 15
+  A tag goes with a Delete key event on its list item. It has no button, so the look of the form stays as it was measured.
+-->
+<html>
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src blob:; connect-src 'self' hgprobe:">
+<title>Formularz testowy</title>
+<style>
+  :root { color-scheme: light dark; font: 15px/1.5 -apple-system, sans-serif; }
+  body { max-width: 640px; margin: 32px auto; padding: 0 20px; }
+  section { margin: 0 0 28px; }
+  label, .row { display: block; margin: 14px 0 4px; }
+  input[type=text], textarea { box-sizing: border-box; width: 100%; padding: 8px; font: inherit; }
+  img { display: block; max-width: 160px; margin-top: 8px; }
+  [hidden] { display: none; }
+</style>
+</head>
+<body>
+<section id="context"></section>
+<section id="details"></section>
+<section id="views" hidden></section>
+<section id="more" hidden></section>
+<section id="footer"></section>
+<script>
+'use strict';
+const query = new URLSearchParams(location.search);
+const offline = location.protocol === 'file:';
+const lang = query.get('lang') === 'en' ? 'en' : 'pl';
+const variant = query.get('variant') || 'existing';
+const film = offline ? (query.get('film') || 'FILM_A') : location.pathname.split('/')[2];
+const channel = query.get('channel') || 'Kanał testowy A';
+const clock = window.hgClock || {
+  now: () => Math.round(performance.now()),
+  after: (ms, run) => setTimeout(run, ms),
+  cancel: id => clearTimeout(id),
+};
+
+const words = {
+  pl: { context: 'Film i kanał', filmID: 'Identyfikator filmu', channel: 'Kanał', account: 'Konto', unfold: 'Rozwiń panel',
+        existing: 'Szczegóły filmu', draft: 'Szkic filmu', twin: 'Edycja', title: 'Tytuł', playlist: 'Tytuł playlisty',
+        counter: 'Licznik znaków', tags: 'Tagi', tagList: 'Dodane tagi', thumbnail: 'Miniatura', file: 'Plik miniatury',
+        chosen: 'Wybrano plik', preview: 'Podgląd miniatury', hint: 'Sprawdzamy od razu po zmianie',
+        actions: 'Zapis', save: 'Zapisz', undo: 'Cofnij zmiany', next: 'Dalej', state: 'Stan zapisu',
+        views: 'Widoki', basic: 'Szczegóły', more: 'Więcej opcji', category: 'Kategoria',
+        saving: 'Zapisywanie…', saved: 'Zapisano', failed: 'Nie zapisano' },
+  en: { context: 'Video and channel', filmID: 'Video ID', channel: 'Channel', account: 'Account', unfold: 'Expand panel',
+        existing: 'Video details', draft: 'Video draft', twin: 'Editing', title: 'Title', playlist: 'Playlist title',
+        counter: 'Character count', tags: 'Tags', tagList: 'Added tags', thumbnail: 'Thumbnail', file: 'Thumbnail file',
+        chosen: 'File selected', preview: 'Thumbnail preview', hint: 'Checked as soon as you change it',
+        actions: 'Saving', save: 'Save', undo: 'Undo changes', next: 'Next', state: 'Save status',
+        views: 'Views', basic: 'Details', more: 'More options', category: 'Category',
+        saving: 'Saving…', saved: 'Saved', failed: 'Not saved' },
+}[lang];
+
+const behaviour = {
+  existing:      { heading: words.existing, button: true, auto: null },
+  existingEager: { heading: words.existing, button: true, auto: null, eager: true },
+  draft:         { heading: words.draft, button: false, signal: true,
+                   auto: { title: { idle: 1000 }, tags: 'leave', thumbnail: 'change' } },
+  twinManual:    { heading: words.twin, button: true, auto: null },
+  twinSilent:    { heading: words.twin, button: true, signal: false,
+                   auto: { title: { idle: 20000 }, tags: { idle: 20000 }, thumbnail: { idle: 20000 } } },
+  twinSignal:    { heading: words.twin, button: true, signal: true,
+                   auto: { title: 'leave', tags: 'leave', thumbnail: 'change' } },
+}[variant];
+document.documentElement.lang = lang;
+
+// MARK: page
+
+const make = (tag, attributes = {}, ...children) => {
+  const node = document.createElement(tag);
+  for (const [name, value] of Object.entries(attributes)) {
+    if (value !== false && value != null) node.setAttribute(name, value === true ? '' : value);
+  }
+  node.append(...children);
+  return node;
+};
+const byID = id => document.getElementById(id);
+
+const context = byID('context');
+context.setAttribute('aria-label', words.context);
+const panel = query.get('panel') || 'open';
+if (panel === 'open') {
+  context.append(make('p', { role: 'note', 'aria-label': words.filmID }, query.get('panelFilm') || film),
+                 make('p', { role: 'note', 'aria-label': words.channel }, channel));
+} else {
+  context.append(make('button', { type: 'button' }, words.unfold));
+  if (panel === 'account') context.append(make('button', { type: 'button', 'aria-label': `${words.account}: ${channel}` }, 'A'));
+}
+
+const details = byID('details');
+details.setAttribute('aria-labelledby', 'heading');
+details.append(
+  make('h1', { id: 'heading' }, behaviour.heading),
+  make('label', { for: 'title' }, words.title), make('input', { id: 'title', type: 'text', value: 'Poprzedni tytuł' }),
+  make('span', { id: 'counter', role: 'note', 'aria-label': words.counter }, '15/100'),
+  make('label', { for: 'playlist' }, words.playlist), make('input', { id: 'playlist', type: 'text' }),
+  make('label', { for: 'tags' }, words.tags), make('input', { id: 'tags', type: 'text' }),
+  make('ul', { id: 'tagList', 'aria-label': words.tagList }),
+  make('div', { class: 'row' }, make('button', { id: 'pick', type: 'button' }, words.thumbnail)),
+  make('span', { id: 'fileState', role: 'note', 'aria-label': words.file }),
+  make('input', { id: 'file', type: 'file', accept: 'image/png,image/jpeg', hidden: true }));
+if (behaviour.eager) details.append(make('p', { role: 'note', 'aria-label': words.hint }));
+if (query.get('duplicate')) details.append(make('input', { type: 'text', 'aria-label': words.title }));
+
+const footer = byID('footer');
+footer.setAttribute('aria-label', words.actions);
+if (behaviour.button) {
+  footer.append(make('button', { id: 'undo', type: 'button', disabled: true }, words.undo), ' ',
+                make('button', { id: 'save', type: 'button', disabled: true }, words.save));
+} else {
+  footer.append(make('button', { type: 'button' }, words.next));
+}
+footer.append(make('p', { id: 'state', role: 'status', 'aria-label': words.state }));
+
+if (query.get('views')) {
+  const views = byID('views'), more = byID('more');
+  views.hidden = false;
+  views.setAttribute('aria-label', words.views);
+  more.setAttribute('aria-label', words.more);
+  more.append(make('label', { for: 'category' }, words.category), make('input', { id: 'category', type: 'text' }));
+  const show = isMore => { details.hidden = isMore; more.hidden = !isMore; };
+  for (const [name, isMore] of [[words.basic, false], [words.more, true]]) {
+    const tab = make('button', { type: 'button', role: 'tab' }, name);
+    tab.addEventListener('click', () => show(isMore));
+    views.append(tab);
+  }
+}
+
+// MARK: sending and saving
+
+const log = offline ? document.body.appendChild(make('ol')) : null;
+async function send(path, body) {
+  if (!offline) return (await fetch(path, { method: 'POST', body })).ok;
+  const size = typeof body === 'string' ? body.length : body.byteLength;
+  log.append(make('li', {}, `${(clock.now() / 1000).toFixed(1)} s  ${path}  ${size} B`));
+  return !(path === '/api/save' && query.get('server') === 'refuse');
+}
+
+const dirty = new Set();
+const tags = [];
+if (query.get('prefilled') === '1') {
+  tags.push('a', 'b', 'c', 'd', 'e');
+  for (const tag of tags) byID('tagList').append(make('li', {}, tag));
+}
+let chosen = null, uploaded = false;
+const values = { title: () => byID('title').value, tags: () => [...tags], thumbnail: () => 'uploaded' };
+
+async function upload() {
+  if (uploaded || !chosen) return;
+  // This is the moment the file is read. Picking it only hands the page a reference.
+  const bytes = await chosen.arrayBuffer();
+  if (!await send('/api/file', bytes)) throw new Error('refused');
+  uploaded = true;
+}
+
+async function save(fields, showsState) {
+  const say = text => { if (showsState) byID('state').textContent = text; };
+  say(words.saving);
+  try {
+    if (fields.includes('thumbnail')) await upload();
+    const body = { film, fields: Object.fromEntries(fields.map(field => [field, values[field]()])) };
+    if (!await send('/api/save', JSON.stringify(body))) throw new Error('refused');
+    say(words.saved);
+    return true;
+  } catch {
+    say(words.failed);
+    return false;
+  }
+}
+
+const timers = {};
+function autosave(field, when) {
+  const rule = behaviour.auto && behaviour.auto[field];
+  if (!rule) return;
+  if (rule === when) save([field], behaviour.signal);
+  if (rule.idle && when === 'change') {
+    clock.cancel(timers[field]);
+    timers[field] = clock.after(rule.idle, () => save([field], behaviour.signal));
+  }
+}
+
+function changed(field) {
+  dirty.add(field);
+  if (behaviour.button) byID('undo').disabled = byID('save').disabled = false;
+  autosave(field, 'change');
+  if (query.get('brief')) save([field], true).then(() => { byID('state').textContent = ''; });
+}
+
+byID('title').addEventListener('input', () => {
+  byID('counter').textContent = `${[...byID('title').value].length}/100`;
+  changed('title');
+  if (behaviour.eager) send('/api/check', JSON.stringify({ text: byID('title').value }));
+});
+byID('title').addEventListener('blur', () => autosave('title', 'leave'));
+byID('tags').addEventListener('keydown', event => {
+  if (event.key !== 'Enter' && event.key !== ',') return;
+  event.preventDefault();
+  const tag = byID('tags').value.trim();
+  byID('tags').value = '';
+  if (!tag || tags.includes(tag)) return;
+  tags.push(tag);
+  byID('tagList').append(make('li', {}, tag));
+  changed('tags');
+});
+byID('tagList').addEventListener('keydown', event => {
+  const index = [...byID('tagList').children].indexOf(event.target);
+  if (event.key !== 'Delete' || index < 0) return;
+  tags.splice(index, 1);
+  event.target.remove();
+  changed('tags');
+});
+byID('tags').addEventListener('blur', () => autosave('tags', 'leave'));
+byID('pick').addEventListener('click', () => byID('file').click());
+byID('file').addEventListener('change', () => {
+  chosen = byID('file').files[0] || null;
+  uploaded = false;
+  if (!chosen) return;
+  byID('fileState').textContent = words.chosen;
+  if (query.get('preview') !== 'off') {
+    if (!byID('preview')) byID('fileState').after(make('img', { id: 'preview', alt: words.preview }));
+    byID('preview').src = URL.createObjectURL(chosen);
+  }
+  changed('thumbnail');
+  if (behaviour.eager) upload().catch(() => {});
+});
+if (behaviour.button) {
+  byID('save').addEventListener('click', async () => {
+    if (await save([...dirty], true)) {
+      dirty.clear();
+      byID('undo').disabled = byID('save').disabled = true;
+    }
+  });
+  byID('undo').addEventListener('click', () => location.reload());
+}
+</script>
+</body>
+</html>

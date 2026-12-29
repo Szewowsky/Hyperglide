@@ -30,6 +30,9 @@ final class NoteShelf: NSObject, ObservableObject {
     /// Where a voice command copies a note to (the system clipboard; tests pass a private one).
     private let pasteboard: NSPasteboard
     private let allowsScreenSave: @MainActor () -> Bool
+    /// What `read` follows when it takes a picture of the screen.
+    private let rules: ScreenshotRules?
+    private let frontApp: @MainActor () -> NSRunningApplication?
     private let permissions: PermissionsProviding?
     private var window: NSWindow?
     private var localizationCancellable: AnyCancellable?
@@ -39,24 +42,29 @@ final class NoteShelf: NSObject, ObservableObject {
     var beforeExpectedEffectForTesting: (@MainActor () async -> Void)?
     #endif
 
+    /// - Parameter screenCapture: Without it the Shelf saves no pictures of the screen.
     convenience init(settings: AppSettings,
+                     archive: NoteArchive = NoteArchive(),
                      screenCapture: PerceptionScreenCapture? = nil,
                      studioMode: GlideStudioMode? = nil,
                      permissions: PermissionsProviding? = nil,
-                     offscreen: Bool = false) {
-        let capture = screenCapture ?? NoteCapture.sharedScreenCapture
-        self.init(archive: NoteArchive(), studioMode: studioMode, permissions: permissions, offscreen: offscreen,
+                     offscreen: Bool = false,
+                     frontApp: @escaping @MainActor () -> NSRunningApplication? = { NSWorkspace.shared.frontmostApplication },
+                     screenTarget: @escaping @MainActor () -> (id: CGDirectDisplayID, canvas: GlideCore.Canvas)? = { NoteCapture.defaultScreenTarget() }) {
+        self.init(archive: archive, studioMode: studioMode, permissions: permissions, offscreen: offscreen,
+                  rules: screenCapture?.rules, frontApp: frontApp,
                   allowsScreenSave: { settings.screenshotPolicy != .never }) {
             try await NoteCapture.read(
                 $0,
                 settings: settings,
-                screenCapture: capture,
+                screenCapture: screenCapture,
                 osVersion: { permissions?.osVersion ?? .current },
                 hasScreenPermission: { permissions?.accessStatus(.screenRecording).isGranted ?? CGPreflightScreenCaptureAccess() },
                 hasAccessibilityPermission: { permissions?.accessStatus(.accessibility).isGranted ?? AXIsProcessTrusted() },
                 isAppControlDenied: { pid in
                     await ActuationAX.appControlDeniedAsync(pid: pid, osVersion: permissions?.osVersion ?? .current)
-                }
+                },
+                screenTarget: screenTarget
             )
         }
     }
@@ -66,6 +74,8 @@ final class NoteShelf: NSObject, ObservableObject {
          permissions: PermissionsProviding? = nil,
          offscreen: Bool = false,
          pasteboard: NSPasteboard = .general,
+         rules: ScreenshotRules? = nil,
+         frontApp: @escaping @MainActor () -> NSRunningApplication? = { NSWorkspace.shared.frontmostApplication },
          allowsScreenSave: @escaping @MainActor () -> Bool = { true },
          read: @escaping @MainActor (ClipNote.Kind) async throws -> NoteCapture.Contents) {
         self.archive = archive
@@ -73,6 +83,8 @@ final class NoteShelf: NSObject, ObservableObject {
         self.permissions = permissions
         self.offscreen = offscreen
         self.pasteboard = pasteboard
+        self.rules = rules
+        self.frontApp = frontApp
         self.allowsScreenSave = allowsScreenSave
         self.read = read
         super.init()
@@ -99,15 +111,21 @@ final class NoteShelf: NSObject, ObservableObject {
         NoteArchive.numbered(notes).filter { filter.includes($0.note) && $0.note.matches(query) }
     }
 
-    var filtered: [ClipNote] { visibleRows.map(\.note) }
-
-    /// The row in the detail pane. Nil while several are selected.
-    func selection(in rows: [NoteArchive.ResolvedEntry]) -> NoteArchive.ResolvedEntry? {
-        guard !selection.isMultiple else { return nil }
-        return rows.first { $0.note.id == selectedID } ?? rows.first
+    var agentRows: [NoteArchive.ResolvedEntry] {
+        NoteArchive.agentEntries(in: notes).filter { filter.includes($0.note) && $0.note.matches(query) }
     }
 
-    var selected: ClipNote? { selection(in: visibleRows)?.note }
+    var filtered: [ClipNote] { (visibleRows + agentRows).map(\.note) }
+
+    /// The row in the detail pane. Nil while several are selected.
+    func selection(in rows: [NoteArchive.ResolvedEntry],
+                   agentRows: [NoteArchive.ResolvedEntry] = []) -> NoteArchive.ResolvedEntry? {
+        guard !selection.isMultiple else { return nil }
+        let combined = rows + agentRows
+        return combined.first { $0.note.id == selectedID } ?? combined.first
+    }
+
+    var selected: ClipNote? { selection(in: visibleRows, agentRows: agentRows)?.note }
 
     // MARK: Selecting several entries
 
@@ -380,8 +398,11 @@ final class NoteShelf: NSObject, ObservableObject {
                                                       environment: t3,
                                                       approveInsertion: approveInsertion)
         case .save(let kind, let caption):
-            let target = NSWorkspace.shared.frontmostApplication
-            let source = kind != .clipboard && target?.processIdentifier != ProcessInfo.processInfo.processIdentifier
+            let target = frontApp(), version = rules?.version
+            // An app the picture leaves out isn't named either: the name goes to the model with the entry (`ShelfInterpretation`).
+            let isNamed = kind != .screen
+                || target.flatMap { rules?.scope.shows(processID: $0.processIdentifier, bundleID: $0.bundleIdentifier) } ?? true
+            let source = kind != .clipboard && isNamed && target?.processIdentifier != ProcessInfo.processInfo.processIdentifier
                 ? target?.localizedName ?? "" : ""
             if kind == .text && caption.isEmpty { throw NoteError.empty }
             let captured = try await read(kind)
@@ -393,6 +414,8 @@ final class NoteShelf: NSObject, ObservableObject {
                 try await approve(L10n.format("local_change.save", details))
             }
             if kind == .screen && !allowsScreenSave() { throw NoteError.disabled }
+            // Saving may wait for an answer. A switch changed meanwhile takes the picture away.
+            if kind == .screen && rules?.version != version { throw ScreenshotRules.Refusal.changed }
             try await archive.save(note, image: captured.jpeg)
             if window != nil { try await reload(select: note.id) }
             return L10n.tr("notes.feedback.saved")
@@ -421,24 +444,26 @@ final class NoteShelf: NSObject, ObservableObject {
     func interpretationContents() async throws -> ShelfContents {
         let entries = try await archive.list(requireComplete: true)
         guard window != nil else { return ShelfContents(entries: entries, selectedID: nil) }
-        guard notes == entries else { throw NoteError.unreadable }
+        guard NoteArchive.numbered(notes) == NoteArchive.numbered(entries) else { throw NoteError.unreadable }
         return ShelfContents(entries: entries, selectedID: selectedID == nil ? nil : selected?.id)
     }
 
-    // Row numbers always refer to the unfiltered list (or unfiltered list of the requested scope).
-    // An empty search or filter must not substitute a different entry.
+    // Row numbers always refer to the unfiltered user list (or unfiltered list of the requested scope).
+    // Agent entries live in their own group and never shift or substitute for user numbers.
     func draftPosition(_ requested: Int?, scope: NoteCommand.PositionScope = .all) throws -> Int {
         guard window != nil else { return requested ?? 1 }
-        guard !notes.isEmpty else { throw NoteError.noNote }
+        let userRows = NoteArchive.numbered(notes)
+        guard !userRows.isEmpty else { throw NoteError.noNote }
         if let requested {
             _ = try NoteArchive.resolve(in: notes, at: requested, content: .entry, scope: scope)
             return requested
         }
         guard !selection.isMultiple else { throw NoteError.severalSelectedEntries }
-        guard selectedID != nil, let id = selected?.id, let index = notes.firstIndex(where: { $0.id == id }) else {
+        guard selectedID != nil, let id = selected?.id,
+              let row = userRows.first(where: { $0.note.id == id }) else {
             throw NoteError.noSelectedEntry
         }
-        return index + 1
+        return row.position
     }
 
     func reload(select id: UUID? = nil) async throws {
@@ -456,7 +481,8 @@ final class NoteShelf: NSObject, ObservableObject {
         query = ""
         copiedID = nil
         if several.ids.isEmpty {
-            selectedID = notes.first { $0.id == id }?.id ?? notes.first?.id
+            // Prefer the first user entry before falling back to the first agent entry (A1, A2, ...).
+            selectedID = notes.first { $0.id == id }?.id ?? filtered.first?.id
         } else {
             selection = several
         }
@@ -502,12 +528,19 @@ final class NoteShelf: NSObject, ObservableObject {
     /// before the pasteboard is written. The button's own task is never cancelled, so it copies as before.
     /// With `expected` the entry must still be in the archive under the same number, unchanged, once the image has loaded,
     /// and any later change of the archive withdraws the one right to write (`NoteArchive.Insertion`).
+    /// With `verifyCurrent` (manual copy in the Shelf detail view), only this entry's UUID and content are re-checked on disk
+    /// without requiring the whole archive to be healthy or timestamps to be unique.
     func copy(_ note: ClipNote, to board: NSPasteboard = .general, expectedChangeCount: Int? = nil,
-              expected: NoteArchive.ResolvedEntry? = nil) async throws {
+              expected: NoteArchive.ResolvedEntry? = nil, verifyCurrent: Bool = false) async throws {
         let image = note.hasImage ? try await archive.image(for: note.id) : nil
         var insertion: NoteArchive.Insertion?
         if let expected {
             insertion = try await archive.prepareInsertion(expected)
+            #if DEBUG
+            await beforeExpectedEffectForTesting?()
+            #endif
+        } else if verifyCurrent {
+            insertion = try await archive.prepareInsertion(expectedNote: note)
             #if DEBUG
             await beforeExpectedEffectForTesting?()
             #endif
@@ -603,16 +636,26 @@ struct NoteShelfView: View {
             : l10n.format("notes.row.position_text", String(position), String(typePosition))
     }
 
+    static func agentPositionLabel(_ number: Int, l10n: AppLocalization) -> String {
+        l10n.format("notes.row.agent_position", String(number))
+    }
+
+    static func agentAuthorLabel(_ note: ClipNote, l10n: AppLocalization) -> String {
+        guard let author = note.agentAuthor, !author.isEmpty else { return l10n.tr("mcp.settings.unnamed") }
+        return author
+    }
+
     var body: some View {
         let visible = shelf.visibleRows
-        let selectedRow = shelf.selection(in: visible)
+        let agents = shelf.agentRows
+        let visibleIDs = (visible + agents).map(\.note.id)
+        let selectedRow = shelf.selection(in: visible, agentRows: agents)
         HStack(spacing: 0) {
-            sidebar(visible: visible, selectedIDs: shelf.selection.shown(in: visible.map(\.note.id))).frame(width: 266)
+            sidebar(visible: visible, agents: agents, selectedIDs: shelf.selection.shown(in: visibleIDs)).frame(width: 266)
             Rectangle().fill(SettingsTheme.hairline).frame(width: 1)
             Group {
                 if let selectedRow {
-                    NoteDetail(shelf: shelf, note: selectedRow.note,
-                               position: selectedRow.position, typePosition: selectedRow.typePosition,
+                    NoteDetail(shelf: shelf, row: selectedRow,
                                edit: { editing = selectedRow.note }, remove: { deleting = selectedRow.note })
                         .id(selectedRow.note.id)
                 } else if shelf.selection.isMultiple {
@@ -704,13 +747,14 @@ struct NoteShelfView: View {
         .padding(24)
     }
 
-    private func sidebar(visible: [NoteArchive.ResolvedEntry], selectedIDs: Set<UUID>) -> some View {
-        VStack(alignment: .leading, spacing: 11) {
+    private func sidebar(visible: [NoteArchive.ResolvedEntry], agents: [NoteArchive.ResolvedEntry], selectedIDs: Set<UUID>) -> some View {
+        let totalVisible = visible.count + agents.count
+        return VStack(alignment: .leading, spacing: 11) {
             HStack(spacing: 6) {
                 Text(l10n.tr("notes.sidebar.title")).font(.system(size: 21, weight: .semibold)).fixedSize()
                 Text("\(shelf.notes.count)").foregroundStyle(.secondary).monospacedDigit().fixedSize()
                 Spacer(minLength: 0)
-                if visible.count > 1 {
+                if totalVisible > 1 {
                     Button {
                         shelf.selectAllVisible()
                         listFocused = true
@@ -763,49 +807,36 @@ struct NoteShelfView: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 3) {
                         ForEach(visible, id: \.note.id) { row in
-                            let note = row.note
-                            let isSelected = selectedIDs.contains(note.id)
-                            let badge = Self.positionLabel(position: row.position, typePosition: row.typePosition,
-                                                           hasImage: note.hasImage, l10n: l10n)
-                            let sourceLabel = note.source.isEmpty ? note.kind.name : note.source
-                            Button { pick(note.id) } label: {
-                                HStack(spacing: 10) {
-                                    Image(systemName: note.kind.symbol)
-                                        .foregroundStyle(isSelected ? Color.uiAccent : Color.secondary)
-                                        .frame(width: 30, height: 30)
-                                        .background(.white.opacity(0.05), in: Circle())
-                                        .accessibilityHidden(true)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(badge)
-                                            .font(.system(size: 11, weight: .medium))
-                                            .monospacedDigit()
-                                            .foregroundStyle(isSelected ? Color.uiAccent : Color.secondary)
-                                            .lineLimit(1)
-                                        Text(note.title)
-                                            .font(.system(size: 13, weight: .medium))
-                                            .lineLimit(2)
-                                        Text(sourceLabel)
-                                            .lineLimit(1)
-                                            .font(.system(size: 11))
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    Spacer(minLength: 0)
-                                }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 8)
-                                .background(isSelected ? SettingsTheme.rowActive : Color.clear,
-                                            in: RoundedRectangle(cornerRadius: 12))
-                                .overlay {
-                                    if isSelected && listFocused {
-                                        RoundedRectangle(cornerRadius: 12).strokeBorder(Color.uiAccent.opacity(0.4))
-                                    }
-                                }
-                                .contentShape(Rectangle())
+                            sidebarRow(row, isSelected: selectedIDs.contains(row.note.id))
+                        }
+                        if !agents.isEmpty {
+                            if !visible.isEmpty {
+                                Rectangle().fill(SettingsTheme.hairline).frame(height: 1)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .accessibilityHidden(true)
                             }
-                            .buttonStyle(.plain)
-                            .accessibilityAddTraits(isSelected ? .isSelected : [])
-                            .accessibilityAction(named: l10n.tr(isSelected ? "notes.selection.remove_a11y" : "notes.selection.add_a11y")) {
-                                shelf.toggleSelection(of: note.id)
+                            HStack(spacing: 6) {
+                                Image(systemName: "link")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(SettingsTheme.inkSecondary)
+                                    .accessibilityHidden(true)
+                                Text(l10n.tr("notes.agent.group"))
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(SettingsTheme.inkSecondary)
+                                Text("\(agents.count)")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .monospacedDigit()
+                                    .foregroundStyle(SettingsTheme.inkSecondary)
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.top, visible.isEmpty ? 2 : 0)
+                            .padding(.bottom, 2)
+                            .accessibilityElement(children: .combine)
+                            .accessibilityAddTraits(.isHeader)
+                            ForEach(agents, id: \.note.id) { row in
+                                sidebarRow(row, isSelected: selectedIDs.contains(row.note.id))
                             }
                         }
                     }
@@ -833,6 +864,59 @@ struct NoteShelfView: View {
         }
         .padding(.horizontal, 12).padding(.vertical, 16)
         .background(SettingsTheme.sidebar)
+    }
+
+    private func sidebarRow(_ row: NoteArchive.ResolvedEntry, isSelected: Bool) -> some View {
+        let note = row.note
+        let isAgent = row.isFromAgent
+        let badge = isAgent
+            ? Self.agentPositionLabel(row.agentNumber ?? 1, l10n: l10n)
+            : Self.positionLabel(position: row.position, typePosition: row.typePosition,
+                                 hasImage: note.hasImage, l10n: l10n)
+        let sourceLabel = isAgent
+            ? Self.agentAuthorLabel(note, l10n: l10n)
+            : (note.source.isEmpty ? note.kind.name : note.source)
+        let symbol = isAgent ? "link" : note.kind.symbol
+        return Button { pick(note.id) } label: {
+            HStack(spacing: 10) {
+                Image(systemName: symbol)
+                    .foregroundStyle(isSelected ? Color.uiAccent : SettingsTheme.inkSecondary)
+                    .frame(width: 30, height: 30)
+                    .background(SettingsTheme.well, in: Circle())
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(badge)
+                        .font(.system(size: 11, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(isSelected ? Color.uiSoft : SettingsTheme.inkSecondary)
+                        .lineLimit(1)
+                    Text(note.title)
+                        .font(.system(size: 13, weight: .medium))
+                        .lineLimit(2)
+                    Text(sourceLabel)
+                        .lineLimit(1)
+                        .font(.system(size: 11))
+                        .foregroundStyle(SettingsTheme.inkSecondary)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(isSelected ? SettingsTheme.rowActive : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay {
+                if isSelected && listFocused {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.uiAccent.opacity(0.6))
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(isAgent ? l10n.format("notes.agent.row_a11y", badge, note.title, sourceLabel) : "\(badge), \(note.title), \(sourceLabel)")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .accessibilityAction(named: l10n.tr(isSelected ? "notes.selection.remove_a11y" : "notes.selection.add_a11y")) {
+            shelf.toggleSelection(of: note.id)
+        }
     }
 
     private var empty: some View {
@@ -864,22 +948,29 @@ struct NoteShelfView: View {
 
 private struct NoteDetail: View {
     @ObservedObject var shelf: NoteShelf
-    let note: ClipNote
-    let position: Int
-    let typePosition: Int
+    let row: NoteArchive.ResolvedEntry
     let edit: () -> Void
     let remove: () -> Void
     @State private var image: NSImage?
     @State private var missing = false
     @ObservedObject private var l10n = AppLocalization.shared
 
+    private var note: ClipNote { row.note }
+
     private var hasCaption: Bool {
         !note.caption.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private var positionLabel: String {
-        return NoteShelfView.positionLabel(position: position, typePosition: typePosition,
+        if row.isFromAgent {
+            return NoteShelfView.agentPositionLabel(row.agentNumber ?? 1, l10n: l10n)
+        }
+        return NoteShelfView.positionLabel(position: row.position, typePosition: row.typePosition,
                                            hasImage: note.hasImage, l10n: l10n)
+    }
+
+    private var authorLine: String {
+        row.isFromAgent ? NoteShelfView.agentAuthorLabel(note, l10n: l10n) : note.source
     }
 
     private var captionActionTitle: String {
@@ -889,19 +980,20 @@ private struct NoteDetail: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 8) {
-                Label(note.kind.name, systemImage: note.kind.symbol)
-                    .foregroundStyle(Color.uiAccent)
+                Label(row.isFromAgent ? l10n.tr("notes.agent.group") : note.kind.name,
+                      systemImage: row.isFromAgent ? "link" : note.kind.symbol)
+                    .foregroundStyle(row.isFromAgent ? Color.uiSoft : Color.uiAccent)
                     .lineLimit(1)
                 Text("·")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(SettingsTheme.inkSecondary)
                     .accessibilityHidden(true)
                 Text(positionLabel)
                     .font(.system(size: 12, weight: .medium))
                     .monospacedDigit()
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(SettingsTheme.inkSecondary)
                     .lineLimit(1)
                 Spacer(minLength: 8)
-                if !note.hasImage {
+                if !note.hasImage && !row.isFromAgent {
                     Button(action: edit) { Image(systemName: "pencil") }
                         .inWindowHint(l10n.tr("notes.detail.edit_help"), edge: .bottom).accessibilityLabel(l10n.tr("notes.detail.edit_help"))
                 }
@@ -929,13 +1021,19 @@ private struct NoteDetail: View {
                                             .lineSpacing(3).textSelection(.enabled)
                                             .frame(maxWidth: .infinity, alignment: .leading)
                                     }
-                                    Button(action: edit) {
-                                        Label(captionActionTitle, systemImage: "pencil").fixedSize()
+                                    if let original = note.original {
+                                        SettingsFooterText(l10n.format("notes.agent.original", original.format.name, String(original.width), String(original.height),
+                                                                       Int64(original.bytes).formatted(.byteCount(style: .file).locale(l10n.language.locale))))
                                     }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
-                                    .inWindowHint(captionActionTitle)
-                                    .accessibilityLabel(captionActionTitle)
+                                    if !row.isFromAgent {
+                                        Button(action: edit) {
+                                            Label(captionActionTitle, systemImage: "pencil").fixedSize()
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                        .inWindowHint(captionActionTitle)
+                                        .accessibilityLabel(captionActionTitle)
+                                    }
                                     if !hasCaption {
                                         Spacer(minLength: 0)
                                     }
@@ -951,16 +1049,16 @@ private struct NoteDetail: View {
                                 .padding(16).frame(maxWidth: .infinity, alignment: .leading)
                                 .background(SettingsTheme.card, in: RoundedRectangle(cornerRadius: 14))
                         }
-                        Text([note.source, note.created.formatted(.dateTime.day().month().year().hour().minute().locale(l10n.language.locale))]
+                        Text([authorLine, note.created.formatted(.dateTime.day().month().year().hour().minute().locale(l10n.language.locale))]
                             .filter { !$0.isEmpty }.joined(separator: "  ·  "))
-                            .font(.system(size: 12)).foregroundStyle(.secondary)
+                            .font(.system(size: 12)).foregroundStyle(SettingsTheme.inkSecondary)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
             HStack {
                 Button {
-                    NSWorkspace.shared.activateFileViewerSelecting([shelf.archive.directory(for: note.id)])
+                    NSWorkspace.shared.activateFileViewerSelecting([shelf.archive.revealedFile(of: note)])
                 } label: {
                     ViewThatFits(in: .horizontal) {
                         Text(l10n.tr("notes.detail.reveal_finder")).fixedSize()
@@ -971,7 +1069,8 @@ private struct NoteDetail: View {
                 .accessibilityLabel(l10n.tr("notes.detail.reveal_finder"))
                 .inWindowHint(l10n.tr("notes.detail.reveal_finder"))
                 Spacer()
-                if note.hasImage, let attach = shelf.onAttachToT3 {
+                // The command behind it knows only the user's own numbers.
+                if note.hasImage, !row.isFromAgent, let attach = shelf.onAttachToT3 {
                     Button(action: attach) {
                         ViewThatFits(in: .horizontal) {
                             Label(l10n.tr("notes.detail.to_t3"), systemImage: "paperclip").fixedSize()
@@ -986,11 +1085,11 @@ private struct NoteDetail: View {
                 }
                 Button {
                     Task {
-                        do { try await shelf.copy(note) } catch { shelf.problem = error.localizedDescription }
+                        do { try await shelf.copy(note, verifyCurrent: true) } catch { shelf.problem = error.localizedDescription }
                     }
                 } label: {
                     let done = shelf.copiedID == note.id
-                    Label(l10n.tr(done ? "notes.detail.copied" : (note.hasImage ? "notes.detail.copy_image" : "notes.detail.copy_text")),
+                    Label(l10n.tr(done ? "notes.detail.copied" : (note.original != nil ? "notes.agent.copy_preview" : note.hasImage ? "notes.detail.copy_image" : "notes.detail.copy_text")),
                           systemImage: done ? "checkmark" : "doc.on.doc")
                         .padding(.horizontal, 8)
                 }

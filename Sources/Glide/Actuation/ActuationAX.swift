@@ -236,20 +236,71 @@ enum ActuationAX {
         return false
     }
 
-    /// Performs AXPress off the main thread if the element supports it.
-    static func press(_ element: AXUIElement) async -> PressOutcome {
-        let box = ElementBox(element: element)
-        return await Task.detached(priority: .userInitiated) { () -> PressOutcome in
-            AXUIElementSetMessagingTimeout(box.element, pressTimeout)
+    /// Press and focus calls can block, so they run off the main thread. Tests answer them.
+    struct Acting: Sendable {
+        /// Only a question: it changes nothing.
+        var supportsPress: @Sendable (AXUIElement) -> Bool
+        var press: @Sendable (AXUIElement) -> PressOutcome
+        /// Asks the app to give the element keyboard focus (`AXFocused` = true). True when the app accepted the request; the caller
+        /// still reads the focus back, because accepting doesn't always mean the element got it (and AX focus never activates an
+        /// app).
+        var focus: @Sendable (AXUIElement) -> Bool
+
+        static let live = Acting(supportsPress: { element in
+            AXUIElementSetMessagingTimeout(element, pressTimeout)
             var names: CFArray?
-            guard AXUIElementCopyActionNames(box.element, &names) == .success,
-                  let actions = names as? [String], actions.contains(kAXPressAction) else { return .unsupported }
-            switch AXUIElementPerformAction(box.element, kAXPressAction as CFString) {
+            guard AXUIElementCopyActionNames(element, &names) == .success, let actions = names as? [String] else { return false }
+            return actions.contains(kAXPressAction)
+        }, press: { element in
+            AXUIElementSetMessagingTimeout(element, pressTimeout)
+            switch AXUIElementPerformAction(element, kAXPressAction as CFString) {
             case .success: return .performed
             case .cannotComplete: return .timedOut
             default: return .failed
             }
-        }.value
+        }, focus: { element in
+            AXUIElementSetMessagingTimeout(element, queryTimeout)
+            return AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success
+        })
+    }
+
+    /// Once `close()` returns, the call has either ended or never starts. If the call is underway,
+    /// `close()` waits for it to release the lock. The lock has no timeout of its own.
+    final class Sending: @unchecked Sendable {
+        private let lock = NSLock()
+        private var isClosed = false
+        private var hasStarted = false
+
+        /// The call was made, whatever came of it.
+        var wasSent: Bool { lock.withLock { hasStarted } }
+
+        func close() { lock.withLock { isClosed = true } }
+
+        /// nil: closed before the call was made.
+        func send<Answer>(_ call: () -> Answer) -> Answer? {
+            lock.withLock {
+                guard !isClosed else { return nil }
+                hasStarted = true
+                return call()
+            }
+        }
+    }
+
+    /// Whether `element` can be pressed.
+    static func supportsPress(_ element: AXUIElement, using acting: Acting) async -> Bool {
+        let box = ElementBox(element: element)
+        return await Task.detached(priority: .userInitiated) { acting.supportsPress(box.element) }.value
+    }
+
+    /// Makes `call` off the main thread. Cancelling the caller's task closes `sending`. nil: that came first and nothing was sent.
+    static func send<Answer: Sendable>(_ call: @escaping @Sendable (AXUIElement) -> Answer, to element: AXUIElement,
+                                       as sending: Sending) async -> Answer? {
+        let box = ElementBox(element: element)
+        return await withTaskCancellationHandler {
+            await Task.detached(priority: .userInitiated) { sending.send { call(box.element) } }.value
+        } onCancel: {
+            sending.close()
+        }
     }
 
     // MARK: - Private
@@ -261,7 +312,7 @@ enum ActuationAX {
 
     /// The frontmost app (fallback for the focused-application lookup) and Glide's own pid,
     /// captured on the main thread for reads that run in the background.
-    private struct FocusContext: Sendable {
+    struct FocusContext: Sendable {
         let frontmostPID: pid_t?
         let ownPID: pid_t
 
@@ -285,15 +336,18 @@ enum ActuationAX {
     }
 
     private static func lookUpFocus(_ context: FocusContext, timeout: Float) -> FocusLookup {
-        guard let app = focusedApplication(frontmostPID: context.frontmostPID) else { return .failed }
+        lookUpFocus(context, using: .live(timeout: timeout))
+    }
+
+    private static func lookUpFocus(_ context: FocusContext, using read: FieldReader) -> FocusLookup {
+        guard let app = read.focusedApp(context.frontmostPID) else { return .failed }
         // Querying our own process could stall until the timeout while the main thread waits.
         var pid: pid_t = 0
         if AXUIElementGetPid(app, &pid) == .success, pid == context.ownPID { return .ownProcess }
-        AXUIElementSetMessagingTimeout(app, timeout)
-        var focusedRef: CFTypeRef?
-        switch AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &focusedRef) {
+        let answer = read.value(app, kAXFocusedUIElementAttribute)
+        switch answer.status {
         case .success:
-            guard let focused = axElement(focusedRef) else { return .nothing }
+            guard let focused = axElement(answer.value) else { return .nothing }
             return .element(focused)
         case .cannotComplete:
             return .timedOut
@@ -304,14 +358,15 @@ enum ActuationAX {
         }
     }
 
-    private static func readFocusedField(_ context: FocusContext) -> FocusedField {
+    private static func readFocusedField(_ context: FocusContext, using reader: (Float) -> FieldReader = { .live(timeout: $0) }) -> FocusedField {
         var partial: FocusedField?
         for timeout in [queryTimeout, retryTimeout] {
-            switch lookUpFocus(context, timeout: timeout) {
+            let read = reader(timeout)
+            switch lookUpFocus(context, using: read) {
             case .element(let element):
                 // A partial answer gets the second try too, before the kind counts as unknown. A password
                 // label in it is enough.
-                guard let field = describe(element, using: .live(timeout: timeout)) else { continue }
+                guard let field = describe(element, using: read) else { continue }
                 if field.security != .unknown || field.isPassword { return field }
                 partial = field
             case .ownProcess, .nothing:
@@ -325,12 +380,37 @@ enum ActuationAX {
         return partial ?? FocusedField(element: nil, role: nil, security: .unknown)
     }
 
-    /// The two kinds of accessibility reads `describe` makes; tests answer them.
+    /// The accessibility reads of `describe`, `readSectionField` and `readKeyTarget`; tests answer them.
     struct FieldReader {
         var values: (_ element: AXUIElement, _ attributes: [String]) -> (status: AXError, values: [AnyObject])
         var value: (_ element: AXUIElement, _ attribute: String) -> (status: AXError, value: AnyObject?)
         /// The app that the element belongs to.
         var bundleID: (_ element: AXUIElement) -> String? = { _ in nil }
+        /// At most `limit` of them; nil when they couldn't be read.
+        var children: (_ element: AXUIElement, _ limit: Int) -> [AnyObject]? = { _, _ in nil }
+        var focusedApp: (_ frontmostPID: pid_t?) -> AXUIElement? = { _ in nil }
+        var process: (_ element: AXUIElement) -> pid_t? = { ActuationAX.pid(of: $0) }
+
+        /// Asks only the elements of `processes`. Any other is like one that doesn't answer: parents and children can belong to another
+        /// app, and what it says is not to be read at all.
+        func asking(only processes: [pid_t?]) -> FieldReader {
+            func mayAsk(_ element: AXUIElement) -> Bool { process(element).map { processes.contains($0) } == true }
+            var reader = self
+            reader.values = { mayAsk($0) ? self.values($0, $1) : (.cannotComplete, []) }
+            reader.value = { mayAsk($0) ? self.value($0, $1) : (.cannotComplete, nil) }
+            reader.children = { mayAsk($0) ? self.children($0, $1) : nil }
+            return reader
+        }
+
+        /// The same reads on the limit of a bounded attempt. Once it is spent nothing is asked any more, and what was read is not
+        /// whole: the caller looks at `isSpent` of the budget before it uses any of it.
+        func counting(_ visits: SectionVisits) -> FieldReader {
+            FieldReader(values: { visits.mayAsk($0) ? self.values($0, $1) : (.cannotComplete, []) },
+                        value: { visits.mayAsk($0) ? self.value($0, $1) : (.cannotComplete, nil) },
+                        bundleID: bundleID,
+                        children: { visits.mayAsk($0) ? self.children($0, $1) : nil },
+                        focusedApp: focusedApp, process: process)
+        }
 
         static func live(timeout: Float) -> FieldReader {
             FieldReader(values: { element, attributes in
@@ -348,8 +428,51 @@ enum ActuationAX {
                 var pid: pid_t = 0
                 guard AXUIElementGetPid(element, &pid) == .success else { return nil }
                 return NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
-            })
+            }, children: { element, limit in
+                AXUIElementSetMessagingTimeout(element, timeout)
+                var array: CFArray?
+                guard AXUIElementCopyAttributeValues(element, kAXChildrenAttribute as CFString, 0, limit, &array) == .success
+                else { return nil }
+                return array as? [AnyObject]
+            }, focusedApp: { focusedApplication(frontmostPID: $0) })
         }
+    }
+
+    /// The elements one look of a bounded attempt has asked. Each counts once in the look, the app included, and again in the next
+    /// look, which asks it anew.
+    final class SectionVisits {
+        private let budget: SectionRead.Budget
+        private var asked: Set<AXUIElement> = []
+
+        init(_ budget: SectionRead.Budget) { self.budget = budget }
+
+        fileprivate func mayAsk(_ element: AXUIElement) -> Bool {
+            guard !budget.isSpent else { return false }
+            return !asked.insert(element).inserted || (try? budget.countVisit()) != nil
+        }
+    }
+
+    /// The executor waits for each look, so only one thread at a time has the budget.
+    private struct SectionBudgetBox: @unchecked Sendable {
+        let budget: SectionRead.Budget?
+    }
+
+    /// The focused field and its kind for a bounded attempt.
+    @MainActor
+    static func sectionField(bundleID: String, within budget: SectionRead.Budget) async -> (field: FocusedField, kind: ReturnField?)? {
+        let context = FocusContext.current(), box = SectionBudgetBox(budget: budget)
+        return await Task.detached(priority: .userInitiated) {
+            // The longer second try would outlast the whole attempt.
+            box.budget.flatMap { readSectionField(context, bundleID: bundleID, within: $0) { .live(timeout: min($0, queryTimeout)) } }
+        }.value
+    }
+
+    static func readSectionField(_ context: FocusContext, bundleID: String, within budget: SectionRead.Budget,
+                                 using reader: (Float) -> FieldReader) -> (field: FocusedField, kind: ReturnField?)? {
+        let visits = SectionVisits(budget)
+        let field = readFocusedField(context) { reader($0).counting(visits) }
+        let kind = ReturnField.read(field, bundleID: bundleID, using: reader(queryTimeout).counting(visits))
+        return budget.isSpent ? nil : (field, kind)
     }
 
     /// A read that says for sure what the attribute is, or that there is none.
@@ -463,7 +586,7 @@ enum ActuationAX {
         return AXUIElementCreateApplication(frontmostPID)
     }
 
-    private static func axElement(_ ref: CFTypeRef?) -> AXUIElement? {
+    static func axElement(_ ref: CFTypeRef?) -> AXUIElement? {
         guard let ref, CFGetTypeID(ref) == AXUIElementGetTypeID() else { return nil }
         return (ref as! AXUIElement)
     }
@@ -495,13 +618,10 @@ extension ActuationAX {
     }
 
     /// Reads role, title, description and enabled state in one round trip; nil when the element can't be read.
-    static func identity(of element: AXUIElement) -> Identity? {
-        AXUIElementSetMessagingTimeout(element, queryTimeout)
-        let attributes = [kAXRoleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXEnabledAttribute] as CFArray
-        var values: CFArray?
-        guard AXUIElementCopyMultipleAttributeValues(element, attributes, AXCopyMultipleAttributeOptions(), &values) == .success,
-              let list = values as? [AnyObject], list.count == 4,
-              !list.contains(where: isFatalAXError) else { return nil }
+    static func identity(of element: AXUIElement, using read: FieldReader = .live(timeout: queryTimeout)) -> Identity? {
+        let answer = read.values(element, [kAXRoleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXEnabledAttribute])
+        let list = answer.values
+        guard answer.status == .success, list.count == 4, !list.contains(where: isFatalAXError) else { return nil }
         func string(_ object: AnyObject) -> String? { object as? String }
         return Identity(role: string(list[0]), title: string(list[1]), description: string(list[2]),
                         enabled: boolValue(list[3]))
@@ -564,18 +684,16 @@ extension ActuationAX {
         return stringAttribute(hitTop, kAXRoleAttribute) == kAXSheetRole
     }
 
-    private static func attributeElement(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
-        AXUIElementSetMessagingTimeout(element, queryTimeout)
-        var ref: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &ref) == .success else { return nil }
-        return axElement(ref)
+    private static func attributeElement(_ element: AXUIElement, _ attribute: String,
+                                         using read: FieldReader = .live(timeout: queryTimeout)) -> AXUIElement? {
+        let answer = read.value(element, attribute)
+        return answer.status == .success ? axElement(answer.value) : nil
     }
 
-    private static func stringAttribute(_ element: AXUIElement, _ attribute: String) -> String? {
-        AXUIElementSetMessagingTimeout(element, queryTimeout)
-        var ref: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &ref) == .success else { return nil }
-        return ref as? String
+    private static func stringAttribute(_ element: AXUIElement, _ attribute: String,
+                                        using read: FieldReader = .live(timeout: queryTimeout)) -> String? {
+        let answer = read.value(element, attribute)
+        return answer.status == .success ? answer.value as? String : nil
     }
 
     /// A boolean attribute value from a batched read (CFBoolean or a number); nil for anything else,
@@ -602,34 +720,44 @@ extension ActuationAX {
 
     /// A deadline for the key check's reads.
     private struct ReadBudget {
-        let deadline: UInt64
+        private let hasEnded: () -> Bool
 
-        init(nanoseconds: UInt64) { deadline = DispatchTime.now().uptimeNanoseconds + nanoseconds }
+        init(nanoseconds: UInt64) {
+            let deadline = DispatchTime.now().uptimeNanoseconds + nanoseconds
+            hasEnded = { DispatchTime.now().uptimeNanoseconds >= deadline }
+        }
 
-        var isSpent: Bool { DispatchTime.now().uptimeNanoseconds >= deadline }
+        /// The limit of a bounded attempt, and no other beside it.
+        init(_ section: SectionRead.Budget) { hasEnded = { section.isSpent } }
+
+        var isSpent: Bool { hasEnded() }
     }
 
     /// The focused element and the default button of the sheet or window the keys go to, read live
     /// off the main thread with the short query timeout. The container's text is read only when it
     /// could change the answer (`LiveKeyCheck.needsContainerText`). Nil stops the key when focus
-    /// or the default action could not be verified.
+    /// or the default action could not be verified. With `section` every element asked counts in the budget of that attempt.
     @MainActor
-    static func keyTarget(for key: String) async -> LiveKeyCheck.Target? {
-        let context = FocusContext.current()
-        return await Task.detached(priority: .userInitiated) { readKeyTarget(context, key: key) }.value
+    static func keyTarget(for key: String, within section: SectionRead.Budget? = nil) async -> LiveKeyCheck.Target? {
+        let context = FocusContext.current(), box = SectionBudgetBox(budget: section)
+        return await Task.detached(priority: .userInitiated) {
+            readKeyTarget(context, key: key, within: box.budget, using: .live(timeout: queryTimeout))
+        }.value
     }
 
-    private static func readKeyTarget(_ context: FocusContext, key: String) -> LiveKeyCheck.Target? {
-        let budget = ReadBudget(nanoseconds: keyTargetBudget)
+    static func readKeyTarget(_ context: FocusContext, key: String, within section: SectionRead.Budget? = nil,
+                              using reader: FieldReader) -> LiveKeyCheck.Target? {
+        let budget = section.map { ReadBudget($0) } ?? ReadBudget(nanoseconds: keyTargetBudget)
+        let read = section.map { reader.counting(SectionVisits($0)) } ?? reader
         var focused: UIElementInfo?
         var container: AXUIElement?
         var focusedElement: AXUIElement?
-        switch lookUpFocus(context, timeout: queryTimeout) {
+        switch lookUpFocus(context, using: read) {
         case .element(let element):
             focusedElement = element
-            guard let read = readFocusedForKeys(element) else { return nil }
-            focused = read.info
-            container = read.topLevel
+            guard let answer = readFocusedForKeys(element, using: read) else { return nil }
+            focused = answer.info
+            container = answer.topLevel
         case .nothing:
             break
         case .ownProcess, .timedOut, .failed:
@@ -638,29 +766,32 @@ extension ActuationAX {
         // Space, or Return in a text area, presses at most the focused element: when that is not a
         // button that could accept a warning, nothing more can change the answer (typing a note line
         // by line, or Space to scroll, costs two reads).
+        var target = LiveKeyCheck.Target(focused: focused, defaultButton: nil, focusedHandle: focusedElement.map { .init($0) })
         let wantsDefault = LiveKeyCheck.defaultButtonCounts(key: key, focused: focused)
         guard wantsDefault || LiveKeyCheck.needsContainerText(key: key, focused: focused, defaultButton: nil) else {
-            return LiveKeyCheck.Target(focused: focused, defaultButton: nil)
+            return section?.isSpent == true ? nil : target
         }
-        if container == nil, !budget.isSpent, let app = focusedApplication(frontmostPID: context.frontmostPID) {
-            container = attributeElement(app, kAXFocusedWindowAttribute)
+        if container == nil, !budget.isSpent, let app = read.focusedApp(context.frontmostPID) {
+            container = attributeElement(app, kAXFocusedWindowAttribute, using: read)
         }
-        guard let container, let active = activeContainer(container, budget: budget) else { return nil }
-        var target = LiveKeyCheck.Target(focused: focused, defaultButton: nil)
+        guard let container, let active = activeContainer(container, budget: budget, using: read) else { return nil }
         if wantsDefault {
-            switch defaultButton(in: active) {
+            switch defaultButton(in: active, using: read) {
             case .unreadable: return nil
             case .absent: break
-            case .found(_, let info): target.defaultButton = info
+            case .found(let element, let info):
+                target.defaultButton = info
+                target.defaultButtonHandle = .init(element)
             }
         }
         guard !budget.isSpent else { return nil }
         if LiveKeyCheck.needsContainerText(key: key, focused: focused, defaultButton: target.defaultButton) {
             // A dialog of a web page isn't in the window's own text, which stops at the page. Both count: the key may press the
             // focused button in the one or the default button of the other.
-            var texts = [containerText(active, budget: budget)]
-            if let layer = focusedElement.flatMap({ warningLayer(around: $0) }), !CFEqual(layer, active) {
-                texts.append(containerText(layer, budget: budget))
+            var texts = [containerText(active, budget: budget, using: read)]
+            let climb = section.map { ReadBudget($0) } ?? ReadBudget(nanoseconds: controlsBudget)
+            if let layer = focusedElement.flatMap({ warningLayer(around: $0, climb: climb, using: read) }), !CFEqual(layer, active) {
+                texts.append(containerText(layer, budget: budget, using: read))
             }
             target.containerText = LiveKeyCheck.decisiveText(texts.compactMap { $0 })
         }
@@ -673,28 +804,25 @@ extension ActuationAX {
         case unreadable
     }
 
-    static func defaultButtonRead(status: AXError, value: CFTypeRef?) -> DefaultButtonRead {
+    static func defaultButtonRead(status: AXError, value: CFTypeRef?,
+                                  using read: FieldReader = .live(timeout: queryTimeout)) -> DefaultButtonRead {
         if status == .noValue { return .absent }
-        guard status == .success, let element = axElement(value), let info = buttonInfo(element),
+        guard status == .success, let element = axElement(value), let info = buttonInfo(element, using: read),
               !info.label.isEmpty else { return .unreadable }
         return .found(element, info)
     }
 
-    private static func defaultButton(in container: AXUIElement) -> DefaultButtonRead {
-        AXUIElementSetMessagingTimeout(container, queryTimeout)
-        var value: CFTypeRef?
-        let status = AXUIElementCopyAttributeValue(container, kAXDefaultButtonAttribute as CFString, &value)
-        return defaultButtonRead(status: status, value: value)
+    private static func defaultButton(in container: AXUIElement, using read: FieldReader) -> DefaultButtonRead {
+        let answer = read.value(container, kAXDefaultButtonAttribute)
+        return defaultButtonRead(status: answer.status, value: answer.value, using: read)
     }
 
     /// The focused element as the key check sees it, and its top-level element (window or sheet).
-    private static func readFocusedForKeys(_ element: AXUIElement) -> (info: UIElementInfo, topLevel: AXUIElement?)? {
-        AXUIElementSetMessagingTimeout(element, queryTimeout)
-        let attributes = [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
-                          kAXEnabledAttribute, kAXTopLevelUIElementAttribute] as CFArray
-        var values: CFArray?
-        guard AXUIElementCopyMultipleAttributeValues(element, attributes, AXCopyMultipleAttributeOptions(), &values) == .success,
-              let list = values as? [AnyObject], list.count == 6, list[0] is String,
+    private static func readFocusedForKeys(_ element: AXUIElement, using read: FieldReader) -> (info: UIElementInfo, topLevel: AXUIElement?)? {
+        let answer = read.values(element, [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
+                                           kAXEnabledAttribute, kAXTopLevelUIElementAttribute])
+        let list = answer.values
+        guard answer.status == .success, list.count == 6, list[0] is String,
               !list.contains(where: isFatalAXError) else { return nil }
         let identity = Identity(role: list[0] as? String, title: list[2] as? String, description: list[3] as? String,
                                 enabled: boolValue(list[4]))
@@ -704,22 +832,20 @@ extension ActuationAX {
     }
 
     /// A button's role, name and enabled state, for the default button.
-    private static func buttonInfo(_ element: AXUIElement) -> UIElementInfo? {
-        guard let identity = identity(of: element), let role = identity.role else { return nil }
+    private static func buttonInfo(_ element: AXUIElement, using read: FieldReader) -> UIElementInfo? {
+        guard let identity = identity(of: element, using: read), let role = identity.role else { return nil }
         return UIElementInfo(id: 0, role: role, label: identity.label ?? "", frame: .zero, enabled: identity.enabled ?? true)
     }
 
     /// Return the sheet that would receive the key, or the window when the search found no sheet.
-    private static func activeContainer(_ window: AXUIElement, budget: ReadBudget) -> AXUIElement? {
-        guard !budget.isSpent, let role = stringAttribute(window, kAXRoleAttribute) else { return nil }
+    private static func activeContainer(_ window: AXUIElement, budget: ReadBudget,
+                                        using read: FieldReader = .live(timeout: queryTimeout)) -> AXUIElement? {
+        guard !budget.isSpent, let role = stringAttribute(window, kAXRoleAttribute, using: read) else { return nil }
         guard role == kAXWindowRole else { return window }
-        var array: CFArray?
-        guard AXUIElementCopyAttributeValues(window, kAXChildrenAttribute as CFString, 0, maxConsentVisits + 1,
-                                             &array) == .success,
-              let children = array as? [AnyObject], children.count <= maxConsentVisits else { return nil }
+        guard let children = read.children(window, maxConsentVisits + 1), children.count <= maxConsentVisits else { return nil }
         for child in children.reversed() {
             guard !budget.isSpent, let element = axElement(child),
-                  let role = stringAttribute(element, kAXRoleAttribute) else { return nil }
+                  let role = stringAttribute(element, kAXRoleAttribute, using: read) else { return nil }
             if role == kAXSheetRole { return element }
         }
         return budget.isSpent ? nil : window
@@ -727,9 +853,9 @@ extension ActuationAX {
 
     /// The title and first texts of a sheet or window (`ElementLayers.dialogText`), from a bounded
     /// breadth-first walk that never enters a password field or a web page. Nil when it has none.
-    private static func containerText(_ container: AXUIElement, budget: ReadBudget) -> String? {
-        let attributes = [kAXRoleAttribute, kAXSubroleAttribute, kAXValueAttribute, kAXTitleAttribute,
-                          kAXChildrenAttribute] as CFArray
+    private static func containerText(_ container: AXUIElement, budget: ReadBudget,
+                                      using read: FieldReader = .live(timeout: queryTimeout)) -> String? {
+        let attributes = [kAXRoleAttribute, kAXSubroleAttribute, kAXValueAttribute, kAXTitleAttribute, kAXChildrenAttribute]
         var title: String?
         var texts: [String] = []
         var queue = [container]
@@ -737,10 +863,9 @@ extension ActuationAX {
         while head < queue.count, head < maxTextVisits, texts.count < maxTexts, !budget.isSpent {
             let element = queue[head]
             head += 1
-            AXUIElementSetMessagingTimeout(element, queryTimeout)
-            var values: CFArray?
-            guard AXUIElementCopyMultipleAttributeValues(element, attributes, AXCopyMultipleAttributeOptions(), &values) == .success,
-                  let list = values as? [AnyObject], list.count == 5 else { continue }
+            let answer = read.values(element, attributes)
+            let list = answer.values
+            guard answer.status == .success, list.count == 5 else { continue }
             let role = list[0] as? String
             let subrole = list[1] as? String
             if role == kAXSecureTextFieldSubrole || subrole == kAXSecureTextFieldSubrole || role == "AXWebArea" { continue }
@@ -761,17 +886,6 @@ extension ActuationAX {
 // MARK: - Focusing a field
 
 extension ActuationAX {
-    /// Asks the app to give `element` keyboard focus (`AXFocused` = true), off the main thread.
-    /// True when the app accepted the request; the caller still reads the focus back, because
-    /// accepting doesn't always mean the element got it (and AX focus never activates an app).
-    static func setFocused(_ element: AXUIElement) async -> Bool {
-        let box = ElementBox(element: element)
-        return await Task.detached(priority: .userInitiated) { () -> Bool in
-            AXUIElementSetMessagingTimeout(box.element, queryTimeout)
-            return AXUIElementSetAttributeValue(box.element, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success
-        }.value
-    }
-
     /// How `focused` relates to `target`: the same element, inside it or around it (within
     /// `maxHops` parents: a combo box and its inner text field), different, or unknown when no
     /// focused element was read. The parent walks run off the main thread and stop at the window.
@@ -925,12 +1039,11 @@ extension ActuationAX {
     }
 
     /// Role, subrole and parent in one round trip; nil when the element can't be read.
-    private static func roleAndParent(of element: AXUIElement) -> (role: String?, subrole: String?, parent: AXUIElement?)? {
-        AXUIElementSetMessagingTimeout(element, queryTimeout)
-        let attributes = [kAXRoleAttribute, kAXSubroleAttribute, kAXParentAttribute] as CFArray
-        var values: CFArray?
-        guard AXUIElementCopyMultipleAttributeValues(element, attributes, AXCopyMultipleAttributeOptions(), &values) == .success,
-              let list = values as? [AnyObject], list.count == 3 else { return nil }
+    private static func roleAndParent(of element: AXUIElement, using read: FieldReader = .live(timeout: queryTimeout))
+        -> (role: String?, subrole: String?, parent: AXUIElement?)? {
+        let answer = read.values(element, [kAXRoleAttribute, kAXSubroleAttribute, kAXParentAttribute])
+        let list = answer.values
+        guard answer.status == .success, list.count == 3 else { return nil }
         return (role: list[0] as? String, subrole: list[1] as? String, parent: axElement(list[2]))
     }
 }
@@ -938,7 +1051,7 @@ extension ActuationAX {
 // MARK: - Live consent snapshots
 
 extension ActuationAX {
-    private static let axIdentifierAttribute = "AXIdentifier"
+    static let axIdentifierAttribute = "AXIdentifier"
     private static let maxConsentVisits = 120
     private static let consentBudget: UInt64 = 600_000_000
     private static let formControlRoles: Set<String> = [
@@ -1152,15 +1265,15 @@ extension ActuationAX {
     }
 
     /// The nearest sheet, popover or dialog around `element`.
-    private static func warningLayer(around element: AXUIElement) -> AXUIElement? {
-        let climb = ReadBudget(nanoseconds: controlsBudget)
+    private static func warningLayer(around element: AXUIElement, climb: ReadBudget = ReadBudget(nanoseconds: controlsBudget),
+                                     using read: FieldReader = .live(timeout: queryTimeout)) -> AXUIElement? {
         var current: AXUIElement? = element
-        while !climb.isSpent, let element = current, let step = roleAndParent(of: element) {
+        while !climb.isSpent, let element = current, let step = roleAndParent(of: element, using: read) {
             if isWarningLayer(role: step.role, subrole: step.subrole) { return element }
             if step.role == kAXWindowRole || step.role == kAXApplicationRole || step.role == "AXWebArea" { break }
             current = step.parent
         }
-        return warningTopLevel(of: element)
+        return warningTopLevel(of: element, using: read)
     }
 
     /// A sheet, popover or dialog, also an alert window or a web dialog, which say so only in their subrole.
@@ -1170,8 +1283,9 @@ extension ActuationAX {
     }
 
     /// The top level around `element` when it is such a layer: the way out of a page or a broken chain of parents.
-    private static func warningTopLevel(of element: AXUIElement) -> AXUIElement? {
-        guard let top = attributeElement(element, kAXTopLevelUIElementAttribute), let step = roleAndParent(of: top),
+    private static func warningTopLevel(of element: AXUIElement,
+                                        using read: FieldReader = .live(timeout: queryTimeout)) -> AXUIElement? {
+        guard let top = attributeElement(element, kAXTopLevelUIElementAttribute, using: read), let step = roleAndParent(of: top, using: read),
               isWarningLayer(role: step.role, subrole: step.subrole) else { return nil }
         return top
     }
@@ -1428,7 +1542,7 @@ extension ActuationAX {
         if isKeyAction, let keyName, LiveKeyCheck.defaultButtonCounts(key: keyName, focused: elementDetails.map {
             UIElementInfo(id: 0, role: $0.role ?? "", subrole: $0.subrole, label: $0.label ?? "", frame: .zero, focused: true)
         }), let container, chatArea != nil || !budget.isSpent {
-            switch defaultButton(in: container) {
+            switch defaultButton(in: container, using: .live(timeout: queryTimeout)) {
             case .unreadable: return .unverifiable(.unverifiable)
             case .absent: break
             case .found(let defaultBtn, let info):
@@ -1535,6 +1649,8 @@ extension ActuationAX {
     /// without a value (a list button in a toolbar) decides nothing then: the question says that only the field was checked.
     nonisolated static func capture(_ scope: ConsentCaptureRequest.Scope, read: (_ onlyTheField: Bool) -> ConsentReadResult) -> ConsentReadResult {
         guard scope != .field else { return read(true) }
+        // The executor reads a section itself (`ActionExecutor.captureOperation`).
+        guard scope != .section else { return .unverifiable(.unverifiable) }
         let whole = read(false)
         guard scope == .windowOrField, case let .verified(snapshot) = whole, !snapshot.isComplete,
               !snapshot.fields.contains(where: { $0.isSensitive && !$0.isReadable }) else { return whole }
@@ -1866,16 +1982,215 @@ extension ActuationAX {
     }
 
     /// The error that stands in a list of values for an attribute that couldn't be read.
-    private static func axError(_ object: AnyObject) -> AXError? {
+    static func axError(_ object: AnyObject) -> AXError? {
         guard CFGetTypeID(object) == AXValueGetTypeID() else { return nil }
         var error = AXError.success
         return AXValueGetValue((object as! AXValue), .axError, &error) ? error : nil
     }
 
-    private static func isFatalAXError(_ object: AnyObject) -> Bool {
+    static func isFatalAXError(_ object: AnyObject) -> Bool {
         guard CFGetTypeID(object) == AXValueGetTypeID() else { return false }
         var error = AXError.success
         guard AXValueGetValue((object as! AXValue), .axError, &error) else { return false }
         return fatalAXErrors.contains(error)
+    }
+}
+
+// MARK: - For gate 3 of a task from an agent
+
+extension ActuationAX {
+    /// Whether the value of a text can be set: a text that can only be read says no. Nil without an answer.
+    @MainActor
+    static func isEditableText(_ element: AXUIElement) async -> Bool? {
+        nonisolated(unsafe) let element = element
+        return await Task.detached(priority: .userInitiated) { () -> Bool? in
+            AXUIElementSetMessagingTimeout(element, queryTimeout)
+            var isSettable: DarwinBoolean = false
+            switch AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &isSettable) {
+            case .success: return isSettable.boolValue
+            case .noValue, .attributeUnsupported: return false
+            default: return nil
+            }
+        }.value
+    }
+
+    /// Where a drag ends, by what is written there. Empty when the app says that nothing is at the point.
+    @MainActor
+    static func texts(around point: CGPoint) async -> [String]? {
+        let context = FocusContext.current()
+        return await Task.detached(priority: .userInitiated) { () -> [String]? in
+            let budget = ReadBudget(nanoseconds: keyTargetBudget)
+            var hit: AXUIElement?
+            func ask(_ root: AXUIElement) -> AXError {
+                AXUIElementSetMessagingTimeout(root, queryTimeout)
+                return AXUIElementCopyElementAtPosition(root, Float(point.x), Float(point.y), &hit)
+            }
+            var status = ask(AXUIElementCreateSystemWide())
+            if status == .success, let found = hit, pid(of: found) == context.ownPID { // The mouse goes through Hyperglide's own windows.
+                hit = nil
+                guard let app = context.frontmostPID, app > 0, app != context.ownPID else { return nil }
+                status = ask(AXUIElementCreateApplication(app))
+            }
+            guard let hit, status == .success else { return textsWithoutHit(status) }
+            return texts(around: hit, using: .live(timeout: queryTimeout), isSpent: { budget.isSpent })
+        }.value
+    }
+
+    static func textsWithoutHit(_ status: AXError) -> [String]? { [.success, .noValue].contains(status) ? [] : nil }
+
+    /// Reads the attributes of one element. Nil when the app didn't answer for any of them: that is not the answer "there is none".
+    private static func answered(_ element: AXUIElement, _ attributes: [String], using read: FieldReader, isSpent: () -> Bool) -> [AnyObject]? {
+        guard !isSpent() else { return nil }
+        let answer = read.values(element, attributes)
+        guard answer.status == .success, answer.values.count == attributes.count, !answer.values.contains(where: isUnsettledAXError) else { return nil }
+        return answer.values
+    }
+
+    private static let textsAsked = [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
+                                     kAXPlaceholderValueAttribute, "AXProtectedContent", kAXParentAttribute, kAXChildrenAttribute]
+
+    /// Read the structure and protection before asking for any values.
+    private static func textNode(_ element: AXUIElement, using read: FieldReader, isSpent: () -> Bool, includeChildren: Bool = true)
+        -> (role: String, texts: [String], parent: AXUIElement?, children: [AXUIElement], isInput: Bool, isProtected: Bool)? {
+        let attributes = includeChildren ? textsAsked : Array(textsAsked.dropLast())
+        guard let list = answered(element, attributes, using: read, isSpent: isSpent), let role = list[0] as? String,
+              list[1...4].allSatisfy({ $0 is String || isNothing($0) }),
+              isNothing(list[5]) || boolValue(list[5]) != nil,
+              isNothing(list[6]) || axElement(list[6]) != nil, let children = includeChildren ? childElements(list[7]) : [] else { return nil }
+        let field = focusedField(element, values: Array(list.prefix(5)))
+        let input = UIElementInfo.textInputRoles.contains(role) || list[1] as? String == "AXSearchField"
+        let protected = field.security == .secure || boolValue(list[5]) == true
+            || (input && (field.isPassword || field.labels.contains(where: ConsentGuard.isSensitiveLabel)))
+        let texts = list[2...3].compactMap { $0 as? String }.filter(ControlChain.isReadable)
+        return (role, texts, axElement(list[6]), children, input, protected)
+    }
+
+    private static func appendValue(of element: AXUIElement, to texts: inout [String], using read: FieldReader, isSpent: () -> Bool) -> Bool {
+        guard let value = answered(element, [kAXValueAttribute], using: read, isSpent: isSpent)?.first else { return false }
+        if let text = value as? String, ControlChain.isReadable(text) { texts.append(text) }
+        return true
+    }
+
+    private static let maxTextsRead = 60
+    /// Nothing around these names what is in them.
+    private static let textTops: Set<String> = [kAXTableRole, kAXOutlineRole, kAXListRole, kAXBrowserRole, kAXScrollAreaRole, kAXSplitGroupRole,
+                                                kAXWindowRole, kAXSheetRole, kAXApplicationRole, "AXWebArea"]
+
+    /// The element's own names, those of what it is in up to its row, and everything written in that row or cell. The row of a mailbox has
+    /// no name itself, and the point may be beside its text. Nil when any of it couldn't be read, or when there is too much.
+    static func texts(around element: AXUIElement, using read: FieldReader, isSpent: () -> Bool) -> [String]? {
+        var texts: [String] = [], row: [AXUIElement] = [], next: AXUIElement? = element, reads = 0
+        var pendingValues: [AXUIElement] = [], collecting = true
+        while let current = next {
+            reads += 1
+            guard reads <= maxTextsRead, let node = textNode(current, using: read, isSpent: isSpent, includeChildren: collecting) else { return nil }
+            // A scroll area can end the row's names while still being inside a password field.
+            if node.isProtected {
+                guard node.isInput else { return nil }
+                texts.removeAll()
+                pendingValues.removeAll()
+                row.removeAll()
+            } else if collecting, reads == 1 || !textTops.contains(node.role) {
+                texts += node.texts
+                pendingValues.append(current)
+                if [kAXRowRole, kAXCellRole].contains(node.role) { row = node.children }
+            }
+            if node.role == kAXRowRole || textTops.contains(node.role) { collecting = false }
+            if [kAXWindowRole, kAXSheetRole, kAXApplicationRole].contains(node.role) { break }
+            next = node.parent
+        }
+        for current in pendingValues {
+            guard appendValue(of: current, to: &texts, using: read, isSpent: isSpent) else { return nil }
+        }
+        while let current = row.popLast() {
+            reads += 1
+            guard reads <= maxTextsRead, let node = textNode(current, using: read, isSpent: isSpent) else { return nil }
+            if node.isProtected {
+                guard node.isInput else { return nil }
+                continue
+            }
+            texts += node.texts
+            guard appendValue(of: current, to: &texts, using: read, isSpent: isSpent) else { return nil }
+            row += node.children
+        }
+        return texts
+    }
+
+    // MARK: The dialog around a button
+
+    enum DialogReading: Equatable {
+        /// The button is in no dialog: in a document or its find bar.
+        case none
+        /// Everything that is written in the dialog. `isModal`: the app waits for an answer, as in an alert or a save panel. A panel beside
+        /// a document, such as "Find and Replace", doesn't.
+        case found(texts: [String], isModal: Bool)
+        /// The app didn't answer, or there is too much in it.
+        case unreadable
+    }
+
+    private static let maxDialogReads = 200
+
+    @MainActor
+    static func dialog(around element: AXUIElement) async -> DialogReading {
+        nonisolated(unsafe) let element = element
+        return await Task.detached(priority: .userInitiated) {
+            let budget = ReadBudget(nanoseconds: keyTargetBudget)
+            return dialog(around: element, using: .live(timeout: queryTimeout), isSpent: { budget.isSpent }, isEditable: FieldPaste.isValueSettable)
+        }.value
+    }
+
+    static func dialog(around element: AXUIElement, using read: FieldReader, isSpent: () -> Bool,
+                       isEditable: (AXUIElement) -> Bool? = { _ in nil }) -> DialogReading {
+        /// The element, when it is such a layer, and what it is in.
+        func look(_ element: AXUIElement) -> (role: String, isLayer: Bool, isModal: Bool, parent: AXUIElement?)? {
+            guard let list = answered(element, [kAXRoleAttribute, kAXSubroleAttribute, kAXModalAttribute, kAXParentAttribute], using: read, isSpent: isSpent),
+                  let role = list[0] as? String, list[1] is String || isNothing(list[1]),
+                  isNothing(list[2]) || boolValue(list[2]) != nil, isNothing(list[3]) || axElement(list[3]) != nil else { return nil }
+            let subrole = list[1] as? String, modal = boolValue(list[2])
+            // AXModal describes the window. A sheet or page dialog still waits for an answer.
+            let panel = role == kAXWindowRole && subrole == "AXDialog" && modal == false
+            let isLayer = isWarningLayer(role: role, subrole: subrole) || (role == kAXWindowRole && modal == true)
+            return (role, isLayer, role != kAXPopoverRole && !panel, axElement(list[3]))
+        }
+        var layer: (element: AXUIElement, isModal: Bool)?, next: AXUIElement? = element
+        var reachedWindow = false, depth = 0
+        while let current = next {
+            depth += 1
+            guard depth <= maxDialogReads, let step = look(current) else { return .unreadable }
+            if step.isLayer { layer = (current, step.isModal); break }
+            if step.role == kAXWindowRole { reachedWindow = true; break }
+            if [kAXApplicationRole, "AXWebArea"].contains(step.role) { break }
+            next = step.parent
+        }
+        if layer == nil { // the way out of a page or a chain without an end
+            guard let top = answered(element, [kAXTopLevelUIElementAttribute], using: read, isSpent: isSpent) else { return .unreadable }
+            if isNothing(top[0]) { return reachedWindow ? .none : .unreadable }
+            guard let window = axElement(top[0]), let step = look(window) else { return .unreadable }
+            guard step.isLayer else { return step.role == kAXWindowRole ? .none : .unreadable }
+            layer = (window, step.isModal)
+        }
+        guard let layer else { return .unreadable }
+        var texts: [String] = [], waiting = [layer.element], reads = 0
+        while reads < waiting.count {
+            let current = waiting[reads]
+            guard waiting.count <= maxDialogReads, let node = textNode(current, using: read, isSpent: isSpent) else { return .unreadable }
+            reads += 1
+            if node.isProtected {
+                guard node.isInput else { return .unreadable }
+                continue
+            }
+            if RiskGate.committingRoles.contains(node.role) { continue }
+            texts += node.texts
+            let textField = node.role == kAXTextFieldRole || node.role == kAXTextAreaRole
+            if textField {
+                guard !isSpent(), let editable = isEditable(current) else { return .unreadable }
+                if editable { continue }
+            }
+            if reads == 1 || textField || node.role == kAXStaticTextRole || node.role == "AXHeading" {
+                guard appendValue(of: current, to: &texts, using: read, isSpent: isSpent) else { return .unreadable }
+            }
+            waiting += node.children
+        }
+        return .found(texts: texts, isModal: layer.isModal)
     }
 }

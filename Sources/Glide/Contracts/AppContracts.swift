@@ -57,8 +57,12 @@ enum SyntheticInput {
     /// user-activity monitor can tell the agent's input apart from the user's.
     static let eventTag: Int64 = 0x4652_4545 // "FREE"
 
-    /// `ProcessInfo.processInfo.systemUptime` of the most recent synthetic event (main actor only).
-    @MainActor static var lastPostUptime: TimeInterval = 0
+    /// `ProcessInfo.processInfo.systemUptime` of the most recent synthetic event of each kind.
+    @MainActor static var lastPostUptime: [CGEventType: TimeInterval] = [:] {
+        didSet { for (kind, time) in lastPostUptime where time != oldValue[kind] { postCount[kind, default: 0] += 1 } }
+    }
+    /// How many of each kind there were.
+    @MainActor private(set) static var postCount: [CGEventType: Int] = [:]
 }
 
 // MARK: - Perception → Actuation

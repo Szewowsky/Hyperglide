@@ -39,7 +39,7 @@ public struct ClaudeShelfLaunchConfig: Sendable, Equatable {
     }
 }
 
-/// Claude CLI transport for `ShelfInterpreting` (spec 2026-12-22, D1; ticket 42).
+/// Claude CLI transport for `ShelfInterpreting`.
 ///
 /// Each interpretation runs in its own disposable `claude` process with only the fixed
 /// interpretation prompt and an empty temporary working directory. The process is closed

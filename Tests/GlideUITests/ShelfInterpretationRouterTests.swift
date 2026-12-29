@@ -603,6 +603,18 @@ final class ShelfInterpretationRouterTests: XCTestCase {
     }
 
     /// The second fitting entry lies past the 50 that are sent.
+    func testAnAgentEntryCannotMakeTheUsersChoiceAmbiguous() throws {
+        let text = "Weź, proszę, skopiuj tekst z półki"
+        let facts = try XCTUnwrap(GlideVoiceCommand.shelfRequestFacts(text))
+        let agent = ClipNote(kind: .text, source: "", caption: "agent", origin: .agent, agentNumber: 1)
+        let contents = ShelfContents(entries: [agent, note], selectedID: nil)
+        let plan = try XCTUnwrap(ShelfInterpretationPlan(utterance: text, facts: facts, contents: contents))
+        XCTAssertEqual(plan.request.entries.count, 1)
+        let answer = try XCTUnwrap(plan.answer(to: "shelf copy \(plan.request.entries[0].ref)"))
+        XCTAssertNil(answer.choice)
+        XCTAssertEqual(answer.entry, note)
+    }
+
     func testAnEntryThatWasNotSentStillMakesTheChoiceOpen() throws {
         let text = "Weź, proszę, skopiuj tekst z półki"
         let facts = try XCTUnwrap(GlideVoiceCommand.shelfRequestFacts(text))

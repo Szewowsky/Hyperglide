@@ -134,6 +134,16 @@ final class FocusedPageTests: XCTestCase {
     }
 
     func testSecretsInTheClipboardAreRecognized() {
+        for command in ["export A=1 DB_PASSWORD=example", "curl -H 'Authorization: Bearer example'",
+                        "curl -H 'X-Token: example'", "curl https://user:example@host", "redis://:example@host",
+                        "curl -u user:example", "cmd --password example", "cmd --client-secret=example",
+                        "X-Api-Key: example", "X-Auth-Token: example", "cmd --token=example",
+                        "curl --user u:example", "sshpass -p example", "cmd --access-token example", "cmd --auth-token example"] {
+            XCTAssertTrue(ConsentGuard.hidesInput(command))
+        }
+        let large = String(repeating: "plain text ", count: 2_000)
+        XCTAssertTrue(ConsentGuard.hidesInput(large))
+        XCTAssertFalse(ConsentGuard.containsCredentials(large))
         for secret in ["hunter2hunter2", "sk-abcdefghijklmnop1234", "export API_KEY=abc", "password: abc", "-----BEGIN OPENSSH PRIVATE KEY-----\nabc"] {
             XCTAssertTrue(ConsentGuard.looksSecret(secret), secret)
         }

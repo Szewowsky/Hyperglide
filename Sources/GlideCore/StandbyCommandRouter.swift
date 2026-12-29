@@ -8,6 +8,7 @@ public struct StandbyQuestionToken: Equatable, Hashable, Sendable {
         case appleSpeechConsent
         case standbyConsent
         case limitHandover
+        case skillStartConsent
     }
 
     public let kind: Kind

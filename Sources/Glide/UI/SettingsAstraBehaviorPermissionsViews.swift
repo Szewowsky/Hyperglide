@@ -380,6 +380,7 @@ struct SettingsBehaviorSectionView: View {
                 }
                 .pickerStyle(.segmented)
             }
+            NoScreenshotsView(settings: settings)
 
             Section(l10n.tr("settings.behavior.task_header")) {
                 Stepper(value: $settings.maxStepsPerTask, in: 5...200, step: 5) {

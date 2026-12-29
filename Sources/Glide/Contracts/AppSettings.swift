@@ -452,6 +452,25 @@ final class AppSettings: ObservableObject {
             }
         }
     }
+    /// The apps kept out of every picture (`ScreenshotRules`). One that couldn't be read stays so until the user confirms it.
+    @Published var appsWithoutScreenshots: AppsWithoutScreenshots {
+        willSet {
+            guard defaults != nil else { return }
+            for id in newValue.names.keys.sorted() where !appsWithoutScreenshots.contains(id) {
+                privacyMarkerHandler?.recordPrivacyTightening(.appWithoutScreenshots(id: id))
+            }
+        }
+        didSet {
+            defaults?.set(appsWithoutScreenshots.saved, forKey: ScreenshotAppsKeys.names)
+            guard defaults != nil else { return }
+            for id in oldValue.names.keys.sorted() where !appsWithoutScreenshots.contains(id) {
+                privacyMarkerHandler?.clearPrivacyTightening(.appWithoutScreenshots(id: id))
+            }
+            if oldValue.isUnreadable, !appsWithoutScreenshots.isUnreadable {
+                privacyMarkerHandler?.clearPrivacyTightening(.appWithoutScreenshots(id: ""))
+            }
+        }
+    }
     /// Canvas / screenshot width in pixels (1024, 1280 or 1568).
     @Published var screenshotWidth: Int { didSet { defaults?.set(screenshotWidth, forKey: Keys.screenshotWidth) } }
     @Published var maxStepsPerTask: Int { didSet { defaults?.set(maxStepsPerTask, forKey: Keys.maxSteps) } }
@@ -549,6 +568,9 @@ final class AppSettings: ObservableObject {
             }
         }
     }
+    /// Consents given to agents connected over MCP don't count until the user gives one again. Only `MCPAccess` changes it:
+    /// on for the time of every save, and for good when the save didn't work or the saved consents can't be confirmed.
+    private(set) var mcpAccessBlocked: Bool
     /// Skip the eight-second expiry. Manual movement is an independent setting.
     @Published var keepAnnotations: Bool { didSet { defaults?.set(keepAnnotations, forKey: Keys.keepAnnotations) } }
     @Published var dismissOnMouseMove: Bool { didSet { defaults?.set(dismissOnMouseMove, forKey: Keys.dismissOnMouseMove) } }
@@ -699,6 +721,7 @@ final class AppSettings: ObservableObject {
         codexEfforts = defaults?.dictionary(forKey: Keys.codexEfforts) as? [String: String] ?? [:]
         mouseSpeed = MouseSpeed(rawValue: defaults?.string(forKey: Keys.mouseSpeed) ?? "") ?? .fast
         screenshotPolicy = ScreenshotPolicy(rawValue: defaults?.string(forKey: Keys.screenshotPolicy) ?? "") ?? .auto
+        appsWithoutScreenshots = AppsWithoutScreenshots(saved: defaults?.object(forKey: ScreenshotAppsKeys.names))
         let width = defaults?.integer(forKey: Keys.screenshotWidth) ?? 0
         screenshotWidth = [1024, 1280, 1568].contains(width) ? width : 1280
         let steps = defaults?.integer(forKey: Keys.maxSteps) ?? 0
@@ -746,6 +769,7 @@ final class AppSettings: ObservableObject {
         // Someone may have picked ⌃⌥D for another shortcut before this one existed: theirs keeps working.
         conversationHotKey = conversation == glide || conversation == clip ? nil : conversation
         astraClipConsent = defaults?.bool(forKey: Keys.astraClipConsent) ?? false
+        mcpAccessBlocked = defaults?.bool(forKey: MCPKeys.blocked) ?? false
         keepAnnotations = defaults?.bool(forKey: Keys.keepAnnotations) ?? false
         dismissOnMouseMove = defaults?.object(forKey: Keys.dismissOnMouseMove) as? Bool ?? true
         appearance = defaults?.data(forKey: Keys.appearance)
@@ -1179,6 +1203,17 @@ final class AppSettings: ObservableObject {
     func markInterpretationNoticeSeen() {
         hasSeenInterpretationNotice = true
         defaults?.set(true, forKey: InterpretationKeys.noticeSeen)
+    }
+
+    // MARK: Agents over MCP
+
+    /// Writes the marker again also when it is already on: the last try may have failed.
+    func setMCPAccessBlocked(_ blocked: Bool) {
+        guard let defaults else { return }
+        if blocked { privacyMarkerHandler?.recordPrivacyTightening(.mcpAccess) }
+        mcpAccessBlocked = blocked
+        defaults.set(blocked, forKey: MCPKeys.blocked)
+        if !blocked { privacyMarkerHandler?.clearPrivacyTightening(.mcpAccess) }
     }
 
     // MARK: Apple Speech consent (R6)
@@ -2253,6 +2288,20 @@ final class AppSettings: ObservableObject {
         static let migratedLegacyWorkMode = "migration.legacyWorkModeToConfirmEveryChange.v060"
     }
 
+    /// Key of the apps without screenshots, outside `Keys` like `SpeechConsentKeys`. Never rename it.
+    private enum ScreenshotAppsKeys {
+        /// `AppsWithoutScreenshots.saved`.
+        static let names = "appsWithoutScreenshots"
+    }
+
+    /// Removed after a verified list write, so it isn't a permanent key in ControlledSettings.
+    nonisolated static let taskAppsBlockedKey = "mcpTaskAppsBlocked"
+
+    /// Key of the consents of agents connected over MCP (Preview 11), outside `Keys` like `SpeechConsentKeys`. Never rename it.
+    private enum MCPKeys {
+        static let blocked = "mcpAccessBlocked"
+    }
+
     /// Keys of one-time Anthropic model migrations (0.6.0 stable), outside `Keys` so pre-rename key parity checks remain exact.
     private enum AnthropicModelMigrationKeys {
         static let migrated55To56 = "migration.anthropicModels55To56.v060"
@@ -2315,10 +2364,13 @@ extension AppSettings {
         HandoverKeys.mode, HandoverKeys.claudeSuccessor, HandoverKeys.codexSuccessor,
         HandoverKeys.claudeSuccessorModel, HandoverKeys.codexSuccessorModel,
         HandoverKeys.autoApprovedAddresses,
+        MCPKeys.blocked,
+        ScreenshotAppsKeys.names,
     ]
 
-    /// The seven privacy settings of Preview 9 & 10 in their stricter form, as saved values: what new settings start
-    /// with after unreadable ones. Consents are not given, and handover asks before switching.
+    /// The eight privacy settings of Preview 9, 10 & 11 in their stricter form, as saved values: what new settings start
+    /// with after unreadable ones. Consents are not given, and handover asks before switching. With them the apps without
+    /// screenshots: which they were is unknown, so there are no pictures until the user confirms a list.
     nonisolated static var strictPrivacy: [String: Any] {
         [
             Keys.astraClipConsent: false,
@@ -2331,6 +2383,8 @@ extension AppSettings {
             Keys.localPushToTalk: true,
             Keys.voiceAccuracy: VoiceAccuracy.parakeetV3.rawValue,
             HandoverKeys.mode: HandoverMode.ask.rawValue,
+            MCPKeys.blocked: true,
+            ScreenshotAppsKeys.names: AppsWithoutScreenshots.unknown,
         ]
     }
 }

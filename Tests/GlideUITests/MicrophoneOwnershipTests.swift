@@ -1192,6 +1192,7 @@ final class MicrophoneOwnershipTests: XCTestCase {
             startCapture: {},
             finishCapture: { ([], Data()) },
             cancelCapture: {},
+            rules: nil,
             bindAnalysis: {
                 if shouldRefuseBind { throw AstraClipPolicy.Blocked(message: "no account") }
                 return { _, _, _ in

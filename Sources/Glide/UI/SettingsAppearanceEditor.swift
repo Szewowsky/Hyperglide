@@ -74,6 +74,12 @@ final class AppearanceEditor {
         if recolors { settle() } else { commit() }
     }
 
+    /// A marker has no line to speak of, so a line chosen while it is on the stage is shown on an arrow.
+    func chooseLine(_ line: AppearanceStyle.Line) {
+        if kind == .highlight { withAnimation(reduceMotion ? nil : AppearanceMotion.choice) { kind = .arrow } }
+        choose { $0.line = line }
+    }
+
     /// One event of a stream: a color or a size being dragged. The mark plays again after a change of its color.
     func drag(replays: Bool, _ edit: (inout AppearanceStyle) -> Void) {
         let style = edited(edit)

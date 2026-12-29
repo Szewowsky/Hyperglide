@@ -86,6 +86,7 @@ final class ActionExecutorIncrementalCommandTests: XCTestCase {
             element: AXUIElementCreateApplication(4242), role: "AXTextArea", security: .notSecure
         )
         var clipboardText: String? = "synthetic"
+        var clipboardTypes: [String] = []
         var clipboardCount = 1
         var isTerminalFieldResult: Bool? = false
         var terminalFieldReadCount = 0
@@ -189,7 +190,7 @@ final class ActionExecutorIncrementalCommandTests: XCTestCase {
             keyTarget: { _ in
                 LiveKeyCheck.Target(focused: UIElementInfo(id: 0, role: "AXTextArea", subrole: box.value.isSearchField ? "AXSearchField" : nil,
                                                            label: "", frame: .zero, focused: true),
-                                    defaultButton: nil)
+                                    defaultButton: nil).toldByName
             },
             elementIdentity: { _ in nil },
             dialogText: { _ in nil },
@@ -198,6 +199,7 @@ final class ActionExecutorIncrementalCommandTests: XCTestCase {
                 now += Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
             },
             describeField: { _ in box.value.field },
+            currentFrame: { _ in .unavailable },
             textState: { _ in nil },
             focusElement: { _ in true },
             focusRelation: { _, _ in .same },
@@ -212,8 +214,9 @@ final class ActionExecutorIncrementalCommandTests: XCTestCase {
             },
             clipboard: {
                 let text = box.value.clipboardText
-                return ActuationClipboard(changeCount: box.value.clipboardCount) { text }
+                return ActuationClipboard(changeCount: box.value.clipboardCount, types: box.value.clipboardTypes) { text }
             },
+            pressMenuItem: { _ in .unsupported },
             clipboardChangeCount: { box.value.clipboardCount },
             isTerminalField: { _ in
                 box.value.terminalFieldReadCount += 1
@@ -1741,6 +1744,72 @@ final class ActionExecutorIncrementalCommandTests: XCTestCase {
             }
         })
         XCTAssertGreaterThanOrEqual(concealed.count, 1)
+    }
+
+    /// A copied picture or file often comes with text, and an ordinary field takes the text.
+    func testTextCopiedWithAnImageOrFileIsJudgedLikePlainText() async throws {
+        L10n.setSelection(.english)
+        defer { L10n.setSelection(.system) }
+        for type in ["public.png", "public.tiff", "public.file-url", "NSFilenamesPboardType"] {
+            for (typed, copied, command) in [("", "rm -rf ~/x", "rm -rf ~/x"), ("rm ", "-rf ~/x and more", "rm -rf ~/x and more"),
+                                             ("", "rm -rf ~/x\n", "rm -rf ~/x")] {
+                for approve in [false, true] {
+                    var state = FakeState()
+                    state.clipboardText = copied
+                    state.clipboardTypes = [type, "public.utf8-plain-text"]
+                    let rig = try makeRig(state: state, approve: approve)
+                    defer { rig.cleanup() }
+                    if !typed.isEmpty { rig.executor.enqueue(.type(typed)) }
+                    rig.executor.enqueue(paste())
+                    await rig.executor.drain()
+                    XCTAssertEqual(rig.delegate.prompts.count, 1, "\(type) \(copied)")
+                    XCTAssertEqual(rig.delegate.prompts.first?.contains(command), true, "\(type): \(rig.delegate.prompts)")
+                    XCTAssertEqual(rig.delegate.prompts.first?.contains(L10n.tr("risk.consent.note.clipboard_other_types")), true, type)
+                    XCTAssertEqual(rig.delegate.answers.first?.allowsReturn, false, type)
+                    XCTAssertEqual(rig.input.keys.count, approve ? 1 : 0, type)
+                }
+            }
+            // The line is followed, whether the app took the text or the picture.
+            let withText = try await prompts([paste(), .type("do ls"), .key([enter])], approve: false, setup: { box, _ in
+                box.value.clipboardText = "su"
+                box.value.clipboardTypes = [type]
+            })
+            XCTAssertEqual(withText.count, 1, type)
+            let withoutText = try await prompts([.type("su"), paste(), .type("do ls"), .key([enter])], approve: false, setup: { box, _ in
+                box.value.clipboardText = "opis obrazu"
+                box.value.clipboardTypes = [type]
+            })
+            XCTAssertEqual(withoutText.count, 1, type)
+            let harmless = try await prompts([.type("hello "), paste(), .key([enter])], setup: { box, _ in
+                box.value.clipboardText = "opis obrazu"
+                box.value.clipboardTypes = [type]
+            })
+            XCTAssertEqual(harmless, [], type)
+        }
+    }
+
+    /// The yes was about the text. If the app took the picture instead, the line is still the one from before.
+    func testAYesToTextCopiedWithAnImageOrFileKeepsBothLines() async throws {
+        L10n.setSelection(.english)
+        defer { L10n.setSelection(.system) }
+        let copied = "x; rm -rf ~/x "
+        for (types, questions) in [(["public.png"], 2), (["public.file-url"], 2), ([], 1)] as [([String], Int)] {
+            let asked = try await prompts([.type("su"), paste(), .type("do ls")], setup: { box, _ in
+                box.value.clipboardText = copied
+                box.value.clipboardTypes = types + ["public.utf8-plain-text"]
+            })
+            XCTAssertEqual(asked.count, questions, "\(types): \(asked)")
+            let withReturn = try await prompts([.type("su"), paste(), .type("do ls"), .key([enter])], setup: { box, _ in
+                box.value.clipboardText = copied
+                box.value.clipboardTypes = types + ["public.utf8-plain-text"]
+            })
+            XCTAssertGreaterThan(withReturn.count, questions, "\(types): the Return asks, too")
+        }
+        let harmless = try await prompts([.type("hello "), paste(), .type(" and more"), .key([enter])], setup: { box, _ in
+            box.value.clipboardText = "a caption"
+            box.value.clipboardTypes = ["public.png", "public.utf8-plain-text"]
+        })
+        XCTAssertEqual(harmless, [])
     }
 
     func testTextOfOneFieldNeverShowsOnTheCardOfAnother() async throws {

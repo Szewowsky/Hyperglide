@@ -161,7 +161,7 @@ extension Perceiving {
     @MainActor
     public func observe(screenshotIf needsScreenshot: @escaping @Sendable (ScreenObservation) -> Bool) async -> ScreenObservation {
         let first = await observe(includeScreenshot: false)
-        guard first.screenshotJPEG == nil, first.screenRecordingAvailable, needsScreenshot(first) else { return first }
+        guard !Task.isCancelled, first.screenshotJPEG == nil, first.screenRecordingAvailable, needsScreenshot(first) else { return first }
         return await observe(includeScreenshot: true)
     }
 }
@@ -216,9 +216,27 @@ public protocol ActionExecuting: AnyObject {
     /// Another AI goes on with this task: nothing the user approved for the first one counts for it. No default: an executor that
     /// forgot this would let the next AI act on an old yes.
     func modelHandedOver()
+    /// A task begins. For one from an agent every command has to pass the task's gates, and nothing goes out any more after
+    /// `taskEnded()`. false: this executor can't promise that, so the task must not start.
+    func begin(_ kind: TaskKind) -> Bool
+    /// What the commands of the agent's task sent to the system so far may have changed.
+    var taskChange: TaskChange { get }
+    /// Queues an action of an agent's task that the risk control has a question about. The question may only come up once the
+    /// action has passed the gates before the risk.
+    func enqueue(_ action: Action, askingFirst question: String)
+    /// Whether the cursor is in a password field right now.
+    func focusIsInPasswordField() async -> Bool
 }
 
 extension ActionExecuting {
+    /// Without gates only the user's own tasks.
+    public func begin(_ kind: TaskKind) -> Bool { kind == .own }
+    public var taskChange: TaskChange { .unknown }
+    public func enqueue(_ action: Action, askingFirst question: String) {
+        enqueue(.confirm(question))
+        enqueue(action)
+    }
+    public func focusIsInPasswordField() async -> Bool { false }
     public func enqueueInstant(_ action: Action) { enqueue(action) }
     public func taskEnded() {}
     public func taskPausedAtStepLimit() { taskEnded() }

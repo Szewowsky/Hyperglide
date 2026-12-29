@@ -40,7 +40,8 @@ struct LiveSystemPresence: Equatable, Sendable {
         guard let dict = sessionDictionary else {
             return LiveSystemPresence(screenLocked: nil, sessionOnConsole: nil, displaysAsleep: displaysAsleep)
         }
-        let locked = Self.boolValue(dict["CGSSessionScreenIsLocked"]) ?? false
+        // The key is there only while the screen is locked. Something else than an answer under it isn't "unlocked".
+        let locked = dict["CGSSessionScreenIsLocked"].map(Self.boolValue) ?? false
         let onConsole = Self.boolValue(dict["kCGSSessionOnConsoleKey"])
         return LiveSystemPresence(screenLocked: locked, sessionOnConsole: onConsole, displaysAsleep: displaysAsleep)
     }

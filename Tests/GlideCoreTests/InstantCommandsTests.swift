@@ -84,6 +84,9 @@ final class InstantCommandsTests: XCTestCase {
     }
 
     func testAppNotesInTheScreenBlock() {
+        for id in ["com.superlogical.rex", "dev.herdr.app"] {
+            XCTAssertEqual(AppNotes.note(forBundleID: id), AppNotes.note(forBundleID: "com.apple.Terminal"))
+        }
         let safari = ScreenObservation(appName: "Safari", bundleID: "com.apple.Safari", canvas: .unknown, elements: [])
         XCTAssertTrue(ObservationFormatter.format(safari).contains("app notes: ⌘L focuses the address bar"))
         AppNotes.custom = ["com.apple.Safari": "", "com.example.App": "Use the sidebar <b>"]

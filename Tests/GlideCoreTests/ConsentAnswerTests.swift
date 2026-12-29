@@ -196,6 +196,14 @@ final class ConsentAnswerTests: XCTestCase {
                                          inBrowserChat: false, lineText: "rm -rf ~/x", snapshot: snapshot()).allowsReturn)
         XCTAssertEqual(ConsentAnswer.shelfPaste("ls", bundleID: "com.apple.Notes"), ConsentAnswer(button: .paste))
         XCTAssertFalse(ConsentAnswer.shelfPaste("ls", bundleID: "com.apple.Terminal").allowsReturn)
+        for bundle in ["com.apple.Terminal", "com.superlogical.rex", "dev.herdr.app"] {
+            XCTAssertFalse(ConsentAnswer.shelfPaste("ls", bundleID: bundle).allowsReturn, bundle)
+            for combo in [enter, KeyCombo(key: "keypadenter"), KeyCombo(modifiers: [.control], key: "j"),
+                          KeyCombo(modifiers: [.command], key: "v"), KeyCombo(modifiers: [.control], key: "y")] {
+                XCTAssertEqual(key(combo, focused: element("", role: "AXTextArea"), bundle: bundle),
+                               ConsentAnswer(allowsReturn: false), "\(combo.displayName) \(bundle)")
+            }
+        }
     }
 
     func testAQuestionOfTheModelIsAlwaysContinue() {

@@ -886,6 +886,7 @@ final class MissingPermissionCoordinator {
     private let card: PermissionCardController
     let screenRelaunchState: ScreenPermissionRelaunchState
     private let draftStore: PendingBarDraftStore?
+    private let mayRelaunch: @MainActor () -> Bool
     private let onBeforeRelaunch: (@MainActor () -> Void)?
     private var cardCloseObserverID: UUID?
     private var barInitiatedScreenCard = false
@@ -897,6 +898,7 @@ final class MissingPermissionCoordinator {
         card: PermissionCardController,
         screenRelaunchState: ScreenPermissionRelaunchState? = nil,
         draftStore: PendingBarDraftStore? = nil,
+        mayRelaunch: @escaping @MainActor () -> Bool = { true },
         onBeforeRelaunch: (@MainActor () -> Void)? = nil
     ) {
         self.permissions = permissions
@@ -905,6 +907,7 @@ final class MissingPermissionCoordinator {
         self.card = card
         self.screenRelaunchState = screenRelaunchState ?? ScreenPermissionRelaunchState()
         self.draftStore = draftStore
+        self.mayRelaunch = mayRelaunch
         self.onBeforeRelaunch = onBeforeRelaunch
 
         panel.isPermissionGranted = { [weak permissions] kind in
@@ -1004,9 +1007,11 @@ final class MissingPermissionCoordinator {
     }
 
     /// Saves the command bar draft (one-shot `0600` file, refusing secrets) and relaunches via `AppRelauncher`.
-    /// On failure, deletes the one-shot file, stays running, and returns a localized error message.
+    /// On failure, deletes the one-shot file, stays running, and returns a localized error message. When the user would lose
+    /// something and stays, nothing happens at all and there is no error.
     @discardableResult
     func relaunchAppPreservingBarDraft(reportInCard: Bool = false, reportInBar: Bool = false) -> String? {
+        guard mayRelaunch() else { return nil }
         onBeforeRelaunch?()
         let draft = panel.model.input
         let savedDraft = draftStore?.save(draft) ?? false

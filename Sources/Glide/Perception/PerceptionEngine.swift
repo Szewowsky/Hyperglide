@@ -49,7 +49,7 @@ final class PerceptionEngine: Perceiving, ElementResolving {
          capture: PerceptionScreenCapture? = nil,
          permissions: PermissionsProviding? = nil) {
         self.settings = settings
-        self.capture = capture ?? PerceptionScreenCapture()
+        self.capture = capture ?? PerceptionScreenCapture(rules: ScreenshotRules(settings: settings))
         if let permissions {
             self.hasAccessibilityPermission = { permissions.accessStatus(.accessibility).isGranted }
             self.hasScreenRecordingPermission = { permissions.accessStatus(.screenRecording).isGranted }
@@ -59,6 +59,35 @@ final class PerceptionEngine: Perceiving, ElementResolving {
             self.hasScreenRecordingPermission = { CGPreflightScreenCaptureAccess() }
             self.osVersionProvider = { .current }
         }
+    }
+
+    private var reading: PerceptionCancelFlag?
+    var taskPlace: TaskPlace? {
+        didSet {
+            oldValue?.invalidate = nil
+            taskPlace?.invalidate = { [weak self] in self?.discardTaskView() }
+            discardTaskView()
+        }
+    }
+
+    var taskPicture: TaskPicture {
+        guard let taskPlace, let rules = capture.rules else { return .off }
+        return rules.picture(app: taskPlace.app, pid: taskPlace.pid, inFront: taskPlace.inFront,
+                             enabled: settings.screenshotPolicy != .never && hasScreenRecordingPermission())
+    }
+
+    /// For the card of the task.
+    lazy var taskFrames = TaskFrames(self, settings: settings)
+
+    private func discardTaskView() {
+        reading?.cancel()
+        taskFrames.drop()
+        capture.rules?.invalidateTaskPicture()
+        capture.stop()
+        lastObservation = nil
+        resolvedElements = [:]
+        currentCanvas = .unknown
+        idTracker = .init()
     }
 
     // MARK: - Lifecycle
@@ -155,12 +184,24 @@ final class PerceptionEngine: Perceiving, ElementResolving {
 
     private func buildObservation(screenshot decision: ScreenshotDecision, wholeDisplay: Bool,
                                   cancel: PerceptionCancelFlag) async -> ScreenObservation {
+        func abandoned() -> ScreenObservation { ScreenObservation(appName: "", canvas: .unknown) }
+        guard !cancel.isCancelled else { return abandoned() }
+        let place = taskPlace
+        let revision = place?.revision
+        func current() -> Bool {
+            !cancel.isCancelled && place === taskPlace && place?.inFront != false && revision == place?.revision
+        }
+        guard current() else { return abandoned() }
+        reading = cancel
+        defer { if reading === cancel { reading = nil } }
         let startNanos = DispatchTime.now().uptimeNanoseconds
         issuedObservations += 1
         let sequence = issuedObservations
 
-        let app = targetApplication()
-        let pid = app.map(processID(of:)) ?? 0
+        // TaskPlace has just checked the running copy, path, bundle identifier and front PID.
+        let app = place == nil ? targetApplication() : nil
+        let bundleID = place?.app.bundleID ?? app?.bundleIdentifier
+        let pid = place?.pid ?? app.map(processID(of:)) ?? 0
         if let app { yieldActivationIfGlideIsActive(to: app) }
         let screens = NSScreen.screens
         let screenFrames = screens.map(ScreenGeometry.quartzFrame(of:))
@@ -170,36 +211,38 @@ final class PerceptionEngine: Perceiving, ElementResolving {
 
         let osVersion = osVersionProvider()
         var appState: PerceptionAXAppState?
-        if accessibilityAvailable, let app {
+        if accessibilityAvailable, app != nil || place != nil {
             configureMessagingTimeout()
             let read = PerfTrace.begin(.perceptionAxRead)
             appState = await axWorker.readApp(
                 pid: pid,
-                bundleID: app.bundleIdentifier,
-                detectWindowAPIDisabled: osVersion.hasPerAppAccessibilityScope
+                bundleID: bundleID,
+                detectWindowAPIDisabled: osVersion.hasPerAppAccessibilityScope,
+                cancel: cancel, taskOnly: place != nil
             )
             PerfTrace.end(read)
+            guard current() else { return abandoned() }
         }
 
         let display = displayTarget(windowFrame: appState?.windowFrame, cursor: cursor, screens: screens, frames: screenFrames)
         // The whole display, its long edge capped at the screenshot width; or just the front window at the same
         // scale, when the elements turn out to fit in it (decided after the walk).
         let displayCanvas = Canvas.fitting(display: display.frame, maxLongEdge: settings.screenshotWidth)
-        let crops: Bool = cropsToWindow && !wholeDisplay
+        let crops: Bool = place == nil && cropsToWindow && !wholeDisplay
         let windowCanvas = crops ? WindowCrop.canvas(window: appState?.windowFrame, display: displayCanvas) : nil
         let firstCanvas = windowCanvas ?? displayCanvas
         var canvas = firstCanvas
 
-        let appName = app.flatMap { $0.localizedName ?? $0.bundleIdentifier } ?? "Unknown"
+        let appName = place?.app.name ?? app.flatMap { $0.localizedName ?? $0.bundleIdentifier } ?? "Unknown"
         // A screenshot wanted up front is captured and encoded while the element tree is walked. One that
         // depends on the tree is decided after the walk (below), unless the tree is sure to be empty.
         let treeWillBeEmpty = appState.map { !$0.responsive || $0.apiDisabled } ?? true
         let captureAlongside = decision.captureAlongsideWalk(
             treeWillBeEmpty: treeWillBeEmpty, recordingAllowed: screenRecordingAvailable,
-            emptyScreen: ScreenObservation(appName: appName, bundleID: app?.bundleIdentifier, canvas: canvas,
+            emptyScreen: ScreenObservation(appName: appName, bundleID: bundleID, canvas: canvas,
                                            accessibilityAvailable: accessibilityAvailable,
                                            screenRecordingAvailable: screenRecordingAvailable))
-        async let screenshot = screenshotJPEG(wanted: captureAlongside, displayID: display.id, display: displayCanvas,
+        async let screenshot = screenshotJPEG(place: place, wanted: captureAlongside, pid: pid, bundleID: bundleID, displayID: display.id, display: displayCanvas,
                                               canvas: firstCanvas, notBefore: startNanos)
         var result = PerceptionAXResult()
         if let appState, !appState.apiDisabled {
@@ -213,6 +256,7 @@ final class PerceptionEngine: Perceiving, ElementResolving {
             }
         }
         var jpeg = await screenshot
+        guard current() else { return abandoned() }
 
         let infos = result.elements.map(\.info)
         let chosen = WindowCrop.choose(display: displayCanvas, window: windowCanvas, elements: infos)
@@ -220,8 +264,9 @@ final class PerceptionEngine: Perceiving, ElementResolving {
             // Something listed lies outside the window (a menu or popover over its edge): the whole display.
             canvas = chosen
             if jpeg != nil {
-                jpeg = await screenshotJPEG(wanted: true, displayID: display.id, display: displayCanvas, canvas: canvas,
+                jpeg = await screenshotJPEG(place: place, wanted: true, pid: pid, bundleID: bundleID, displayID: display.id, display: displayCanvas, canvas: canvas,
                                             notBefore: startNanos)
+                guard current() else { return abandoned() }
             }
         }
 
@@ -230,19 +275,19 @@ final class PerceptionEngine: Perceiving, ElementResolving {
             apiDisabled: appState?.apiDisabled == true,
             osVersion: osVersion,
             appName: appName,
-            appBundleExists: { app?.bundleURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? true }
+            appBundleExists: { (place?.copy.bundle ?? app?.bundleURL).map { FileManager.default.fileExists(atPath: $0.path) } ?? true }
         )
 
         var observation = ScreenObservation(
             appName: appName,
-            bundleID: app?.bundleIdentifier,
+            bundleID: bundleID,
             pid: pid,
             windowTitle: appState?.windowTitle,
             canvas: canvas,
             elements: infos,
             cursor: cursor,
             screenshotJPEG: jpeg,
-            runningApps: runningAppNames(target: app),
+            runningApps: place == nil ? runningAppNames(target: app) : [appName],
             truncated: result.truncated,
             accessibilityAvailable: accessibilityAvailable,
             screenRecordingAvailable: screenRecordingAvailable,
@@ -253,8 +298,9 @@ final class PerceptionEngine: Perceiving, ElementResolving {
         if !captureAlongside, decision.captureAfterWalk(observation, cancelled: cancel.isCancelled) {
             // Any frame since this pass started matches the tree; the warm stream usually has one already,
             // so this costs about one encode.
-            observation.screenshotJPEG = await screenshotJPEG(wanted: true, displayID: display.id, display: displayCanvas,
+            observation.screenshotJPEG = await screenshotJPEG(place: place, wanted: true, pid: pid, bundleID: bundleID, displayID: display.id, display: displayCanvas,
                                                               canvas: canvas, notBefore: startNanos)
+            guard current() else { return abandoned() }
         }
         observation.captureMilliseconds = Int((DispatchTime.now().uptimeNanoseconds - startNanos) / 1_000_000)
 
@@ -267,26 +313,34 @@ final class PerceptionEngine: Perceiving, ElementResolving {
         if sequence > publishedObservation {
             publishedObservation = sequence
             lastObservation = observation
+            lastObservation?.screenshotJPEG = nil // Only whoever asked for it keeps a picture.
             currentCanvas = canvas
             idTracker = stable.tracker
             var resolved: [Int: ResolvedElement] = [:]
             resolved.reserveCapacity(result.elements.count)
             for (info, element) in zip(stable.elements, result.elements) {
-                resolved[info.id] = ResolvedElement(info: info, axElement: element.element, pid: pid)
+                let owner = place == nil ? pid : ActuationAX.pid(of: element.element) ?? 0
+                resolved[info.id] = ResolvedElement(info: info, axElement: element.element, pid: owner)
             }
             resolvedElements = resolved
         }
         return observation
     }
 
-    /// A screenshot for `canvas`: the display canvas's picture, cut down to the window for a cropped canvas.
-    private func screenshotJPEG(wanted: Bool, displayID: CGDirectDisplayID?, display: Canvas, canvas: Canvas,
+    /// A screenshot for `canvas`: the display canvas's picture, cut down to the window for a cropped canvas. None while the
+    /// app in front is one pictures don't show: the model would see, and click, what is behind it.
+    private func screenshotJPEG(place: TaskPlace?, wanted: Bool, pid: pid_t, bundleID: String?, displayID: CGDirectDisplayID?, display: Canvas, canvas: Canvas,
                                 notBefore: UInt64) async -> Data? {
-        guard wanted, settings.screenshotPolicy != .never, let displayID else { return nil }
+        guard wanted, !Task.isCancelled, settings.screenshotPolicy != .never, let displayID else { return nil }
+        guard place === taskPlace else { return nil }
+        let picture = place == nil ? nil : taskPicture
+        if place == nil, capture.rules?.scope.shows(processID: pid, bundleID: bundleID) == false { return nil }
         let shot = PerfTrace.begin(.perceptionScreenshot)
         defer { PerfTrace.end(shot) }
         let crop = canvas.region == .frontWindow ? WindowCrop.cropRect(of: canvas, in: display) : nil
-        let data = await capture.jpeg(displayID: displayID, canvas: display, crop: crop, notBefore: notBefore)
+        let data = await capture.jpeg(displayID: displayID, canvas: display, crop: crop, notBefore: notBefore, taskPicture: picture,
+                                      isStillAllowed: { picture == nil || picture == taskPicture })
+        if let picture, picture != taskPicture { return nil }
         return settings.screenshotPolicy == .never ? nil : data
     }
 
@@ -373,6 +427,10 @@ final class PerceptionEngine: Perceiving, ElementResolving {
     // MARK: - Events
 
     private func applicationDidActivate(_ app: NSRunningApplication?) {
+        if let taskPlace {
+            _ = taskPlace.inFront
+            return
+        }
         guard let app, app.processIdentifier != ownPID else { return }
         lastExternalApp = app
         // Switch on Chromium/Electron web accessibility now, so the tree is built by the first observe.

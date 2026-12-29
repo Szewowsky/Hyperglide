@@ -27,6 +27,13 @@ final class StandbyCoordinator {
     private let submitCommand: @MainActor (String) -> Void
 
     private var questionAtUtteranceStart: StandbyQuestionSnapshot?
+    /// Which run of a skill is at work now, asked as an utterance begins.
+    var skillForUtterance: (() -> SkillUtterance)?
+    private var skillAtUtteranceStart: SkillUtterance?
+    /// The run that ended last. Its end is marked in the audio, because a voice is learned of only after it was heard.
+    private var endedSkill: SkillUtterance?
+    /// The one of the command being handed to `submitCommand`; nil outside that call.
+    private(set) var deliveredSkill: SkillUtterance?
     private var startedDownloadFromCard = false
     private var pendingOpenNotice = false
     private var activationGeneration: UInt64 = 0
@@ -73,6 +80,16 @@ final class StandbyCoordinator {
         microphoneCoordinator.onStandbyEvent = { [weak self] event in
             self?.handleStandbyEvent(event)
         }
+
+        SkillReviewModel.runIsOver
+            .sink { [weak self] run in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.endedSkill = run
+                    self.microphoneCoordinator.standbySession.audioSink?.mark()
+                }
+            }
+            .store(in: &cancellables)
 
         // Keep `StandbyUIState` synchronized with `MicrophoneCoordinator`, and show the "On standby"
         // notice only once the hardware microphone actually opens.
@@ -293,6 +310,8 @@ final class StandbyCoordinator {
 
     private func handleUtteranceBegan() {
         questionAtUtteranceStart = panel.currentQuestionSnapshot()
+        let beganBefore = endedSkill != nil && microphoneCoordinator.standbySession.utteranceBeganBeforeMark
+        skillAtUtteranceStart = beganBefore ? endedSkill : skillForUtterance?()
     }
 
     private func handleStandbyEvent(_ event: StandbyEvent) {
@@ -320,6 +339,11 @@ final class StandbyCoordinator {
                 questionChangeCountAtStart: started?.changeCount ?? ended.changeCount,
                 questionChangeCountAtEnd: ended.changeCount
             )
+            // Said to a skill that is over by now. Neither the card that is open nor anybody else may take it for an answer.
+            if decision != .stopTask, let token = ended.token, let now = skillForUtterance?(), skillAtUtteranceStart?.isLate(now) == true {
+                panel.showVoiceApproveByClick(token: token)
+                return
+            }
             switch decision {
             case .stopTask:
                 stopTask()
@@ -328,7 +352,9 @@ final class StandbyCoordinator {
             case .showApproveByClick(let token):
                 panel.showVoiceApproveByClick(token: token)
             case .submitCommand(let command):
+                deliveredSkill = skillAtUtteranceStart
                 submitCommand(command)
+                deliveredSkill = nil
             case .discard:
                 break
             }

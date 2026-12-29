@@ -117,19 +117,20 @@ enum OrbPlacement {
     }
 
     /// Under the orb, where the answer can grow down. Near the bottom of the screen: beside the orb, high enough to grow.
-    /// The model card stands the same way, with its own height as `reserve`.
-    static func bubble(at center: CGPoint, body: OrbBody, width: CGFloat, reserve: CGFloat = bubbleReserve, visible: CGRect) -> Bubble {
+    /// The model card stands the same way, with its own height as `reserve`. Neither ever covers `access`, the row under the orb.
+    static func bubble(at center: CGPoint, body: OrbBody, width: CGFloat, reserve: CGFloat = bubbleReserve, visible: CGRect, access: CGRect? = nil) -> Bubble {
         let orb = body.frame(at: center)
         func height(from top: CGFloat) -> CGFloat { max(0, top - visible.minY - edge) }
-        let below = orb.minY - bubbleGap
+        let below = min(orb.minY, access?.minY ?? orb.minY) - bubbleGap
         if height(from: below) >= reserve {
             let x = min(max(orb.midX - width / 2, visible.minX + edge), max(visible.maxX - edge - width, visible.minX + edge))
             return Bubble(topLeft: CGPoint(x: x.rounded(), y: below.rounded()), side: .below, maxHeight: height(from: below))
         }
         let top = min(max(orb.maxY, visible.minY + edge + reserve), visible.maxY - edge).rounded()
-        let right = center.x + body.side + bubbleGap
+        let left = min(center.x - body.side, access?.minX ?? .infinity) - bubbleGap
+        let right = max(center.x + body.side, access?.maxX ?? -.infinity) + bubbleGap
         let fitsRight = right + width <= visible.maxX - edge
-        let x = fitsRight ? right : max(visible.minX + edge, center.x - body.side - bubbleGap - width)
+        let x = fitsRight ? right : max(visible.minX + edge, left - width)
         return Bubble(topLeft: CGPoint(x: x.rounded(), y: top), side: fitsRight ? .right : .left, maxHeight: height(from: top))
     }
 

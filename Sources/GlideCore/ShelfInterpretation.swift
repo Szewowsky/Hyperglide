@@ -78,11 +78,12 @@ public struct ShelfInterpretationRequest: Equatable, Sendable {
         self.entries = Array(entries.prefix(Self.maxEntries))
     }
 
-    /// `ObservationFormatter.clean`, and then no angle bracket at all: `clean` looks at what follows a `<` before it drops
-    /// the invisible characters, so “<”, U+200B, “/shelf>” would come out of it as a tag.
+    /// `ObservationFormatter.clean`, and then no angle bracket at all: `clean` leaves the ones that can't open a tag.
     static func plain(_ text: String, max: Int) -> String {
-        ObservationFormatter.clean(text, max: max)
-            .replacingOccurrences(of: "<", with: "＜").replacingOccurrences(of: ">", with: "＞")
+        // Scalar by scalar: a search for "<" doesn't find one with a combining mark on it.
+        String(String.UnicodeScalarView(ObservationFormatter.clean(text, max: max).unicodeScalars.map {
+            $0 == "<" ? "＜" : $0 == ">" ? "＞" : $0
+        }))
     }
 
     public var systemPrompt: String { Self.prompt }

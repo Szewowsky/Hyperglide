@@ -1029,6 +1029,20 @@ final class SettingsCommandsTests: XCTestCase {
         }
     }
 
+    /// Such a prompt worked before there were skills. What reads as a skill's name still can't hide in a shortcut.
+    func testAssistantShortcutMayOpenWithAFilePath() throws {
+        let settings = makeSettings(try makeDefaults())
+        let task = "/Users/test/raport.pdf streść to"
+        let alias = CommandAlias(phrase: "Moja prośba", targetID: CommandAlias.agent, instruction: task)
+        XCTAssertNil(settings.problem(for: alias))
+        settings.saveAlias(alias)
+        XCTAssertEqual(settings.commandRequest(for: "Moja prośba"), .text(task))
+        for instruction in ["/demo", "/demo to: tamto", "Uruchom skill demo"] {
+            XCTAssertEqual(CommandAlias(phrase: "Moja prośba", targetID: CommandAlias.agent, instruction: instruction).problem(among: []),
+                           L10n.tr("alias.problem.local_target"), instruction)
+        }
+    }
+
     /// Saved before this check: the shortcut no longer expands and says why, with its command on or off.
     func testSavedAssistantShortcutHoldingALocalCommandIsRefused() throws {
         usePolishInterface()

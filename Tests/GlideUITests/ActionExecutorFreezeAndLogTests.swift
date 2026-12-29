@@ -278,7 +278,7 @@ final class ActionExecutorFreezeAndLogTests: XCTestCase {
                     focused: UIElementInfo(id: 0, role: "AXTextField", label: "Title", frame: .zero, focused: true),
                     defaultButton: nil,
                     containerText: nil
-                )
+                ).toldByName
             },
             elementIdentity: { _ in nil },
             dialogText: { _ in nil },
@@ -292,8 +292,12 @@ final class ActionExecutorFreezeAndLogTests: XCTestCase {
             describeField: { _ in
                 ActuationAX.FocusedField(element: defaultFieldElement, role: "AXTextField", security: .notSecure, labels: ["Title"])
             },
+            currentFrame: { _ in .unavailable },
+            textState: { _ in nil },
             focusElement: { _ in true },
             focusRelation: { _, _ in .same },
+            hits: { _, _ in true },
+            isInsideWebArea: { _ in nil },
             keyFocus: { readsPage in
                 ActuationAX.KeyFocus(
                     window: AXUIElementCreateApplication(pid + 100),
@@ -305,6 +309,8 @@ final class ActionExecutorFreezeAndLogTests: XCTestCase {
             clipboard: {
                 clipboard?() ?? ActuationClipboard(changeCount: 1) { nil }
             },
+            menuItemPastes: { _ in false },
+            pressMenuItem: { _ in .unsupported },
             windowOwners: { _ in [resolver.pid] },
             menuOwners: { [] },
             bundleID: { $0 == resolver.pid ? resolver.bundleID : nil },

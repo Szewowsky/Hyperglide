@@ -13,6 +13,8 @@ enum AstraCaptureError: Error, LocalizedError, Equatable {
     case alreadyCapturing
     case notStarted
     case captureFailed(String)
+    /// “No screenshots” leaves nothing to record.
+    case leftOut(ScreenshotRules.Refusal)
 
     var errorDescription: String? {
         switch self {
@@ -26,6 +28,8 @@ enum AstraCaptureError: Error, LocalizedError, Equatable {
             return L10n.tr("astra.capture.error.not_started")
         case .captureFailed(let message):
             return L10n.format("astra.capture.error.failed", message)
+        case .leftOut(let refusal):
+            return refusal.errorDescription
         }
     }
 }
@@ -40,10 +44,13 @@ protocol AstraCaptureStream: AnyObject, Sendable {
 @MainActor
 protocol AstraCaptureBackend: AnyObject {
     func hasScreenRecordingPermission() -> Bool
+    /// - Parameter scope: What the clip may show. Without anything to show it throws, never the whole screen instead.
     func createStream(
         recorder: AstraCaptureRecorder,
         maxDimension: Int,
         frameInterval: TimeInterval,
+        scope: PictureScope,
+        capturesAudio: Bool,
         onUnexpectedError: @escaping @Sendable (Error) -> Void
     ) async throws -> any AstraCaptureStream
 }
@@ -55,6 +62,9 @@ protocol AstraCaptureBackend: AnyObject {
 /// Captures chronological JPEG frames (1–2 fps, up to 1280 px on the longest edge) from the
 /// display under the cursor while excluding Glide's own windows and process audio, alongside
 /// system audio encoded as mono PCM16 WAV (microphone is never captured).
+///
+/// What it shows comes from `ScreenshotRules`, read once at the start. A switch that changes meanwhile ends the clip from outside
+/// (`AstraClipController`).
 ///
 /// Enforces a hard 10-second limit that stops the underlying stream even if the shortcut
 /// release event is lost. When no audio samples arrive or the entire capture is digital
@@ -78,6 +88,8 @@ final class AstraCapture {
     }
 
     private let backend: any AstraCaptureBackend
+    /// nil: the whole screen with sound, whatever the switches say. Only with a made-up system: the real one needs rules.
+    private let rules: ScreenshotRules?
     private let maxDuration: Duration
     private let maxDimension: Int
     private let frameInterval: TimeInterval
@@ -91,12 +103,13 @@ final class AstraCapture {
     private var timeoutTask: Task<Void, Never>?
     private var pendingStreamStopTask: Task<Void, Never>?
 
-    convenience init() {
-        self.init(backend: LiveAstraCaptureBackend())
+    convenience init(rules: ScreenshotRules) {
+        self.init(backend: LiveAstraCaptureBackend(), rules: rules)
     }
 
     init(
         backend: any AstraCaptureBackend,
+        rules: ScreenshotRules? = nil,
         maxDuration: Duration = AstraCapture.defaultMaxDuration,
         frameInterval: TimeInterval = AstraCapture.defaultFrameInterval,
         maxDimension: Int = AstraCapture.defaultMaxDimension,
@@ -105,6 +118,7 @@ final class AstraCapture {
         sampleRate: Int = AstraCapture.defaultSampleRate
     ) {
         self.backend = backend
+        self.rules = rules
         self.maxDuration = maxDuration
         self.frameInterval = frameInterval
         self.maxDimension = maxDimension
@@ -160,10 +174,13 @@ final class AstraCapture {
 
         let stream: any AstraCaptureStream
         do {
+            if let refusal = rules?.refusal { throw AstraCaptureError.leftOut(refusal) }
             stream = try await backend.createStream(
                 recorder: sessionRecorder,
                 maxDimension: maxDimension,
                 frameInterval: frameInterval,
+                scope: rules?.scope ?? .everythingButHyperglide,
+                capturesAudio: rules?.allowsSound ?? true,
                 onUnexpectedError: { [weak self] error in
                     Task { @MainActor [weak self] in
                         self?.handleStreamError(error, generation: myGeneration)
@@ -285,6 +302,31 @@ final class AstraCapture {
         }
     }
 
+    /// - Parameter area: The display's size in points, for a picture of listed apps only: without an explicit area macOS starts such
+    ///   a picture at the corner of a window. nil for the whole screen.
+    static func configuration(width: Int, height: Int, frameInterval: TimeInterval, area: CGSize?, capturesAudio: Bool) -> SCStreamConfiguration {
+        let configuration = SCStreamConfiguration()
+        configuration.width = width
+        configuration.height = height
+        configuration.pixelFormat = kCVPixelFormatType_32BGRA
+        configuration.colorSpaceName = CGColorSpace.sRGB
+        configuration.showsCursor = true
+        configuration.queueDepth = 3
+        let clampedInterval = max(0.25, frameInterval)
+        configuration.minimumFrameInterval = CMTime(seconds: clampedInterval, preferredTimescale: 600)
+        if let area { configuration.sourceRect = CGRect(origin: .zero, size: area) }
+
+        // System audio only (no microphone).
+        configuration.capturesAudio = capturesAudio
+        configuration.excludesCurrentProcessAudio = true
+        configuration.sampleRate = 48_000
+        configuration.channelCount = 1
+        if #available(macOS 15.0, *) {
+            configuration.captureMicrophone = false
+        }
+        return configuration
+    }
+
     // MARK: - Helpers
 
     private func makeRecorder() -> AstraCaptureRecorder {
@@ -370,6 +412,8 @@ private final class LiveAstraCaptureBackend: AstraCaptureBackend {
         recorder: AstraCaptureRecorder,
         maxDimension: Int,
         frameInterval: TimeInterval,
+        scope: PictureScope,
+        capturesAudio: Bool,
         onUnexpectedError: @escaping @Sendable (Error) -> Void
     ) async throws -> any AstraCaptureStream {
         let cursorSnapshot = AstraDisplaySelector.currentScreens()
@@ -385,12 +429,22 @@ private final class LiveAstraCaptureBackend: AstraCaptureBackend {
             throw AstraCaptureError.noDisplayAvailable
         }
 
-        let excludedApps = content.applications.filter { app in
-            app.processID == ownPID || (ownBundleID != nil && app.bundleIdentifier == ownBundleID)
-        }
-        let filter = SCContentFilter(display: display, excludingApplications: excludedApps, exceptingWindows: [])
-
         let screenMatch = cursorSnapshot.screens.first { $0.displayID == display.displayID }
+        let filter: SCContentFilter
+        var area: CGSize?
+        if scope == .everythingButHyperglide {
+            let excludedApps = content.applications.filter { app in
+                app.processID == ownPID || (ownBundleID != nil && app.bundleIdentifier == ownBundleID)
+            }
+            filter = SCContentFilter(display: display, excludingApplications: excludedApps, exceptingWindows: [])
+        } else {
+            guard let apps = scope.picked(from: content.applications, processID: \.processID, bundleID: \.bundleIdentifier) else {
+                throw AstraCaptureError.leftOut(.nothingLeft)
+            }
+            filter = SCContentFilter(display: display, including: apps, exceptingWindows: [])
+            area = screenMatch?.frame.size ?? display.frame.size
+        }
+
         let rawPixelWidth = screenMatch.map { Int(($0.frame.width * $0.backingScaleFactor).rounded()) } ?? display.width
         let rawPixelHeight = screenMatch.map { Int(($0.frame.height * $0.backingScaleFactor).rounded()) } ?? display.height
         let targetSize = AstraDisplaySelector.fittedSize(
@@ -399,29 +453,15 @@ private final class LiveAstraCaptureBackend: AstraCaptureBackend {
             maxDimension: maxDimension
         )
 
-        let configuration = SCStreamConfiguration()
-        configuration.width = targetSize.width
-        configuration.height = targetSize.height
-        configuration.pixelFormat = kCVPixelFormatType_32BGRA
-        configuration.colorSpaceName = CGColorSpace.sRGB
-        configuration.showsCursor = true
-        configuration.queueDepth = 3
-        let clampedInterval = max(0.25, frameInterval)
-        configuration.minimumFrameInterval = CMTime(seconds: clampedInterval, preferredTimescale: 600)
-
-        // System audio only (no microphone).
-        configuration.capturesAudio = true
-        configuration.excludesCurrentProcessAudio = true
-        configuration.sampleRate = 48_000
-        configuration.channelCount = 1
-        if #available(macOS 15.0, *) {
-            configuration.captureMicrophone = false
-        }
+        let configuration = AstraCapture.configuration(width: targetSize.width, height: targetSize.height, frameInterval: frameInterval,
+                                                       area: area, capturesAudio: capturesAudio)
 
         let output = LiveAstraStreamOutput(recorder: recorder, onUnexpectedError: onUnexpectedError)
         let stream = SCStream(filter: filter, configuration: configuration, delegate: output)
         try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: recorder.sampleQueue)
-        try stream.addStreamOutput(output, type: .audio, sampleHandlerQueue: recorder.sampleQueue)
+        if capturesAudio {
+            try stream.addStreamOutput(output, type: .audio, sampleHandlerQueue: recorder.sampleQueue)
+        }
 
         return LiveAstraStreamWrapper(stream: stream, output: output)
     }

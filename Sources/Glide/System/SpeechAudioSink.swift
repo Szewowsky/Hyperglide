@@ -21,6 +21,59 @@ final class SpeechAudioSink: @unchecked Sendable {
         var silence: TimeInterval = .infinity
         /// How far the loudest window since `forgetLoudest()` rose above the noise floor, on the 0...1 level scale.
         var loudest: Float = 0
+        var sounds = Sounds()
+    }
+
+    /// Everything the room itself doesn't make, also what is too soft to count as voice: a recognizer may still hear words in it.
+    /// Counted since `forgetSounds()` or the last pause, whichever came later.
+    struct Sounds: Equatable {
+        /// Stillness this long means that somebody who spoke has finished.
+        var pause: TimeInterval = UtteranceAudioWindow.preRollSeconds
+        var seconds: TimeInterval = 0
+        /// Where the first of them began, on the sink's audio time. Tells one stretch from the next.
+        var start: TimeInterval = .infinity
+        var stillness: TimeInterval = .infinity
+        /// All of them since the microphone opened. Nothing forgets these.
+        var total: TimeInterval = 0
+        /// Those since the last voice, and where they began: the words of that voice are not among them. A click is no voice, so
+        /// one in the middle of a soft sentence doesn't hide it.
+        private(set) var sinceVoice: (seconds: TimeInterval, start: TimeInterval) = (0, .infinity)
+        /// How long the voice has lasted without a still moment.
+        private var voice: TimeInterval = 0
+        /// More than a click, and no pause since: a sentence may be under way.
+        var mayBeSpeech: Bool { seconds >= UtteranceEnd.shortestSpeech && stillness < pause }
+
+        mutating func add(_ seconds: TimeInterval, at position: TimeInterval, isVoice: Bool) {
+            if self.seconds == 0 || stillness >= pause { (self.seconds, start) = (0, position) }
+            if sinceVoice.seconds == 0 || stillness >= pause { sinceVoice = (0, position) }
+            self.seconds += seconds
+            total += seconds
+            sinceVoice.seconds += seconds
+            voice = (stillness > 0 ? 0 : voice) + (isVoice ? seconds : 0)
+            if voice >= UtteranceEnd.shortestSpeech { sinceVoice = (0, .infinity) }
+            stillness = 0
+        }
+
+        /// Keeps only the sounds that may begin the next sentence.
+        /// - Parameter known: When the last words came, if later sounds can't be in them, however loud they were.
+        mutating func forgetWords(known: Known?) {
+            let unknown = known.map { min(seconds, total - $0.sounds) } ?? 0
+            guard stillness < pause, unknown > 0 || sinceVoice.seconds > 0 else { return forget() }
+            start = min(sinceVoice.start, known.map { unknown > 0 ? max(start, $0.at) : .infinity } ?? .infinity)
+            seconds = max(sinceVoice.seconds, unknown)
+        }
+
+        mutating func forget() {
+            (seconds, start) = (0, .infinity)
+            sinceVoice = (0, .infinity)
+        }
+
+        /// A moment on the sink's audio time, and `total` then.
+        struct Known { var at: TimeInterval = 0, sounds: TimeInterval = 0 }
+
+        static func == (a: Sounds, b: Sounds) -> Bool {
+            (a.pause, a.seconds, a.start, a.stillness, a.total) == (b.pause, b.seconds, b.start, b.stillness, b.total)
+        }
     }
 
     /// Seconds between level updates.
@@ -29,6 +82,12 @@ final class SpeechAudioSink: @unchecked Sendable {
     private static let voiceMargin: Float = 0.15
     /// Per-window rate at which the noise floor creeps up toward louder steady noise.
     private static let noiseFloorRise: Float = 0.01
+    /// How far above the room (dB) a window counts as a sound (`Sounds`).
+    private static let soundMargin: Float = 3
+    /// The room can't be louder than this (dBFS) when the microphone opens: somebody may be speaking softly already.
+    private static let loudestQuietRoom: Float = -60
+    /// Digital silence is no room to compare with.
+    private static let quietestRoom: Float = -70
 
     private let levelHandler: @Sendable (Float) -> Void
     private let activityHandler: (@Sendable () -> Void)?
@@ -56,6 +115,8 @@ final class SpeechAudioSink: @unchecked Sendable {
     private var smoothedLevel: Float = 0
     private var lastLevelDue: TimeInterval = 0
     private var noiseFloor: Float?
+    /// As `noiseFloor`, in dBFS and without the lower end of the level scale.
+    private var room = loudestQuietRoom
     private var lastVoiceTime: TimeInterval = -.infinity
     private var _activity = Activity()
     private var standbyCaptureMode: StandbyCaptureMode = .off
@@ -65,18 +126,25 @@ final class SpeechAudioSink: @unchecked Sendable {
     private var _levelUpdatesDispatched = 0
     private var receivedAudio = false
     private var closed = false
+    /// When the last buffer's last sample was recorded, on `DispatchTime`'s clock; nil when the tap didn't say.
+    private var capturedUntil: UInt64?
+    /// Where the voice began that ended standby's silence.
+    private var voiceStart: TimeInterval = -.infinity
+    private var _mark: (position: TimeInterval, sounds: Sounds)?
 
     /// - Parameter maxInitialNoiseFloor: The highest level (0...1) the first window may set the noise floor to.
     ///   Someone already talking when the microphone opens would otherwise pass for the room's noise.
     /// - Parameter standbyPreRollSeconds: When non-nil, enables standby silence gating: in `.silent` and `.draining`
     ///   modes only levels are measured, raw audio waits in a small pre-roll ring (no resampling), and 20 Hz level
     ///   updates stay off.
+    /// - Parameter pause: `Sounds.pause`. Infinite for a hold, which is one utterance however long the user pauses in it.
     /// - Parameter deliverActivitySynchronously: Calls `activityHandler` inline instead of hopping to the main queue
     ///   (for deterministic faster-than-real-time tests running on `@MainActor`).
     /// - Parameter activityHandler: Called on the main queue after each buffer, once it is recorded.
     init(recorder: UtteranceRecorder?, maxInitialNoiseFloor: Float = 1, perf: PerfTrace = .shared,
          now: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
          standbyPreRollSeconds: TimeInterval? = nil,
+         pause: TimeInterval = UtteranceAudioWindow.preRollSeconds,
          deliverActivitySynchronously: Bool = false,
          activityHandler: (@Sendable () -> Void)? = nil,
          levelHandler: @escaping @Sendable (Float) -> Void) {
@@ -90,9 +158,47 @@ final class SpeechAudioSink: @unchecked Sendable {
         self.deliverActivitySynchronously = deliverActivitySynchronously
         self.activityHandler = activityHandler
         self.levelHandler = levelHandler
+        _activity.sounds.pause = pause
     }
 
     var activity: Activity { lock.withLock { _activity } }
+    /// Audio recorded up to now, on the same scale as `Activity.totalSeconds`: also what the tap hasn't delivered yet.
+    var capturedSeconds: TimeInterval { lock.withLock { captured } }
+    // With `lock` held.
+    private var captured: TimeInterval {
+        let now = DispatchTime.now().uptimeNanoseconds
+        guard let capturedUntil, now > capturedUntil else { return _activity.totalSeconds }
+        // A tap that stopped delivering has nothing more under way.
+        return _activity.totalSeconds + min(0.5, Double(now - capturedUntil) / 1_000_000_000)
+    }
+
+    /// The sounds so far belong to something that was thrown away.
+    func forgetSounds() { lock.withLock { _activity.sounds.forget() } }
+
+    /// The words so far were read. What sounded after them stays, because it may begin the next sentence (`Sounds.forgetWords`).
+    /// The mark keeps the same, or it would no longer know the sentence that goes on (`voiceBeganBeforeMark`).
+    /// - Returns: The activity right after that. Without any sounds left, `sounds.seconds` is 0.
+    @discardableResult
+    func forgetWords(known: Sounds.Known? = nil) -> Activity {
+        lock.withLock {
+            _activity.sounds.forgetWords(known: known)
+            _mark?.sounds.forgetWords(known: known)
+            return _activity
+        }
+    }
+
+    /// Remembers this moment for `voiceBeganBeforeMark`.
+    func mark() { lock.withLock { _mark = (captured, _activity.sounds) } }
+
+    /// Whether the words of the voice that ended standby's silence may have begun before `mark()`, however late anyone asks.
+    /// - Parameter preRoll: How far before that voice its words may begin: they may have been too soft at first.
+    func voiceBeganBeforeMark(preRoll: TimeInterval) -> Bool {
+        lock.withLock {
+            guard let mark = _mark else { return false }
+            if voiceStart < mark.position { return true }
+            return mark.sounds.mayBeSpeech && mark.sounds.start == _activity.sounds.start && voiceStart - preRoll < mark.position
+        }
+    }
     /// Total 20 Hz UI level updates dispatched since creation (zero while standby stays silent).
     var levelUpdatesDispatched: Int { lock.withLock { _levelUpdatesDispatched } }
     /// True when the raw standby pre-roll ring currently holds any non-zero sample.
@@ -196,7 +302,9 @@ final class SpeechAudioSink: @unchecked Sendable {
         let isFirstBuffer = !receivedAudio
         receivedAudio = true
         let consumer = self.consumer
+        let bufferStart = _activity.totalSeconds
         _activity.totalSeconds += bufferSeconds
+        capturedUntil = capturedAt.map { $0 + UInt64(bufferSeconds * 1_000_000_000) }
 
         let isStandby = standbyPreRollSeconds != nil
         let isCueSuppressed: Bool
@@ -219,19 +327,32 @@ final class SpeechAudioSink: @unchecked Sendable {
 
         // macOS usually delivers ~100 ms buffers; each is split into 50 ms windows whose levels
         // are spread out over time, so the meter moves at ~20 Hz instead of ~10 Hz.
-        for (index, raw) in windows.enumerated() {
+        for (index, decibels) in windows.enumerated() {
+            let raw = Self.normalizedLevel(decibels: decibels)
             let offset = index * windowFrames
             let seconds = Double(min(windowFrames, Int(buffer.frameLength) - offset)) / buffer.format.sampleRate
             if isCueSuppressed {
                 _activity.silence += seconds
+                _activity.sounds.stillness += seconds
                 continue
             }
+            let loudness = max(decibels, Self.quietestRoom)
+            room = loudness < room ? loudness : room + (loudness - room) * Self.noiseFloorRise
             // The floor follows quiet windows down at once and louder steady noise up slowly.
             let floor = noiseFloor.map { raw < $0 ? raw : $0 + (raw - $0) * Self.noiseFloorRise }
                 ?? min(raw, maxInitialNoiseFloor)
             noiseFloor = floor
             _activity.loudest = max(_activity.loudest, raw - floor)
-            if raw > floor + Self.voiceMargin {
+            let isVoice = raw > floor + Self.voiceMargin
+            let position = bufferStart + Double(offset) / buffer.format.sampleRate
+            if loudness > room + Self.soundMargin {
+                _activity.sounds.add(seconds, at: position, isVoice: isVoice)
+            } else {
+                _activity.sounds.stillness += seconds
+            }
+            // Recorded before the mark, for the most part, and delivered after it.
+            if let mark = _mark, position + seconds / 2 < mark.position { _mark?.sounds = _activity.sounds }
+            if isVoice {
                 lastVoiceTime = now
                 _activity.voicedWindows += 1
                 _activity.voicedSeconds += seconds
@@ -270,6 +391,7 @@ final class SpeechAudioSink: @unchecked Sendable {
                     } else {
                         // Promote to capturing immediately so the next buffer before main-actor runs is not dropped.
                         standbyCaptureMode = .capturing(emitLevels: false)
+                        voiceStart = bufferStart + Double(voicedOffsets[0]) / buffer.format.sampleRate
                         standbyAction = .flushPreRollAndRecord
                     }
                 case .draining:
@@ -362,7 +484,7 @@ final class SpeechAudioSink: @unchecked Sendable {
         max(1, Int(format.sampleRate * levelInterval))
     }
 
-    /// An interface can carry the microphone on a channel other than the first.
+    /// In dBFS. An interface can carry the microphone on a channel other than the first.
     private static func windowLevels(of buffer: AVAudioPCMBuffer) -> [Float] {
         guard let channels = buffer.floatChannelData, buffer.format.channelCount > 0 else { return [] }
         let frames = Int(buffer.frameLength)
@@ -394,17 +516,16 @@ final class SpeechAudioSink: @unchecked Sendable {
                 }
                 peakPower = max(peakPower, power)
             }
-            levels.append(normalizedLevel(rms: (peakPower / Float(length)).squareRoot()))
+            levels.append(10 * log10(peakPower / Float(length)))
             start = end
         }
         return levels
     }
 
-    /// Maps RMS amplitude onto a -50...0 dBFS scale, which follows perceived loudness: room
-    /// noise sits near 0 and normal speech lands around the middle.
-    private static func normalizedLevel(rms: Float) -> Float {
-        guard rms > 0 else { return 0 }
-        return min(1, max(0, (20 * log10(rms) + 50) / 50))
+    /// Maps -50...0 dBFS onto a scale that follows perceived loudness: room noise sits near 0 and
+    /// normal speech lands around the middle.
+    private static func normalizedLevel(decibels: Float) -> Float {
+        min(1, max(0, (decibels + 50) / 50))
     }
 }
 

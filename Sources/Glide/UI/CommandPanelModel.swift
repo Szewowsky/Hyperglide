@@ -532,6 +532,38 @@ struct CommandBarPermissionNotice: Equatable, Sendable {
 /// The confirmation card's buttons, in the order of Tab.
 enum ConfirmationButton: CaseIterable, Hashable { case cancel, approve }
 
+/// The skill start consent card's buttons, in the order of Tab (spec v6 §8).
+enum SkillStartConsentButton: CaseIterable, Hashable { case cancel, start }
+
+/// Model state for the skill start consent card shown on `.confirming` (classic and hybrid bar).
+/// Strictly carries only `SkillPublicSummary` (fixed source type and material count): never skill names,
+/// descriptions, targets, arguments, accounts, secrets, or field values (spec v6 §8).
+struct SkillStartConsentCard: Equatable {
+    let id: UUID
+    let summary: SkillPublicSummary
+    /// An agent asks. The card only leads to the private review and starts nothing.
+    var opensReview = false
+    var attemptRefused = false
+    var voiceRefusal: String?
+    var privateInCapture = false
+}
+
+/// State of the local `/` skill suggestion list in the command bar.
+/// Only verified skills appear here; selecting or filtering never calls the model.
+/// Default highlight is NOT an explicit selection (`selectedIndex == nil`); only arrows, Tab, or click select.
+struct SkillSlashListState: Equatable {
+    var items: [SkillSlashCandidate] = []
+    var selectedIndex: Int? = nil
+    var isVisible = false
+    var isDismissedByEscape = false
+    var notice: String?
+
+    var selectedItem: SkillSlashCandidate? {
+        guard isVisible, let selectedIndex, items.indices.contains(selectedIndex) else { return nil }
+        return items[selectedIndex]
+    }
+}
+
 /// The handover card's buttons, in the order of Tab.
 enum HandoverButton: CaseIterable, Hashable { case stop, untilReset, thisTask }
 
@@ -585,7 +617,12 @@ final class CommandPanelModel: ObservableObject {
 
     @Published var input = "" { didSet { refreshSurface() } }
     @Published var phase: AgentPhase = .idle { didSet { refreshSurface() } }
-    @Published var isListening = false { didSet { refreshSurface() } }
+    @Published var isListening = false {
+        didSet {
+            if isListening { dismissFinishedRemoteTask() }
+            refreshSurface()
+        }
+    }
     @Published var isPushToTalkSession = false
     @Published var liveTranscript: String?
     @Published var voicePause: Double = 0.7
@@ -621,6 +658,7 @@ final class CommandPanelModel: ObservableObject {
         didSet {
             if !panelIsKey, confirmationFocus != nil { confirmationFocus = nil }
             if !panelIsKey, handoverFocus != nil { handoverFocus = nil }
+            if !panelIsKey, skillStartFocus != nil { skillStartFocus = nil }
             refreshSurface()
         }
     }
@@ -647,7 +685,12 @@ final class CommandPanelModel: ObservableObject {
     /// How the last task ended (Finished state); nil once it collapses.
     @Published var outcome: CommandBarOutcome? { didSet { refreshSurface() } }
     /// The Astra clip in progress, if any (its own row, never the microphone's).
-    @Published var clipStatus: CommandBarClipStatus? { didSet { refreshSurface() } }
+    @Published var clipStatus: CommandBarClipStatus? {
+        didSet {
+            if clipStatus != nil { dismissFinishedRemoteTask() }
+            refreshSurface()
+        }
+    }
     @Published var anchor: CommandBarAnchor = .center
     @Published var taskDragged = false
     /// One Escape was pressed while busy; a second within 1 s stops.
@@ -661,7 +704,33 @@ final class CommandPanelModel: ObservableObject {
     @Published var historyExpanded = false
     /// Brief confirmation shown in the bar after starting a new thread (never added to `messages`).
     @Published var newThreadNotice = false
-    @Published var maxCardHeight: CGFloat = .greatestFiniteMagnitude
+    struct RemoteTask: Equatable {
+        let app: String
+        var state: AgentTaskState
+
+        var title: String {
+            switch state {
+            case .running: L10n.format("task.bar.app", app)
+            case .done: L10n.tr("task.orb.done")
+            case .yourTurn: L10n.format("task.orb.your_turn", app)
+            case .interrupted: L10n.tr("task.orb.interrupted")
+            case .error: L10n.tr("task.orb.error")
+            }
+        }
+    }
+
+    @Published var remoteTask: RemoteTask? { didSet { refreshSurface() } }
+    /// Remote access while it is on.
+    @Published var remoteAccess: RemoteAccess.Status?
+    var onTurnOffAccess: () -> Void = {}
+    /// At the bottom, whatever else the bar shows. Only the wave of a held shortcut has no room for it, and the orb keeps it then.
+    var showsAccess: Bool { remoteAccess != nil && !(isPushToTalkSession && voiceSize != nil) }
+    /// How high the bar may be, without the row with remote access.
+    var maxCardHeight: CGFloat {
+        get { heightLimit - (showsAccess ? CommandBarAccessRow.height : 0) }
+        set { if heightLimit != newValue { heightLimit = newValue } }
+    }
+    @Published private var heightLimit: CGFloat = .greatestFiniteMagnitude
     /// Scale for the show / hide animation.
     @Published var presentScale: CGFloat = 1
     /// The bar is on screen: looping animations (the acting arc, breathing ember, dots) only run then.
@@ -689,6 +758,22 @@ final class CommandPanelModel: ObservableObject {
     /// First-enable standby consent card (C1). Never persisted; microphone opens only after "Turn on".
     @Published var standbyConsentCard: StandbyConsentCard? { didSet { refreshSurface() } }
     var onStandbyConsentAnswer: (UUID, StandbyConsentChoice) -> Void = { _, _ in }
+
+    // MARK: Skill start card (§8) and local `/` slash list (Preview 11, ticket 14)
+
+    /// Public skill start consent card shown on `.confirming` (classic and hybrid bar).
+    /// Hidden from capture by default; when capture of questions is allowed it shows only fixed action name,
+    /// source type and material count — never names, arguments, secrets or field values.
+    @Published var skillStartCard: SkillStartConsentCard? { didSet { refreshSurface() } }
+    @Published var skillStartFocus: SkillStartConsentButton?
+    var onSkillStartAnswer: (UUID, Bool) -> Void = { _, _ in }
+
+    /// Local `/` filtered list of verified skills. Always hidden from capture (`sharingType = .none`).
+    @Published var skillSlash = SkillSlashListState() { didSet { refreshSurface() } }
+    var onSkillSlashSelect: (SkillSlashCandidate) -> Void = { _ in }
+    var onSkillSlashMove: (Int) -> Bool = { _ in false }
+    var onSkillSlashTab: () -> Bool = { false }
+    var isShowingSkillSlash: Bool { skillSlash.isVisible && surface != .confirming }
 
     // MARK: Plan-limit handover (Preview 10)
 
@@ -758,6 +843,7 @@ final class CommandPanelModel: ObservableObject {
         defer { if role == .agent, replyPreview != nil { replyPreview = nil } }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        if role == .error || source != nil { dismissFinishedRemoteTask() }
         var message = Message(role: role, text: trimmed, isSteer: isSteer, source: source)
         if role == .agent, let replyPreview { message.id = replyPreview.message.id }
         guard !Self.join(message, to: &messages, joinReply: joinReply) else { return }
@@ -818,7 +904,15 @@ final class CommandPanelModel: ObservableObject {
         return shown
     }
 
+    func dismissFinishedRemoteTask() {
+        guard remoteTask != nil, !phase.isBusy else { return }
+        resetConversation(instruction: nil)
+        outcome = nil
+    }
+
     func resetConversation(instruction: String?) {
+        // Losing the connection clears the words before the loop reports whose task failed.
+        if !phase.isBusy { remoteTask = nil }
         historyExpanded = false
         replyPreview = nil
         messages.removeAll()
@@ -861,7 +955,7 @@ final class CommandPanelModel: ObservableObject {
     /// ended with an error that is still the newest message. Nil otherwise. (Steers sent during the task
     /// are not included: Try Again repeats the original instruction.)
     var retryInstruction: String? {
-        guard case .error = phase, let last = messages.last, last.role == .error, last.id == taskErrorID else { return nil }
+        guard remoteTask == nil, case .error = phase, let last = messages.last, last.role == .error, last.id == taskErrorID else { return nil }
         return messages.last(where: { $0.role == .user && !$0.isSteer })?.text
     }
 
@@ -900,11 +994,16 @@ final class CommandPanelModel: ObservableObject {
         case .confirming:
             return (L10n.tr("bar.headline.confirm"), true)
         case .error:
+            if let remoteTask, remoteTask.state == .error { return (remoteTask.title, true) }
             if case let .unknownCritical(operations, _) = errorKind {
                 return (HandoverLimitFormatting.unknownCriticalHeadline(for: operations, language: L10n.currentLanguage), true)
             }
             return (L10n.tr(newestError?.id == taskErrorID && taskErrorID != nil ? "bar.headline.error_task" : "bar.headline.error_attention"), true)
         case .finished:
+            if let remoteTask {
+                if remoteTask.state == .done, let question = messages.last(where: { $0.role == .user }) { return (question.text, false) }
+                return (remoteTask.title, true)
+            }
             switch outcome {
             case .stopped: return (stoppedHeadlineOverride ?? L10n.tr("bar.headline.stopped"), true)
             case .described: return (L10n.tr("bar.message.astra_clip"), true)
@@ -924,6 +1023,7 @@ final class CommandPanelModel: ObservableObject {
     var usesHybridCard: Bool {
         guard hybridBar else { return false }
         if permissionNotice != nil { return false }
+        if let remoteTask, surface == .finished, remoteTask.state != .done { return false }
         switch surface {
         case .typing: return setupHint == nil
         case .finished, .conversation: return latestReply != nil && outcome != .stopped
@@ -932,7 +1032,7 @@ final class CommandPanelModel: ObservableObject {
         }
     }
 
-    var compactTask: Bool { hybridBar && surface == .working && latestReply == nil }
+    var compactTask: Bool { remoteTask == nil && hybridBar && surface == .working && latestReply == nil }
 
     /// Parking a task must never change where the user placed the conversation.
     var displayAnchor: CommandBarAnchor { compactTask && !taskDragged ? .trailing : anchor }
@@ -988,17 +1088,20 @@ final class CommandPanelModel: ObservableObject {
 
     var width: CGFloat {
         if compactTask { return min(288, maxWidth) }
-        return min(usesHybridCard ? 474 : (voiceSize?.width ?? surface.width), maxWidth)
+        let width = usesHybridCard ? 474 : (voiceSize?.width ?? surface.width)
+        return min(showsAccess ? max(width, CommandBarAccessRow.leastWidth) : width, maxWidth)
     }
 
     private func refreshSurface() {
+        let canSteer = remoteTask == nil || !phase.isBusy
         let next = CommandBarSurface.resolve(.init(
-            confirming: confirmation != nil || appleSpeechRequestID != nil || standbyConsentCard != nil || handoverOffer != nil,
+            confirming: confirmation != nil || appleSpeechRequestID != nil || standbyConsentCard != nil
+                || skillStartCard != nil || handoverOffer != nil,
             listening: isListening,
             settling: settlingTranscript != nil,
             busy: phase.isBusy,
-            panelIsKey: panelIsKey,
-            hasInput: !input.isEmpty,
+            panelIsKey: panelIsKey && canSteer,
+            hasInput: !input.isEmpty && canSteer,
             newestIsError: messages.last?.role == .error,
             errorDismissed: errorDismissed,
             messageCount: messages.count,

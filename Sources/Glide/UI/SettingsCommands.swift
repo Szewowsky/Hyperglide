@@ -269,6 +269,7 @@ final class SettingsCommandClipboard: ObservableObject {
 struct SettingsCommandsSectionView: View {
     @ObservedObject var settings: AppSettings
     var compact: Bool = false
+    var onOpenSkills: (() -> Void)? = nil
     @State private var edited: CommandAlias?
     @State private var editedBuiltin: SettingsCommandEntry?
     @State private var deleting: CommandAlias?
@@ -320,6 +321,47 @@ struct SettingsCommandsSectionView: View {
     private var catalog: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
+                if let onOpenSkills {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 12) {
+                            Image(systemName: "doc.text")
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(Color.uiAccent)
+                                .frame(width: 28, height: 28)
+                                .background(SettingsTheme.well, in: Circle())
+                                .accessibilityHidden(true)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(l10n.tr("settings.commands.skills.title"))
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(SettingsTheme.ink)
+                                Text(l10n.tr("settings.commands.skills.subtitle"))
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(SettingsTheme.inkSecondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 8)
+                            Button(l10n.tr("settings.commands.skills.open"), action: onOpenSkills)
+                                .buttonStyle(.bordered)
+                                .fixedSize()
+                        }
+                        VStack(alignment: .leading, spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(l10n.tr("settings.commands.skills.title"))
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(SettingsTheme.ink)
+                                Text(l10n.tr("settings.commands.skills.subtitle"))
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(SettingsTheme.inkSecondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Button(l10n.tr("settings.commands.skills.open"), action: onOpenSkills)
+                                .buttonStyle(.bordered)
+                        }
+                    }
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(SettingsCardBackground())
+                }
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
                         Text(l10n.tr("settings.commands.my_commands")).font(.headline)

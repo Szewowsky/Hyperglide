@@ -42,6 +42,17 @@ enum AppLauncherError: LocalizedError {
 /// scheme can run code or connect somewhere, so `open` asks first, naming the exact path or URL.
 @MainActor
 final class AppLauncher {
+    /// Only the already verified copy, never another program with a similar name or the same identifier.
+    static func activateTaskCopy(_ copy: InstalledApps.Copy) {
+        guard let app = NSRunningApplication(processIdentifier: copy.process), !app.isTerminated,
+              let url = app.bundleURL, copy.isFrom(url) else { return }
+        if app.isHidden { app.unhide() }
+        if !app.isActive {
+            NSApplication.shared.yieldActivation(to: app)
+            app.activate()
+        }
+    }
+
     /// Schemes that open without asking: web pages and a new mail draft.
     private static let trustedSchemes: Set<String> = ["http", "https", "mailto"]
     private static let maxPromptTargetLength = 200
@@ -172,6 +183,20 @@ final class AppLauncher {
             return try await launch(match)
         }
         throw AppLauncherError.notFound(query, suggestions: Self.suggestions(for: key, running: running, installed: installed))
+    }
+
+    /// Brings the app with this identifier forward, launching it if need be. Never anything else: no address, file or app of a
+    /// similar name, and an error that names no other app.
+    func open(bundleID: String, name: String, onDispatch: @MainActor () -> Void) async throws -> OpenResult {
+        if let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first(where: { !$0.isTerminated }) {
+            onDispatch()
+            return try await launch(.running(app, name: name))
+        }
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
+            throw AppLauncherError.notFound(name, suggestions: [])
+        }
+        onDispatch()
+        return try await launch(.installed(url, name: name))
     }
 
     private static func query(from target: String) -> String {

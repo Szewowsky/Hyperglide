@@ -66,10 +66,11 @@ public struct ConsentAnswer: Sendable, Equatable {
         let answersDialog = snapshot.isInDialog && (!combo.typesCharacter || combo.key == "space")
         let allowsReturn = !(hasDangerousCommand || isTerminalLine || logsOut || deletes || answersDialog)
 
-        let pressed = target.map { LiveKeyCheck.pressed(key: combo.key, target: $0) } ?? []
+        let key = LiveKeyCheck.activatingKey(of: combo) ?? combo.key
+        let pressed = target.map { LiveKeyCheck.pressed(key: key, target: $0) } ?? []
         guard pressed.isEmpty else {
             // The button decides, also in a chat. Two buttons with different names are a doubt.
-            let questions = target.map { LiveKeyCheck.questions(key: combo.key, target: $0, appName: "") } ?? []
+            let questions = target.map { LiveKeyCheck.questions(key: key, target: $0, appName: "", asksAboutGrants: true) } ?? []
             let isStrict = questions.contains { neverByReturn.contains($0.operation) } || pressed.contains(where: deletesOrPays)
             let names = Set(pressed.map { button(for: $0) })
             let name = names.count == 1 ? names.first ?? nil : nil
@@ -109,7 +110,7 @@ public struct ConsentAnswer: Sendable, Equatable {
 
     /// A question that isn't about one checked target: the model's own, or the gate's from an earlier look at the screen.
     /// Always Continue. Its words, and the action it was asked for, may only make it stricter. `runsInTerminal`: what follows
-    /// may be pasted, or run a line, in a terminal, where long plain text has no question of its own.
+    /// may be pasted, or run a line, in a terminal.
     public static func question(_ message: String, before next: Action?, screen: ScreenObservation?,
                                 runsInTerminal: Bool = false) -> ConsentAnswer {
         // A command is quoted there, and a quote is no beginning of a command.

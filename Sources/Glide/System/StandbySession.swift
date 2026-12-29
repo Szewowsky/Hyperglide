@@ -19,6 +19,8 @@ final class StandbySession: StandbyAudioControlling {
     private(set) var audioSink: SpeechAudioSink?
     private var reservationToken: UUID?
     private var currentCaptureMode: StandbyCaptureMode = .off
+    /// The utterance's audio was given to the model. What sounds from then on is no part of it, though its audio is erased too.
+    private var wasRead = false
 
     var phase: StandbyPhase { engine.phase }
     var onEvent: ((StandbyEvent) -> Void)? {
@@ -162,6 +164,16 @@ final class StandbySession: StandbyAudioControlling {
     func clearSamples() {
         recorder.clearSamples()
         audioSink?.clearStandbyPreRoll()
+        // After the wake phrase alone a click may end what the engine took for the command, while a sentence that began softly
+        // before it goes on. Then only a pause ends that sentence (`utteranceBeganBeforeMark`).
+        if !wasRead, phase != .listeningCommand { audioSink?.forgetSounds() }
+        wasRead = false
+    }
+
+    /// Whether the utterance that has just begun may have begun before the sink's `mark()`. After the wake phrase alone nobody
+    /// would notice a lost beginning, so then only a pause tells one sentence from another.
+    var utteranceBeganBeforeMark: Bool {
+        audioSink?.voiceBeganBeforeMark(preRoll: phase == .listeningCommand ? .infinity : engine.config.preRollSeconds) ?? false
     }
 
     func prefixSamples(preRollSeconds: TimeInterval, maxSeconds: TimeInterval) -> [Float]? {
@@ -169,7 +181,9 @@ final class StandbySession: StandbyAudioControlling {
     }
 
     func peekUtteranceSamples(preRollSeconds: TimeInterval) -> [Float]? {
-        recorder.peekUtterance(preRollSeconds: preRollSeconds)
+        audioSink?.forgetWords()
+        wasRead = true
+        return recorder.peekUtterance(preRollSeconds: preRollSeconds)
     }
 
     // MARK: - Private

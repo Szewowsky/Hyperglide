@@ -273,7 +273,7 @@ private struct LinePane: View {
             HStack(spacing: 8) {
                 ForEach(AppearanceStyle.Line.allCases, id: \.self) { line in
                     AppearanceCard(label: AppearanceCopy.name(line), isSelected: style.line == line, ring: ring,
-                                   action: { editor.choose { $0.line = line } }) { visits in
+                                   action: { editor.chooseLine(line) }) { visits in
                         AppearanceLineSample(style: style, line: line, replay: visits).equatable()
                     }
                 }

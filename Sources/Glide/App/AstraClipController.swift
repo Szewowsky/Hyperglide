@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 /// Coordinates a push-and-hold screen + audio clip capture and read-only analysis
@@ -79,11 +80,20 @@ final class AstraClipController {
     /// other model may be activated and the session clips use may not be changed.
     var isConnectionInUse: Bool { phase != .idle || analysesInFlight > 0 }
 
+    /// Whether the clip goes with its sound. An app with “No screenshots” that runs at any moment of the clip takes all of it away.
+    private(set) var hasSound = true
+
     private let maxRecordingDuration: Duration
     private let startCapture: StartCapture
     private let finishCapture: FinishCapture
     private let cancelCapture: CancelCapture
     private let bindAnalysis: BindAnalysis
+    private let rules: ScreenshotRules?
+    private var rulesSubscriptions: [AnyCancellable] = []
+    /// The version of the rules at the press.
+    private var activeRulesVersion: UInt64 = 0
+    /// The clip that runs lost its sound. At most once for a clip, and not for one that starts without it.
+    private let onSoundLeftOut: @MainActor () -> Void
     private let onStatus: StatusHandler
     private let onResult: ResultHandler
     private let onError: ErrorHandler
@@ -99,7 +109,7 @@ final class AstraClipController {
     private var maxDurationTask: Task<Void, Never>?
     private var finishAndAnalyzeTask: Task<Void, Never>?
 
-    /// Every clip is sent with `analyze`.
+    /// Every clip is sent with `analyze`, whatever the switches say. For tests: the app gives its rules.
     convenience init(
         isEnabled: Bool = false,
         prompt: String = AstraClipController.defaultPrompt,
@@ -114,10 +124,11 @@ final class AstraClipController {
     ) {
         self.init(isEnabled: isEnabled, prompt: prompt, maxRecordingDuration: maxRecordingDuration,
                   startCapture: startCapture, finishCapture: finishCapture, cancelCapture: cancelCapture,
-                  bindAnalysis: { analyze }, onStatus: onStatus, onResult: onResult, onError: onError)
+                  rules: nil, bindAnalysis: { analyze }, onStatus: onStatus, onResult: onResult, onError: onError)
     }
 
-    /// Each clip is sent with the analysis `bindAnalysis` returns at its press.
+    /// Each clip is sent with the analysis `bindAnalysis` returns at its press, and only while the switches in `rules` stay as they
+    /// were at that press.
     init(
         isEnabled: Bool = false,
         prompt: String = AstraClipController.defaultPrompt,
@@ -125,7 +136,9 @@ final class AstraClipController {
         startCapture: @escaping StartCapture,
         finishCapture: @escaping FinishCapture,
         cancelCapture: @escaping CancelCapture,
+        rules: ScreenshotRules?,
         bindAnalysis: @escaping BindAnalysis,
+        onSoundLeftOut: @escaping @MainActor () -> Void = {},
         onStatus: @escaping StatusHandler = { _ in },
         onResult: @escaping ResultHandler = { _ in },
         onError: @escaping ErrorHandler = { _ in }
@@ -140,6 +153,12 @@ final class AstraClipController {
         self.onStatus = onStatus
         self.onResult = onResult
         self.onError = onError
+        self.rules = rules
+        self.onSoundLeftOut = onSoundLeftOut
+        if let rules {
+            rulesSubscriptions = [rules.changes.sink { [weak self] in self?.rulesChanged() },
+                                  rules.protectedAppRan.sink { [weak self] in self?.leaveSoundOut() }]
+        }
     }
 
     /// Call on key-down of the dedicated clip shortcut. Key auto-repeats while held are ignored.
@@ -164,6 +183,8 @@ final class AstraClipController {
         let sessionID = allocateSessionID()
         activePrompt = overridePrompt ?? prompt
         activeAnalyze = boundAnalyze
+        activeRulesVersion = rules?.version ?? 0
+        hasSound = rules?.allowsSound ?? true
         phase = .starting(sessionID: sessionID)
         setStatus(.starting)
 
@@ -226,6 +247,19 @@ final class AstraClipController {
 
     // MARK: - Private
 
+    /// A switch changed: the clip is discarded. An app only started or quit: it may cost the sound.
+    private func rulesChanged() {
+        guard let rules, phase != .idle else { return }
+        if rules.version != activeRulesVersion { cancel() } else if !rules.allowsSound { leaveSoundOut() }
+    }
+
+    /// For the rest of this clip, also when the app is gone again.
+    private func leaveSoundOut() {
+        guard phase != .idle, hasSound else { return }
+        hasSound = false
+        onSoundLeftOut()
+    }
+
     private func allocateSessionID() -> UInt64 {
         nextSessionID &+= 1
         if nextSessionID == 0 { nextSessionID = 1 }
@@ -274,13 +308,17 @@ final class AstraClipController {
         finishAndAnalyzeTask = Task { @MainActor [weak self] in
             guard let self, !Task.isCancelled, self.phase == .finishing(sessionID: sessionID) else { return }
             do {
-                let clip = try await self.finishCapture()
+                var clip = try await self.finishCapture()
                 guard !Task.isCancelled, self.phase == .finishing(sessionID: sessionID) else {
                     return
                 }
 
+                if let rules = self.rules, !rules.allowsSound { self.leaveSoundOut() }
+                if !self.hasSound { clip.audioWAV = Data() }
+                let prompt = self.hasSound ? promptToUse : AstraClipPolicy.withoutSound(promptToUse)
+
                 self.phase = .analyzing(sessionID: sessionID)
-                let result = try await self.runAnalysis(analyzeToUse, promptToUse, clip)
+                let result = try await self.runAnalysis(analyzeToUse, prompt, clip)
                 guard !Task.isCancelled, self.phase == .analyzing(sessionID: sessionID) else {
                     return
                 }

@@ -18,6 +18,15 @@ final class PerceptionCancelFlag: Sendable {
 struct PerceptionAXAppState: @unchecked Sendable {
     var pid: pid_t
     /// False when the app did not answer in time (hung or busy); nothing else is filled in then.
+    var taskOnly = false
+
+    func admits(_ element: AXUIElement) -> Bool {
+        guard taskOnly else { return true }
+        if ActuationAX.pid(of: element) == pid { return true }
+        if case .panel = TaskAX(pid).surface(of: element) { return true }
+        return false
+    }
+
     var responsive = true
     /// True ONLY when macOS explicitly returned `AXError.apiDisabled` (`-25211`) for this app
     /// (e.g. per-app Accessibility denial on macOS 27.3+). Never set on transient AX errors.
@@ -76,49 +85,57 @@ final class PerceptionAXWorker: @unchecked Sendable {
         queue.async { self.preparedPIDs.remove(pid) }
     }
 
-    func readApp(pid: pid_t, bundleID: String?, detectWindowAPIDisabled: Bool = PermissionOSVersion.current.hasPerAppAccessibilityScope) async -> PerceptionAXAppState {
-        await perform { worker in worker.readAppOnQueue(pid: pid, bundleID: bundleID, detectWindowAPIDisabled: detectWindowAPIDisabled) }
+    func readApp(pid: pid_t, bundleID: String?, detectWindowAPIDisabled: Bool, cancel: PerceptionCancelFlag, taskOnly: Bool = false) async -> PerceptionAXAppState? {
+        await perform(unlessCancelled: cancel) { worker in
+            worker.readAppOnQueue(pid: pid, bundleID: bundleID, detectWindowAPIDisabled: detectWindowAPIDisabled, cancel: cancel, taskOnly: taskOnly)
+        }
     }
 
     func traverse(_ state: PerceptionAXAppState, display: CGRect, screens: [CGRect],
                   deadline: UInt64, cancel: PerceptionCancelFlag) async -> PerceptionAXResult {
-        await perform { _ in
+        await perform(unlessCancelled: cancel) { _ in
             PerceptionAXTraversal(state: state, display: display, screens: screens,
                                   deadline: deadline, cancel: cancel).run()
-        }
+        } ?? PerceptionAXResult()
     }
 
-    private func perform<T: Sendable>(_ work: @escaping @Sendable (PerceptionAXWorker) -> T) async -> T {
+    private func perform<T: Sendable>(unlessCancelled cancel: PerceptionCancelFlag,
+                                      _ work: @escaping @Sendable (PerceptionAXWorker) -> T) async -> T? {
         await withCheckedContinuation { continuation in
-            queue.async { continuation.resume(returning: work(self)) }
+            queue.async { continuation.resume(returning: cancel.isCancelled ? nil : work(self)) }
         }
     }
 
     /// Returns true if an attribute was newly set successfully (the app is building its web tree now).
-    private func prepareOnQueue(pid: pid_t, bundleID: String?) -> Bool {
-        guard preparedPIDs.insert(pid).inserted else { return false }
+    private func prepareOnQueue(pid: pid_t, bundleID: String?, cancel: PerceptionCancelFlag? = nil) -> Bool {
+        guard !preparedPIDs.contains(pid) else { return false }
         let app = AXUIElementCreateApplication(pid)
         // Electron and Chromium expose web content only on request; harmless elsewhere.
+        guard cancel?.isCancelled != true else { return false }
         let manual = AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
         var enhanced: AXError?
         if let bundleID, Self.chromiumBundlePrefixes.contains(where: { bundleID.hasPrefix($0) }) {
+            guard cancel?.isCancelled != true else { return false }
             enhanced = AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
         }
         if manual == .cannotComplete, enhanced == nil || enhanced == .cannotComplete {
             // Still launching or busy: try again on the next observation.
-            preparedPIDs.remove(pid)
             return false
         }
+        preparedPIDs.insert(pid)
         return manual == .success || enhanced == .success
     }
 
-    private func readAppOnQueue(pid: pid_t, bundleID: String?, detectWindowAPIDisabled: Bool) -> PerceptionAXAppState {
-        if prepareOnQueue(pid: pid, bundleID: bundleID) {
+    private func readAppOnQueue(pid: pid_t, bundleID: String?, detectWindowAPIDisabled: Bool, cancel: PerceptionCancelFlag, taskOnly: Bool) -> PerceptionAXAppState {
+        if prepareOnQueue(pid: pid, bundleID: bundleID, cancel: cancel) {
             Thread.sleep(forTimeInterval: Self.enableSettleSeconds)
         }
         var state = PerceptionAXAppState(pid: pid)
+        state.taskOnly = taskOnly
+        guard !cancel.isCancelled else { return state }
         let app = AXUIElementCreateApplication(pid)
         let (values, error) = PerceptionAX.copyValues(app, PerceptionAX.appAttributeNames as CFArray)
+        guard !cancel.isCancelled else { return state }
         guard error == .success else {
             state.apiDisabled = error == .apiDisabled
             state.responsive = error != .cannotComplete
@@ -127,15 +144,19 @@ final class PerceptionAXWorker: @unchecked Sendable {
         func slot(_ slot: PerceptionAX.AppSlot) -> CFTypeRef? {
             slot.rawValue < values.count ? values[slot.rawValue] : nil
         }
-        let windows = PerceptionAX.elements(slot(.windows))
-        let menuBar = PerceptionAX.element(slot(.menuBar))
+        func admitted(_ slotName: PerceptionAX.AppSlot) -> AXUIElement? {
+            guard let element = PerceptionAX.element(slot(slotName)), !cancel.isCancelled, state.admits(element) else { return nil }
+            return element
+        }
+        let windows = PerceptionAX.elements(slot(.windows)).filter { !cancel.isCancelled && state.admits($0) }
+        let menuBar = admitted(.menuBar)
         state.menuBar = menuBar
-        state.focusedElement = PerceptionAX.element(slot(.focusedElement))
+        state.focusedElement = admitted(.focusedElement)
 
-        let focusedWindow = PerceptionAX.element(slot(.focusedWindow))
-            ?? PerceptionAX.element(slot(.mainWindow))
-            ?? firstVisibleWindow(windows)
-        if let focusedWindow {
+        let focusedWindow = admitted(.focusedWindow)
+            ?? admitted(.mainWindow)
+            ?? firstVisibleWindow(windows, cancel: cancel)
+        if let focusedWindow, !cancel.isCancelled {
             let (node, readError) = PerceptionAX.readNode(focusedWindow, attributes: PerceptionAX.nodeAttributeNames as CFArray)
             if Self.shouldAbortWindowReadOnAPIDisabled(readError, detectWindowAPIDisabled: detectWindowAPIDisabled) {
                 state.apiDisabled = true
@@ -175,8 +196,9 @@ final class PerceptionAXWorker: @unchecked Sendable {
 
     /// Fallback root when the app reports no focused or main window: its frontmost window
     /// that isn't minimized (a minimized window still reports its old frame).
-    private func firstVisibleWindow(_ windows: [AXUIElement]) -> AXUIElement? {
+    private func firstVisibleWindow(_ windows: [AXUIElement], cancel: PerceptionCancelFlag) -> AXUIElement? {
         for window in windows.prefix(3) {
+            guard !cancel.isCancelled else { return nil }
             var minimized: CFTypeRef?
             let error = AXUIElementCopyAttributeValue(window, "AXMinimized" as CFString, &minimized)
             if error == .cannotComplete { return nil }
@@ -359,7 +381,7 @@ private final class PerceptionAXTraversal {
         guard var current = state.focusedElement else { return nil }
         let attributes = PerceptionAX.ancestorAttributeNames as CFArray
         for _ in 0..<Self.maxLayerAncestorHops {
-            guard !budgetExhausted else { return nil }
+            guard !budgetExhausted, state.admits(current) else { return nil }
             let (values, error) = PerceptionAX.copyValues(current, attributes)
             visits += 1
             if error == .cannotComplete { timeouts += 1 }
@@ -419,6 +441,7 @@ private final class PerceptionAXTraversal {
                 break
             }
             guard let item = nextItem() else { break }
+            guard state.admits(item.element) else { continue }
             let node: PerceptionAXNode
             if let preread = item.preread {
                 node = preread
@@ -599,6 +622,7 @@ private final class PerceptionAXTraversal {
             visits += 1
             if !visible.isEmpty { children = visible }
         }
+        if state.taskOnly, role == "AXMenuBar", !children.isEmpty { children.removeFirst() } // Apple
         guard !children.isEmpty else { return }
         let owner: Int?
         let distance: Int
@@ -686,6 +710,7 @@ private final class PerceptionAXTraversal {
             var next: [AXUIElement] = []
             for child in level {
                 guard reads < 6, !budgetExhausted else { return "" }
+                guard state.admits(child) else { continue }
                 reads += 1
                 visits += 1
                 let (values, error) = PerceptionAX.copyValues(child, labelAttributes)

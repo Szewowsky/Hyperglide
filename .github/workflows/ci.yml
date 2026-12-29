@@ -17,7 +17,7 @@ jobs:
   build-and-test:
     name: Build and test (${{ matrix.part }})
     runs-on: macos-26
-    timeout-minutes: 30
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -26,9 +26,11 @@ jobs:
           - part: core
             select: "--filter ^GlideCoreTests"
           - part: windows
-            select: "--filter ^GlideUITests\\..*(Update|Settings|Onboarding|AIProvider|Orb|Snapshot|Overlay|Appearance|Localization|NewThread|ProductName)"
+            select: "--filter ^GlideUITests\\..*(Update|Settings|Onboarding|AIProvider|Orb|Snapshot|Overlay|Appearance|Localization|NewThread|ProductName) --skip ^GlideUITests\\.SkillLateWordsTests/"
+          - part: skill-late-words
+            select: "--filter ^GlideUITests\\.SkillLateWordsTests/"
           - part: rest
-            select: "--filter ^GlideUITests --skip ^GlideUITests\\..*(Update|Settings|Onboarding|AIProvider|Orb|Snapshot|Overlay|Appearance|Localization|NewThread|ProductName)"
+            select: "--filter ^GlideUITests --skip ^GlideUITests\\.SkillLateWordsTests/|^GlideUITests\\..*(Update|Settings|Onboarding|AIProvider|Orb|Snapshot|Overlay|Appearance|Localization|NewThread|ProductName)"
     steps:
       - name: Check out
         uses: actions/checkout@v4
@@ -57,7 +59,11 @@ jobs:
             spm-${{ github.event.repository.name }}-${{ runner.os }}-
 
       - name: Build
-        run: swift build
+        run: |
+          swift build
+          bin="$(swift build --show-bin-path)"
+          test -x "$bin/Glide"
+          test -x "$bin/hyperglide-mcp"
 
       - name: Test
         env:

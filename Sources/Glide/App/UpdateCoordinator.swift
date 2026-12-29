@@ -23,6 +23,8 @@ final class UpdateCoordinator {
     var hasConversation: () -> Bool = { false }
     /// Asks Screen Studio whether it records. A recording started or finished in its own window tells nobody.
     var refreshRecording: (() async -> Void)?
+    /// Looks again whether a skill's file sheet is still open. It closes in another app, which tells nobody.
+    var refreshSkillSheet: (() async -> Void)?
     /// True while controlled settings have pending changes awaiting disk confirmation.
     var hasPendingSettingsSave: @MainActor () -> Bool = { false }
     /// Cancels an active settings-save wait (e.g. when the user clicks "Later").
@@ -55,6 +57,7 @@ final class UpdateCoordinator {
     private var isAwaited = false
     /// The question to Screen Studio is still out.
     private var isAskingAboutRecording = false
+    private var isAskingAboutSheet = false
     private var isRestarting = false
     private var isWaitingForSettingsSave = false
     private var restartGeneration: UInt64 = 0
@@ -179,6 +182,7 @@ final class UpdateCoordinator {
         let hasConversation = hasConversation()
         if model.endsConversation != hasConversation { model.endsConversation = hasConversation }
         updateReason()
+        if model.waitingFor == .skillSheet { askAboutSheet() }
         guard let found else { return tolerated = nil }
         // Installing asks again by itself, and its answer belongs in the window.
         if case .installing = updater.state { return }
@@ -238,6 +242,17 @@ final class UpdateCoordinator {
         }
     }
 
+    /// Only while the window says that a restart waits for the sheet, so it goes on as soon as the user closes it.
+    private func askAboutSheet() {
+        guard let refreshSkillSheet, !isAskingAboutSheet else { return }
+        isAskingAboutSheet = true
+        Task {
+            await refreshSkillSheet()
+            isAskingAboutSheet = false
+            updateReason()
+        }
+    }
+
     // MARK: Clicks
 
     private func pressed(_ action: (UpdateCoordinator) -> Void) {
@@ -277,6 +292,7 @@ final class UpdateCoordinator {
             isRestarting = false
         }
         await refreshRecording?()
+        await refreshSkillSheet?()
         guard restartGeneration == generation, case .ready = updater.state else { return }
         if let existing = blocker(.restart) {
             model.waitingFor = existing
@@ -397,7 +413,7 @@ extension UpdateBlocker {
     var needsScreen: Bool {
         switch self {
         case .question, .task, .command, .voice, .recording, .presentation, .clip: true
-        case .setup, .settingsEdit, .draft, .openEditor, .voiceModelDownload, .savingSettings, .settingsSaveFailed: false
+        case .setup, .settingsEdit, .draft, .openEditor, .voiceModelDownload, .savingSettings, .settingsSaveFailed, .skillFile, .skillSheet: false
         }
     }
 }

@@ -13,11 +13,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let saveStatus = SettingsSaveStatus()
     private var saveMonitor: SettingsSaveMonitor?
     private lazy var quitCoordinator = QuitConfirmationCoordinator(
-        shouldAsk: { [weak self] in self?.saveStatus.blocksUserQuit ?? false }
+        shouldAsk: { [weak self] in self?.saveStatus.blocksUserQuit ?? false },
+        settleCopies: { [weak self] in QuitConfirmationCoordinator.settleCopies(of: self?.skills.review) }
     )
 
-    init(launchPersistence: SettingsPersistenceLaunch? = nil) {
+    /// Production keeps this nil until real window readers and confirmed forms exist.
+    private let injectedSkillReviewSetup: SkillReviewSetup?
+
+    init(launchPersistence: SettingsPersistenceLaunch? = nil, skillReviewSetup: SkillReviewSetup? = nil) {
         self.launchPersistence = launchPersistence ?? SettingsPersistenceLaunch.takePendingLive()
+        self.injectedSkillReviewSetup = skillReviewSetup
         super.init()
     }
 
@@ -76,6 +81,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Single source of truth for whether any Hyperglide microphone (bar or setup trial) is live.
     private let microphoneIndicator = ActiveMicrophoneIndicator()
     private lazy var notes = NoteShelf(settings: settings, screenCapture: perception.capture, permissions: permissions)
+    private lazy var skills: SkillLibrary = {
+        let keychain: any SkillIntegrityKeychain = apiKeys.usesKeychain
+            ? KeychainSkillIntegrityStore()
+            : DisabledSkillIntegrityKeychain()
+        let reviewSetup = injectedSkillReviewSetup.map { SkillCommandLauncher.wiringBarStartCard(into: $0, panel: panel) }
+        let library = SkillLibrary(store: SkillLibraryStore(keychain: keychain), studioMode: studio, reviewSetup: reviewSetup)
+        library.review?.onActing = { [weak self] in
+            self?.isSkillActing = $0
+            if $0 { self?.supersedeAstraClip() }
+            self?.watchForTakeover()
+        }
+        library.review?.onNewTask = { [weak self] in self?.startTaskAfterSkill($0, source: $1) }
+        return library
+    }()
+    private lazy var agents: MCPAgents? = {
+        guard apiKeys.usesKeychain else { return nil }
+        return .live(folder: launchPersistence?.folder, settings: settings, shelf: notes.archive, skills: skills.store, starter: agentStarts)
+    }()
+    private lazy var agentStarts = SkillAgentStarts(gate: SkillAgentStartGate(
+        panel: panel,
+        library: skills,
+        isBusyElsewhere: { [weak self] in
+            guard let self else { return true }
+            // A card with a code is a question too.
+            return self.isBusyBesidesSkills || self.agents?.connections.card != nil
+        },
+        isVoiceCaptureActive: { [weak self] in self?.isVoiceCaptureActive ?? true },
+        isShortcutSessionActive: { [weak self] in self?.ptt.isSessionActive ?? true },
+        isRecognizingWords: { [weak self] in self?.speech?.isWaitingForModel ?? false },
+        isStandbyListeningForCommand: { [weak self] in self?.microphoneCoordinator?.isStandbyListeningForCommand ?? false }
+    ), shelf: notes.archive)
+    private var isBusyBesidesSkills: Bool {
+        agent.phase.isBusy || localCommands.isBusy || panel.hasPendingConfirmation || isAstraClipCapturing
+    }
+    /// A skill acts in another window right now, which it doesn't while it waits for the user.
+    private var isSkillActing = false
+    private lazy var skillGate = SkillCommandGate(skill: { [weak self] in self?.skills.review?.model },
+                                                  expand: { [settings] in settings.commandRequest(for: $0) },
+                                                  sheets: { [weak self] in self?.skills.review?.sheets })
+    private lazy var skillLauncher = SkillCommandLauncher(
+        library: skills,
+        panel: panel,
+        gate: skillGate,
+        speechLocale: { [settings] in settings.speechLocale.identifier },
+        isBusyElsewhere: { [weak self] in self?.isBusyBesidesSkills ?? false },
+        stopAll: { [weak self] in self?.stopTask() }
+    )
     private let studio = GlideStudioMode.shared
     private let cue = ZergCue()
     /// Made on first use or once the launch is over: listing the audio devices alone takes about 100 ms.
@@ -94,6 +146,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         onRelaunchForScreenPermission: { [weak self] in
             self?.missingPermissionCoordinator?.relaunchAppPreservingBarDraft()
         },
+        onOpenSkills: { [weak self] in self?.skills.show() },
+        agents: agents,
         onLicenses: { [weak self] in self?.showLicenses() })
     /// nil in a copy that wasn't started from an app bundle, and in the debug modes: those never ask GitHub.
     private var updates: UpdateCoordinator?
@@ -167,8 +221,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             saveMonitor = monitor
             settings.privacyMarkerHandler = monitor
         }
-        UIQuitAction.handler = { [weak self] in self?.quitCoordinator.requestUserQuit() }
+        UIQuitAction.handler = { [weak self] in self?.requestUserQuit() }
         AppearanceStore.shared.follow(settings)
+        ScreenshotSwitches.shared.follow(settings)
         Self.loadAppNotes()
         // Before anything can edit an address.
         apiKeys.recordStartupAddresses(settings.legacyKeyAddresses)
@@ -266,15 +321,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             stopTask: { [weak self] in self?.stopTask() },
             submitCommand: { [weak self] text in
                 guard let self else { return }
-                self.submitToAgent(text, source: .voice, target: self.commandTargets.target())
+                self.submitToAgent(text, source: .voice, target: self.commandTargets.target(), begun: self.standbyCoordinator.deliveredSkill)
             }
         )
+        standbyCoordinator.skillForUtterance = { [weak self] in self?.skillGate.utterance ?? SkillUtterance(run: nil, begun: 0) }
         voiceStandbyBridge.wireReplySpeaker(speaker)
         MicrophoneCheck.shared.onClaimMicrophone = voiceStandbyBridge.makeMicrophoneCheckClaimer { [weak self] in
             self?.settings.voiceInputDeviceUID ?? ""
         }
         let speechEnv = voiceStandbyBridge.makeSpeechEnvironment()
         speech = SpeechListener(settings: settings, voiceModel: VoiceModelStore.shared, environment: speechEnv)
+        speech.skillForUtterance = { [weak self] in self?.skillGate.utterance ?? SkillUtterance(run: nil, begun: 0) }
         commandTargets = CommandTargetTracker(barHasKeyboard: { [weak self] in self?.panelIsKey ?? false })
         panel.onWillTakeKeyboard = { [weak self] in self?.commandTargets.barWillTakeKeyboard() }
         panel.onLostKeyboard = { [weak self] in self?.commandTargets.barLostKeyboard() }
@@ -350,6 +407,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         agent.effectiveEffort = { settings.effectiveAgentEffort }
+        perception.capture.rules?.connect(to: agent)
 
         // Wire plan-limit handover policy and callbacks.
         agent.handoverPolicy = { [weak self] limited in
@@ -429,6 +487,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             card: permissionCard,
             screenRelaunchState: screenRelaunchState,
             draftStore: pendingDraftStore,
+            mayRelaunch: { [weak self] in QuitConfirmationCoordinator.mayEndHandover(of: self?.skills.review) },
             onBeforeRelaunch: { [weak self] in self?.prepareForRelaunch() }
         )
         panel.onMissingPermission = { [weak self] requirement, instruction in
@@ -450,7 +509,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         uiFanout.onMissingPermission = { [weak self] requirement, instruction in
             self?.missingPermissionCoordinator.handle(requirement, instruction: instruction)
         }
-        uiFanout.guardRetry { [weak self] in self?.agent.mayRepeatWhatIsShown() ?? false }
+        uiFanout.guardRetry { [weak self] in
+            guard let self else { return false }
+            // A repeated task looks at the screen like any other. Once the sheet is gone the same button is asked again.
+            if self.skillLauncher.waitsForSheet(goOn: { [weak self] in self?.panel.model.onRetry() }) { return false }
+            return self.agent.mayRepeatWhatIsShown()
+        }
         lastSeenConnection = settings.agentSettings(keys: apiKeys).connection
         uiFanout.onConnectionChanged = { [weak self] in
             self?.overlay.clearAnnotations()
@@ -460,6 +524,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         wireLocalCommands()
         wireSpeechAndStop()
         wireSpeech()
+        skillLauncher.attachToPanel()
         setUpAstraClip()
         prepareVoiceModelIfVoiceIsUsed()
         wireActivityMonitor()
@@ -487,11 +552,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onSettings: { [weak self] in self?.settingsWindow.show() },
             onSetup: { [weak self] in self?.showOnboardingFromMenu() },
             onLicenses: openLicenses,
-            onQuit: { [weak self] in self?.quitCoordinator.requestUserQuit() },
+            onQuit: { [weak self] in self?.requestUserQuit() },
             studioMode: .shared,
             loginItem: loginItem,
             onLoginItemNeedsAttention: { [weak self] in self?.openLoginItemSettings() },
             onShowUpdate: { [weak self] in self?.updates?.showWindow() },
+            onShowPairing: { [weak self] in self?.agents?.card.takeKeyboard() },
+            onTurnOffAccess: { [weak self] in self?.agents?.connections.remote?.turnOff() },
             saveStatus: saveStatus,
             standby: standbyUIState
         )
@@ -501,6 +568,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return false }
             return (self.speechAndStopCoordinator?.hasOtherStoppableWork ?? false)
                 || self.panel.hasPendingStandbyConsent
+                || self.skillLauncher.hasStoppableWork
                 || self.panel.model.clipStatus != nil
                 || (self.onboarding?.isTrialVoiceActive ?? false)
                 || (self.microphoneCoordinator?.isStandbyListeningForCommand ?? false)
@@ -529,9 +597,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             openAppearance: { [weak self] in
                                 self?.settingsWindow.selectSection(.appearance)
                                 self?.settingsWindow.show()
+                            },
+                            openSkills: { [weak self] in
+                                self?.skills.show()
                             })
 
         startUpdates()
+        startAgents()
 
         // The orb works in every onboarding and permission state (Preview 9, section A).
         orb.start()
@@ -578,6 +650,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             )
         }
         permissionCard?.close()
+        agents?.stop()
         FieldPaste.restorePendingClipboards()
         cue.stop()
         trialGate.resetAll()
@@ -671,11 +744,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
               let installed = UpdateVersion(infoPlist: Bundle.main.infoDictionary ?? [:]) else { return }
         let model = UpdateModel(installed: installed)
         let window = UpdateWindowController(model: model)
-        window.taken = { [weak self] visible in
-            guard let self else { return [] }
-            return UpdatePlacement.taken(in: visible, bar: self.panel.barFrame, anchor: self.panel.model.anchor,
-                                         orb: self.orb.isOrbOnScreen ? self.orb.orbFrame : nil)
-        }
+        window.taken = { [weak self] in self?.taken(in: $0) ?? [] }
         let quiet = UpdateQuiet(
             settings: settings, panel: panel, studio: studio, voiceModel: .shared,
             agentIsBusy: { [weak self] in self?.agent.phase.isBusy ?? false },
@@ -691,12 +760,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             clip: { [weak self] in self?.astraClip },
             onboarding: { [weak self] in self?.onboarding },
             settingsWindow: { [weak self] in self?.settingsWindow },
-            settingsSaveFailed: { [weak self] in self?.saveStatus.blocksUpdate ?? false })
+            settingsSaveFailed: { [weak self] in self?.saveStatus.blocksUpdate ?? false },
+            skill: { [weak self] in self?.skills.review?.updateBlocker })
         let updates = UpdateCoordinator(updater: updater, settings: settings, window: window, model: model,
                                         blocker: quiet.blocker(for:))
         updates.onState = { [weak self] state in self?.statusItem.setUpdate(state) }
         updates.hasConversation = { [weak self] in self?.panel.model.messages.isEmpty == false }
         updates.refreshRecording = { [weak self] in await self?.refreshRecording() }
+        updates.refreshSkillSheet = { [weak self] in _ = await self?.skills.review?.sheets?.isGone() }
         updates.hasPendingSettingsSave = { [weak self] in self?.saveMonitor?.hasPendingChanges ?? false }
         updates.cancelSettingsSaveWait = { [weak self] in self?.saveMonitor?.cancelPendingWait() }
         updates.waitForSettingsSave = { [weak self] isCancelled in
@@ -704,6 +775,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         self.updates = updates
         updates.start()
+    }
+
+    /// Where the bar and the orb are, for small windows that open by themselves.
+    private func taken(in visible: CGRect) -> [CGRect] {
+        UpdatePlacement.taken(in: visible, bar: panel.barFrame, anchor: panel.model.anchor,
+                              orb: orb.isOrbOnScreen ? orb.orbFrame : nil)
+    }
+
+    private func startAgents() {
+        guard let agents else { return }
+        addRemoteAccess(to: agents.connections)
+        agents.card.taken = { [weak self] in self?.taken(in: $0) ?? [] }
+        agents.connections.$card.map { $0 != nil }.removeDuplicates()
+            .sink { [weak self] in self?.statusItem.setPairing($0) }
+            .store(in: &cancellables)
+        // One question at a time: a code comes up only after the one in the bar is answered.
+        panel.model.objectWillChange.receive(on: DispatchQueue.main)
+            .compactMap { [weak self] _ in self?.panel.hasPendingConfirmation }.removeDuplicates()
+            .sink { [weak agents] in agents?.connections.holdCards($0) }
+            .store(in: &cancellables)
+        agents.start()
+    }
+
+    private func addRemoteAccess(to connections: MCPConnections) {
+        let busy = TaskStartBusy(gate: agentStarts.gate, connections: connections,
+                                 isClipUnderWay: { [weak self] in (self?.astraClip?.status ?? .idle) != .idle },
+                                 isReadingAloud: { [weak self] in self?.speaker.isSpeaking ?? true },
+                                 isTryingMicrophone: { MicrophoneCheck.shared.phase != .idle })
+        connections.addRemoteAccess(settings: settings, host: RemoteAccess.Host(
+            modelObstacle: { [weak self] in
+                guard let self else { return .modelNotReady }
+                return TaskModel.obstacle(agent: self.agent, configured: self.settings.model, mayStart: self.modelMayStartNow)
+            },
+            mayControl: { [weak self] in self?.permissions.state(.accessibility) == .granted },
+            isBusy: { [weak self] in busy.isBusy || self?.executor.canBeginAgentTask != true },
+            show: { [weak self] in self?.settingsWindow.selectSection($0) },
+            watchInput: { [weak self] in
+                self?.activity.watchesRealInput = $0
+                return self?.activity.isWatchingRealInput ?? false
+            },
+            sinceInput: { [weak self] in self?.activity.secondsSinceInput ?? 0 },
+            presence: { LiveSystemPresence.readLive() },
+            observeAway: { AwayObserver(onReasonChange: $0, onAway: {}) },
+            keepScreenOn: { ScreenAwake.keep() },
+            now: { MCPClock.now() },
+            date: { Date() },
+            sleep: { try? await Task.sleep(for: $0) }))
+        guard let remote = connections.remote else { return }
+        let taskHost = RemoteTasks.Host(setPlace: { [weak self] place in
+            self?.perception.taskPlace = place
+            self?.executor.taskPlace = place
+        }, picture: { [weak self] in self?.perception.taskFrames.answer($0) ?? .none(.off) })
+        connections.addTasks(agent: agent, host: taskHost, listening: panel.model.$isListening.eraseToAnyPublisher()) { [weak self] status in
+            self?.panel.model.remoteTask?.state = status.state
+        }
+        uiFanout.remoteApp = { [weak self] in self?.agent.agentTask?.app.name }
+        activity.onRealInput = { [weak remote] in remote?.noteInput() }
+        orb.follow(remote)
+        panel.model.onTurnOffAccess = { [weak remote] in remote?.turnOff() }
+        remote.$status.sink { [weak self] in
+            self?.statusItem.setAccess($0)
+            self?.panel.model.remoteAccess = $0
+        }.store(in: &cancellables)
     }
 
     /// Hyperglide hears nothing of a recording started or finished in Screen Studio's own window. Only reads the state, and
@@ -758,9 +892,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Every stop (the bar's Stop, Esc twice anywhere, the menu's Stop Task) goes through here. The bar stays open. The
     /// agent's task and a local command are stopped together, with their questions (`SpeechAndStopCoordinator.stop`).
     private func stopTask() {
+        panel.cancelSkillLaunch()
         standbyCoordinator?.interruptActiveCommand()
         panel.cancelStandbyConsent()
         speechAndStopCoordinator.stop()
+        skills.review?.model?.stopRun()
     }
 
     /// Whether the command panel is the key window (not the card under the orb, which may be key too).
@@ -810,6 +946,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             screenRelaunchState: screenRelaunchState,
             onRelaunchApp: { [weak self] in
                 guard let self else { return }
+                // Before anything is stopped, so a no leaves everything as it was.
+                guard QuitConfirmationCoordinator.mayEndHandover(of: self.skills.review) else { throw PermissionRelaunchError.keptByUser }
                 self.prepareForRelaunch()
                 let draftStore = PendingBarDraftStore.defaultStore()
                 let saved = draftStore?.save(self.panel.model.input) ?? false
@@ -873,6 +1011,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func stopFromStatusMenu() {
         _ = onboarding?.cancelTrialVoiceIfActive()
         panel.stopFromOutside()
+    }
+
+    private func requestUserQuit() {
+        guard let sheets = skills.review?.sheets, sheets.mayBeOpen else { return quitCoordinator.requestUserQuit() }
+        // Looks again first, so a sheet the user has closed since isn't asked about.
+        Task {
+            _ = await sheets.isGone()
+            quitCoordinator.requestUserQuit()
+        }
     }
 
     /// Closes any active microphone (bar push-to-talk, conversation, or wizard trial) and speech output
@@ -1247,10 +1394,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         notes.onAttachToT3 = { [weak self] in
             guard let self else { return }
             let request = "Wklej screen z półki do nowego wątku w T3 Code"
+            self.agent.endAgentTask(.userActive)
             _ = self.localCommands.handle(request, agentBusy: self.agent.phase.isBusy, target: self.commandTargets.target())
         }
         panel.model.onOpenNotes = { [weak self] in
             guard let self else { return }
+            self.agent.endAgentTask(.userActive)
             _ = self.localCommands.handle("Pokaż półkę", agentBusy: self.agent.phase.isBusy,
                                           target: self.commandTargets.target())
         }
@@ -1353,12 +1502,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Sends an instruction to the agent. If Claude Code is still being located (just after launch) and is needed to
     /// start, the agent waits for that itself, so that a stop or another choice of AI meanwhile counts. `target` is where
-    /// the user worked when they gave it, for a local command.
-    private func submitToAgent(_ input: String, source: InputSource, target: CommandTargetReading?) {
+    /// the user worked when they gave it, for a local command. `begun`: for spoken words, the skill at work as they began.
+    private func submitToAgent(_ input: String, source: InputSource, target: CommandTargetReading?, begun: SkillUtterance?) {
         PerfTrace.shared.submitted(voice: source == .voice, characters: input.count)
         localCommands.supersedeInterpretation() // Also when this request is refused below.
-        // The open plan-limit card takes it, and words said on a card that is gone go nowhere.
+        if skillLauncher.dropsLateWords(input, begun: begun) {
+            PerfTrace.shared.finish(PerfTrace.shared.takeSubmitted(.local), .refused)
+            return
+        }
+        agent.endAgentTask(.userActive)
+        panel.model.dismissFinishedRemoteTask()
         if handoverVoice.takes(input, source: source, card: speech.deliveredCard) { return }
+        let answer = skillLauncher.interceptPriority(input, source: source)
+        panel.cancelSkillLaunch()
+        if answer == .sheetOpen, skillLauncher.waitsForSheet(keeping: input, goOn: { [weak self] in
+            self?.submitToAgent(input, source: source, target: target, begun: begun)
+        }) {
+            PerfTrace.shared.finish(PerfTrace.shared.takeSubmitted(.local), .refused)
+            return
+        }
+        if answer != .pass {
+            PerfTrace.shared.finish(PerfTrace.shared.takeSubmitted(.local), answer == .held ? .refused : .stopped)
+            return
+        }
+        if skillLauncher.interceptExplicitCommand(input, source: source, preserveDraft: panel.preserveDraftIfEmpty) {
+            PerfTrace.shared.finish(PerfTrace.shared.takeSubmitted(.local), .refused)
+            return
+        }
         let text: String
         switch settings.commandRequest(for: input) {
         case .text(let expanded):
@@ -1367,6 +1537,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             panel.clearVoiceTranscribing()
             panel.preserveDraftIfEmpty(input)
             panel.showLocalFeedback(refusal, error: true)
+            PerfTrace.shared.finish(PerfTrace.shared.takeSubmitted(.local), .refused)
+            return
+        }
+        // An alias may never silently launch a skill.
+        if skillLauncher.isSkillCommand(text) {
+            panel.clearVoiceTranscribing()
+            panel.preserveDraftIfEmpty(input)
+            panel.showLocalFeedback(CommandPanelController.describeSkillRefusal(skillLauncher.isEnabled ? .aliasNotAllowed : .unavailable), error: true)
             PerfTrace.shared.finish(PerfTrace.shared.takeSubmitted(.local), .refused)
             return
         }
@@ -1391,7 +1569,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         agent.submit(text, source: source)
     }
 
+    /// The command the user chose over a skill. It gets a new conversation and only its own words.
+    private func startTaskAfterSkill(_ words: String, source: InputSource) {
+        guard !agent.phase.isBusy, !localCommands.isBusy, !panel.hasPendingConfirmation else {
+            panel.preserveDraftIfEmpty(words)
+            panel.showLocalFeedback(LocalCommandRouter.Messages.busy, error: true)
+            return
+        }
+        newConversation()
+        submitToAgent(words, source: source, target: nil, begun: nil)
+    }
+
     // MARK: Agent state
+
+    private func watchForTakeover() {
+        activity.agentActive = agent.phase.isBusy || isSkillActing
+    }
 
     private func agentPhaseChanged(_ phase: AgentPhase) {
         // A task acts on the screen (it must not end up in a clip being recorded) and takes the bar: a clip
@@ -1401,7 +1594,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             localCommands?.supersedeInterpretation() // A task repeated from the bar never goes through `submitToAgent`.
         }
         perception.updateCapture(phase: phase, policy: settings.screenshotPolicy)
-        activity.agentActive = phase.isBusy
+        watchForTakeover()
         statusItem?.setBusy(phase.isBusy)
         overlay.setWorking(phase.isBusy && phase != .paused)
         switch phase {
@@ -1431,7 +1624,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func wireSpeech() {
         speech.onPartial = { [weak self] text in
-            self?.panel.setLiveTranscript(text.isEmpty ? nil : text)
+            guard let self else { return }
+            self.panel.setLiveTranscript(self.skillGate.transcript(text, begun: self.speech.utteranceSkill))
         }
         speech.onUtterance = { [weak self] text in
             guard let self else { return }
@@ -1439,7 +1633,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard !trimmed.isEmpty else { return }
             self.activeTranscribingHideIfEmpty = false
             self.panel.setLiveTranscript(nil)
-            self.submitToAgent(trimmed, source: .voice, target: self.speech.deliveredTarget)
+            self.submitToAgent(trimmed, source: .voice, target: self.speech.deliveredTarget, begun: self.speech.deliveredSkill)
         }
         speech.onCommitEmpty = { [weak self] in
             guard let self else { return }
@@ -1503,7 +1697,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             panel.setListening(false)
             panel.setLiveTranscript(nil)
             if case .transcribing(let preview) = result, !agent.phase.isBusy {
-                panel.beginVoiceTranscribing(preview: preview)
+                panel.beginVoiceTranscribing(preview: skillGate.transcript(preview, begun: speech.utteranceSkill) ?? "")
             }
         } else {
             // No listening while the card for Apple Speech (R6) waits: only its buttons answer it.
@@ -1638,6 +1832,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func hotKeyPressed() {
+        agent.endAgentTask(.userActive) // The microphone may open at once, before the bar listens.
         // A clip is taking the screen and sound: push-to-talk would record into it.
         guard !isAstraClipCapturing else { return }
         if panel.hasPendingConfirmation {
@@ -1849,7 +2044,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .transcribing(let preview):
             activeTranscribingHideIfEmpty = shouldHideIfEmpty
             if !agent.phase.isBusy {
-                panel.beginVoiceTranscribing(preview: preview)
+                panel.beginVoiceTranscribing(preview: skillGate.transcript(preview, begun: speech.utteranceSkill) ?? "")
             }
         }
     }
@@ -1868,8 +2063,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             isEnabled: settings.astraClipBlocker == nil,
             prompt: AstraClipPolicy.prompt,
             startCapture: { [weak self] in
-                guard let self else { throw CancellationError() }
-                let capture = AstraCapture()
+                guard let self, let rules = self.perception.capture.rules else { throw CancellationError() }
+                try await AstraClipPolicy.checkSkillBeforeCapture(sheets: self.skills.review?.sheets) { self.skillLauncher.hasStoppableWork }
+                let capture = AstraCapture(rules: rules)
                 self.astraCapture = capture
                 try await capture.start()
             },
@@ -1883,6 +2079,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.astraCapture?.cancel()
                 self?.astraCapture = nil
             },
+            rules: perception.capture.rules,
             // Bound at the press to the Codex account confirmed then (no account, nothing captured), and checked
             // again at the moment of sending: consent, model, Screenshots or Codex's Image input may have changed
             // while the key was held, and the change is only seen on the next main-queue turn.
@@ -1894,6 +2091,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     return try await CodexMedia.analyze(prompt: prompt, frames: frames, audioWAV: audioWAV,
                                                         effort: effort, account: account)
                 }),
+            onSoundLeftOut: { [weak self] in
+                // Only the title: the clip goes on and so does its clock.
+                guard let self, self.isAstraClipCapturing, let status = self.astraClip?.status else { return }
+                self.showAstraClipStatus(status)
+            },
             onStatus: { [weak self] status in self?.astraClipStatusChanged(status) },
             onResult: { [weak self] text in self?.astraClipDescribed(text) },
             onError: { [weak self] error in self?.astraClipFailed(error) })
@@ -1902,7 +2104,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func astraClipShortcutPressed() {
         guard let astraClip else { return }
         let refusal = AstraClipPolicy.refusal(settingsBlocker: settings.astraClipBlocker,
-                                              agentBusy: agent.phase.isBusy,
+                                              agentBusy: agent.phase.isBusy || skillLauncher.hasStoppableWork,
                                               voiceActive: isVoiceCaptureActive || ptt.isSessionActive)
         if let refusal {
             panel.show()
@@ -1939,9 +2141,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         voiceStandbyBridge?.handleAstraClipStatusChanged(status)
         if status == .recording { astraClipRecordingStartedAt = Date() }
         if status == .idle { astraClipRecordingStartedAt = nil }
-        let shortcut = settings.astraClipHotKey?.displayName ?? L10n.tr("astra.shortcut_fallback")
-        panel.setClipStatus(AstraClipPolicy.panelStatus(status, shortcut: shortcut,
-                                                        recordingStartedAt: astraClipRecordingStartedAt))
+        showAstraClipStatus(status)
         switch status {
         case .starting, .recording:
             if !panel.isVisible {
@@ -1955,6 +2155,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // hides it again if the clip opened it.
             DispatchQueue.main.async { [weak self] in self?.hidePanelOpenedForClip() }
         }
+    }
+
+    private func showAstraClipStatus(_ status: AstraClipController.Status) {
+        let shortcut = settings.astraClipHotKey?.displayName ?? L10n.tr("astra.shortcut_fallback")
+        panel.setClipStatus(AstraClipPolicy.panelStatus(status, shortcut: shortcut, hasSound: astraClip?.hasSound ?? true,
+                                                        recordingStartedAt: astraClipRecordingStartedAt))
     }
 
     private func hidePanelOpenedForClip() {
@@ -2057,7 +2263,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func wireActivityMonitor() {
         activity = UserActivityMonitor()
         activity.onUserTakeover = { [weak self] in
-            guard let self, self.settings.pauseOnUserInput else { return }
+            guard let self else { return }
+            // Whatever the setting says: two hands in one form could undo what the user does.
+            self.skillGate.userTookOver()
+            guard self.settings.pauseOnUserInput else { return }
             self.agent.userTookOver()
         }
         activity.onUserIdle = { [weak self] in
@@ -2107,7 +2316,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
             // A local command running without a task is stopped too.
-            guard self.agent.phase.isBusy || self.localCommands.isBusy else { return }
+            guard self.agent.phase.isBusy || self.localCommands.isBusy || self.skillLauncher.hasStoppableWork else { return }
             self.stopTask()
         }
         activity.start()
@@ -2608,7 +2817,7 @@ extension AppDelegate: PanelDelegate {
     func panelSubmitted(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        submitToAgent(trimmed, source: .typed, target: commandTargets.target())
+        submitToAgent(trimmed, source: .typed, target: commandTargets.target(), begun: nil)
     }
 
     func panelRequestedStop() {
@@ -2686,6 +2895,7 @@ final class AgentUIFanout: AgentUI {
     private let speaker: ReplySpeaker
     private let isVoiceCaptureActive: @MainActor () -> Bool
     var onTaskStarted: (() -> Void)?
+    var remoteApp: () -> String? = { nil }
     var onNeedsAISetup: ((String) -> Void)?
     var onMissingPermission: ((PermissionRequirement, String?) -> Void)?
     /// What the agent drew or is saying belongs to a conversation that ended with its connection.
@@ -2706,7 +2916,7 @@ final class AgentUIFanout: AgentUI {
     func agentSaid(_ text: String) {
         panel.agentSaid(text)
         // Don't talk over the microphone: the recognizer would transcribe our own voice.
-        if !isVoiceCaptureActive() { speaker.speak(text) }
+        if panel.model.remoteTask == nil, !isVoiceCaptureActive() { speaker.speak(text) }
     }
 
     func agentError(_ text: String) { panel.agentError(text) }
@@ -2724,7 +2934,13 @@ final class AgentUIFanout: AgentUI {
     func agentTaskStarted(_ instruction: String) {
         speaker.stop()
         onTaskStarted?()
-        panel.agentTaskStarted(instruction)
+        panel.model.dismissFinishedRemoteTask()
+        if let app = remoteApp() {
+            panel.model.remoteTask = .init(app: app, state: .running)
+            panel.agentTaskStarted(L10n.format("task.bar.instruction", instruction))
+        } else {
+            panel.agentTaskStarted(instruction)
+        }
     }
 
     func agentNeedsAISetup(for instruction: String) {
@@ -2824,6 +3040,7 @@ final class SpeechAndStopCoordinator {
         let agentBusy = agentIsBusy()
         let handoverOpen = panel.hasPendingHandover
         panel.cancelAppleSpeechConsent() // Unanswered: nothing saved, it asks again at the next attempt (R6).
+        panel.cancelSkillStartConsent()
         localCommands.cancel()
         // No task ran (only a local command, a card, or nothing): there is none to mark as stopped.
         guard agentBusy || handoverOpen else { return }
@@ -2834,9 +3051,9 @@ final class SpeechAndStopCoordinator {
     }
 
     /// What Stop Task in the menu can end besides the agent's task: a local command (or its question), the card for
-    /// Apple Speech, or a handover card waiting in the bar.
+    /// Apple Speech, a skill start consent card, or a handover card waiting in the bar.
     var hasOtherStoppableWork: Bool {
-        localCommands.isBusy || panel.hasPendingAppleSpeechConsent || panel.hasPendingHandover
+        localCommands.isBusy || panel.hasPendingAppleSpeechConsent || panel.hasPendingSkillStartConsent || panel.hasPendingHandover
     }
 
     // MARK: Apple Speech as the voice's recipient (R6)

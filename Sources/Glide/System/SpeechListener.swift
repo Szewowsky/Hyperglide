@@ -109,6 +109,12 @@ final class SpeechListener: SpeechListening {
     var cardForUtterance: (() -> HandoverVoiceGate.Stamp)?
     /// The card of the utterance being handed to `onUtterance`; nil outside that call.
     private(set) var deliveredCard: HandoverVoiceGate.Stamp?
+    /// Which run of a skill is at work now: asked as an utterance begins, and after every buffer until somebody may be speaking.
+    var skillForUtterance: (() -> SkillUtterance)?
+    /// The current utterance's, and once listening has ended the last one's: what may be shown of its words depends on it.
+    private(set) var utteranceSkill: SkillUtterance?
+    /// The one of the utterance being handed to `onUtterance`; nil outside that call.
+    private(set) var deliveredSkill: SkillUtterance?
 
     private(set) var isListening = false
     private var listeningMode: SpeechListeningMode = .continuous
@@ -152,6 +158,8 @@ final class SpeechListener: SpeechListening {
     private var audioSink: SpeechAudioSink?
     /// Speech was heard through an earlier sink of this session (the engine restarted since).
     private var heardSpeech = false
+    /// The same for sounds that may have been soft words.
+    private var heardSounds = false
     /// Records audio for the on-device model; nil when Apple's text is used anyway.
     private var recorder: UtteranceRecorder?
     /// The one `recorder` ever made: its 2 MB buffer is erased and used again.
@@ -188,12 +196,21 @@ final class SpeechListener: SpeechListening {
     /// The current utterance's card (`cardForUtterance`), and the one from the moment the held microphone opened.
     private var utteranceCard: HandoverVoiceGate.Stamp?
     private var heldCard: HandoverVoiceGate.Stamp?
+    private var heldSkill: SkillUtterance?
+    /// Another run is at work, or none, since the utterance's: which one, and how much audio there was when that was noticed.
+    private var skillChange: (to: SkillUtterance?, at: TimeInterval)?
+    /// When Apple's newest words came: what sounded later isn't in them.
+    private var lastWords = SpeechAudioSink.Sounds.Known()
+    /// On `audioSink`'s audio time: when the utterance's first words came, and where its recording begins.
+    private var firstWordsAt: TimeInterval?
+    private var utteranceStart: TimeInterval = 0
     /// What an utterance keeps from when it was said until it is delivered.
     private struct Origin {
         var target: CommandTargetReading?
         var card: HandoverVoiceGate.Stamp?
+        var skill: SkillUtterance?
     }
-    private var utteranceOrigin: Origin { Origin(target: utteranceTarget, card: utteranceCard) }
+    private var utteranceOrigin: Origin { Origin(target: utteranceTarget, card: utteranceCard, skill: utteranceSkill) }
 
     /// The newest committed utterance still waiting for the on-device model; later ones wait for it.
     private var deliveryTail: Task<Void, Never>?
@@ -205,6 +222,9 @@ final class SpeechListener: SpeechListening {
         /// `SpeechAudioSink.Activity.voicedWindows` when its audio was taken: more since means it is incomplete.
         let voicedWindows: Int
         let audioSeconds: Double
+        /// Where its audio ends. The next utterance begins there, not where this one is sent, and in this run.
+        let end: TimeInterval
+        let skill: SkillUtterance?
         var outcome: ModelTranscriptOutcome?
     }
     private var early: EarlyTranscript?
@@ -309,8 +329,9 @@ final class SpeechListener: SpeechListening {
     private func openHeldMicrophone() -> HeldMicrophone {
         sharedRecorder.erase()
         heldCard = cardForUtterance?()
+        heldSkill = skillForUtterance?()
         let sink = SpeechAudioSink(recorder: sharedRecorder, maxInitialNoiseFloor: Self.heldNoiseFloor, perf: perf,
-                                   now: environment.now, levelHandler: Self.levelHandler(for: self))
+                                   now: environment.now, pause: .infinity, activityHandler: Self.activityHandler(for: self), levelHandler: Self.levelHandler(for: self))
         if let existing = environment.takeRunningMicrophone?(settings.voiceInputDeviceUID, sink) {
             return HeldMicrophone(handedOff: existing, uid: settings.voiceInputDeviceUID, sink: sink)
         }
@@ -402,6 +423,8 @@ final class SpeechListener: SpeechListening {
         if localOnly {
             guard try await takeHeldMicrophone(token) else { return }
             utteranceCard = heldCard
+            utteranceSkill = heldSkill
+            skillChange = nil
             voicedBeforeUtterance = 0
             recognizer = nil
             recorder = sharedRecorder // Recording since the key went down.
@@ -417,6 +440,7 @@ final class SpeechListener: SpeechListening {
             recorder?.erase()
             self.modelLanguage = modelLanguage
             utteranceCard = cardForUtterance?()
+            utteranceSkill = skillForUtterance?()
             do {
                 try startAudioEngine()
             } catch {
@@ -480,6 +504,7 @@ final class SpeechListener: SpeechListening {
         recognizer?.end()
         recognizer = nil
         heardSpeech = false
+        heardSounds = false
         // Parts nobody will send: `stopAndCommit` took its own before this.
         for part in heldParts { part.cancel() }
         heldParts = []
@@ -583,8 +608,13 @@ final class SpeechListener: SpeechListening {
         defer { perf.end(start) }
         early = nil
         voicedBeforeUtterance = 0
+        skillChange = nil
+        lastWords = .init()
+        firstWordsAt = uncommittedText.isEmpty ? nil : 0
+        utteranceStart = 0
         let sink = SpeechAudioSink(recorder: recorder, perf: perf, now: environment.now,
-                                   activityHandler: listeningMode == .continuous ? Self.activityHandler(for: self) : nil,
+                                   pause: listeningMode == .pushToTalk ? .infinity : UtteranceAudioWindow.preRollSeconds,
+                                   activityHandler: Self.activityHandler(for: self),
                                    levelHandler: Self.levelHandler(for: self))
         microphone = try environment.openMicrophone(settings.voiceInputDeviceUID, sink, { true })
         audioSink = sink
@@ -693,7 +723,9 @@ final class SpeechListener: SpeechListening {
             return
         }
 
-        heardSpeech = heardSpeech || audioSink?.hasMeaningfulSpeech ?? false
+        // Only of this utterance: what was sent already keeps nobody waiting for a pause.
+        heardSpeech = heardSpeech || (audioSink?.activity.voicedSeconds ?? 0) - voicedBeforeUtterance >= UtteranceEnd.shortestSpeech
+        heardSounds = heardSounds || audioSink?.activity.sounds.mayBeSpeech ?? false
         do {
             try startAudioEngine()
             observeConfigurationChanges()
@@ -727,6 +759,10 @@ final class SpeechListener: SpeechListening {
         let normalized = full.lowercased().filter { $0.isLetter || $0.isNumber }
         guard normalized != lastNormalizedText else { return }
         lastNormalizedText = normalized
+        if let activity = audioSink?.activity {
+            lastWords = .init(at: activity.totalSeconds, sounds: activity.sounds.total)
+            if firstWordsAt == nil, !normalized.isEmpty { firstWordsAt = activity.totalSeconds }
+        }
         guard listeningMode == .continuous else { return }
         if normalized.isEmpty {
             commitTimer?.cancel()
@@ -783,7 +819,8 @@ final class SpeechListener: SpeechListening {
         let voiced = audioSink?.activity.voicedSeconds ?? 0
         let audio = recorder?.takeUtterance()
         let origin = utteranceOrigin
-        startNextUtterance(voicedBefore: voiced)
+        let next = skillAfterWords(known: lastWords)
+        startNextUtterance(voicedBefore: voiced, from: next.at, skill: next.skill)
         deliver(appleText: text, audio: audio, language: modelLanguage, origin: origin, trace: trace)
     }
 
@@ -802,10 +839,69 @@ final class SpeechListener: SpeechListening {
         utteranceCard = cardForUtterance?()
     }
 
-    private func startNextUtterance(voicedBefore voiced: TimeInterval) {
+    /// An utterance nobody has begun passes from one run to the next, but nothing recorded until then goes along: words too soft
+    /// for a voice may be in the recording, and Apple may bring them later. So both begin anew here. If somebody may be speaking,
+    /// however softly, the utterance stays with the run it began in: in a hold for good, in a conversation until a pause.
+    private func noteSkillUntilVoice() {
+        guard isListening, let audioSink else { return }
+        let skill = skillForUtterance?()
+        guard skill != utteranceSkill else {
+            skillChange = nil
+            return
+        }
+        if skillChange?.to != skill { skillChange = nil }
+        let change = skillChange ?? (skill, audioSink.capturedSeconds)
+        skillChange = change
+        let activity = audioSink.activity
+        // The pause after which a conversation goes on, measured on the new microphone.
+        if listeningMode == .continuous, min(activity.totalSeconds, activity.sounds.stillness) >= UtteranceAudioWindow.preRollSeconds { heardSounds = false }
+        guard uncommittedText.isEmpty, heldParts.isEmpty, !heardSpeech, !heardSounds,
+              activity.voicedSeconds - voicedBeforeUtterance < UtteranceEnd.shortestSpeech,
+              // All that was recorded before the change has been measured.
+              activity.totalSeconds >= change.at else { return }
+        // In a room that is never still a pause is one of the voice. Nothing has to begin anew then: all there is came after the change.
+        if listeningMode == .continuous, utteranceStart >= change.at, activity.sounds.start >= change.at, activity.silence >= UtteranceAudioWindow.preRollSeconds {
+            utteranceSkill = skill
+            skillChange = nil
+            return
+        }
+        guard activity.sounds.stillness > 0, !activity.sounds.mayBeSpeech else { return }
+        recorder?.restart()
+        recognizer?.startNextUtterance()
+        voicedBeforeUtterance = activity.voicedSeconds
+        utteranceStart = activity.totalSeconds
+        audioSink.forgetSounds()
+        utteranceSkill = skill
+        skillChange = nil
+    }
+
+    /// The words so far were read: the run the next utterance begins in, and where. What sounded after them may be the beginning
+    /// of the next sentence, which is lost to it. So the utterance stays with the run it is in until `noteSkillUntilVoice` finds
+    /// a pause, unless the words just read were begun after that run: in a room that is never still each utterance would be
+    /// refused for the one before it. What sounded before such words, also softer than a voice, was theirs or the room's.
+    private func skillAfterWords(known: SpeechAudioSink.Sounds.Known? = nil) -> (skill: SkillUtterance?, at: TimeInterval) {
+        guard let audioSink else { return (utteranceSkill, 0) }
+        let activity = audioSink.forgetWords(known: known), now = activity.totalSeconds
+        let skill = skillForUtterance?()
+        guard let skillChange, skillChange.to == skill, now >= skillChange.at else { return (utteranceSkill, now) }
+        // Words trail the voice: these may still have begun before the change. Without any yet the sounds alone don't tell, because
+        // they are counted from the last voice and not from the beginning of the sentence. The time grows, so this holds nobody for good.
+        let areLater = (firstWordsAt ?? now) >= skillChange.at + UtteranceAudioWindow.preRollSeconds
+            && (firstWordsAt != nil || activity.sounds.start >= skillChange.at)
+        let isFree = !heardBeforeThisMicrophone && (activity.sounds.seconds == 0 || areLater)
+        return (isFree ? skill : utteranceSkill, now)
+    }
+
+    /// The utterance began on another microphone, whose meter heard what may have been soft words.
+    private var heardBeforeThisMicrophone: Bool { heardSounds && utteranceStart == 0 }
+
+    private func startNextUtterance(voicedBefore voiced: TimeInterval, from start: TimeInterval, skill: SkillUtterance?) {
         resetTranscript()
         utteranceCard = cardForUtterance?()
+        utteranceSkill = skill
         heardSpeech = false
+        heardSounds = heardBeforeThisMicrophone
+        utteranceStart = start
         voicedBeforeUtterance = voiced
         audioSink?.forgetLoudest()
         recognizer?.startNextUtterance()
@@ -843,15 +939,17 @@ final class SpeechListener: SpeechListening {
         perf.transcript(from: voiceModel.selection.rawValue, in: trace)
         recorder.endUtteranceAtPeek()
         let origin = utteranceOrigin
-        startNextUtterance(voicedBefore: activity.voicedSeconds)
+        startNextUtterance(voicedBefore: activity.voicedSeconds, from: early.end, skill: early.skill)
         deliver(appleText: text, audio: nil, language: nil, origin: origin, trace: trace) // Nothing left to ask the model.
     }
 
     private func decodeEarly(from recorder: UtteranceRecorder, voicedWindows: Int) {
         guard let language = modelLanguage else { return }
+        let next = skillAfterWords()
         let audio = recorder.peekUtterance()
         early = EarlyTranscript(voicedWindows: voicedWindows,
                                 audioSeconds: Double(audio?.count ?? 0) / Double(UtteranceRecorder.sampleRate),
+                                end: next.at, skill: next.skill,
                                 outcome: audio == nil ? .audioUnavailable : nil)
         guard let audio else { return }
         isDecodingEarly = true
@@ -1029,9 +1127,11 @@ final class SpeechListener: SpeechListening {
         perf.mark(.transcriptReady, in: trace)
         deliveredTarget = origin.target
         deliveredCard = origin.card
+        deliveredSkill = origin.skill
         perf.deliver(trace) { onUtterance?(trimmed) }
         deliveredTarget = nil
         deliveredCard = nil
+        deliveredSkill = nil
         // The panel clears the live words when an utterance arrives: show what's been said since.
         onPartial?(isListening ? lastDeliveredPartial : "")
     }
@@ -1042,6 +1142,7 @@ final class SpeechListener: SpeechListening {
         uncommittedText = ""
         lastDeliveredPartial = ""
         lastNormalizedText = ""
+        firstWordsAt = nil
         utteranceTarget = nil
         hasUtteranceTarget = false
         early = nil
@@ -1077,7 +1178,10 @@ final class SpeechListener: SpeechListening {
     nonisolated private static func activityHandler(for listener: SpeechListener) -> @Sendable () -> Void {
         { [weak listener] in
             // SpeechAudioSink always calls this on the main queue.
-            MainActor.assumeIsolated { listener?.commitIfQuiet() }
+            MainActor.assumeIsolated {
+                listener?.noteSkillUntilVoice()
+                listener?.commitIfQuiet()
+            }
         }
     }
 

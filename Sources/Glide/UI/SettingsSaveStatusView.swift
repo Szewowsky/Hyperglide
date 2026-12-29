@@ -52,6 +52,8 @@ enum UIQuitAction {
 struct QuitConfirmationCoordinator {
     let shouldAsk: @MainActor () -> Bool
     let confirm: @MainActor () -> Bool
+    /// A form may still read the copy of a picture, and quitting removes it. False when the user stays.
+    let settleCopies: @MainActor () -> Bool
     let terminate: @MainActor () -> Void
 
     init(
@@ -60,34 +62,58 @@ struct QuitConfirmationCoordinator {
             NSApp.activate()
             return QuitConfirmationCoordinator.makeAlert().runModal() == .alertSecondButtonReturn
         },
+        settleCopies: @escaping @MainActor () -> Bool = { true },
         terminate: @escaping @MainActor () -> Void = { NSApp.terminate(nil) }
     ) {
         self.shouldAsk = shouldAsk
         self.confirm = confirm
+        self.settleCopies = settleCopies
         self.terminate = terminate
     }
 
     func requestUserQuit() {
-        guard shouldAsk() else {
-            terminate()
-            return
-        }
-        if confirm() {
-            terminate()
-        }
+        if shouldAsk(), !confirm() { return }
+        // Last, because a yes removes the copies.
+        if settleCopies() { terminate() }
+    }
+
+    enum Leaving: String { case quit, relaunch }
+
+    /// Quitting: a yes closes the private window, and with it the copies go.
+    static func settleCopies(of review: SkillReviewWindow?, confirm: (@MainActor () -> Bool)? = nil) -> Bool {
+        guard let review, review.hasOpenHandover else { return true }
+        guard mayEndHandover(of: review, by: .quit, confirm: confirm) else { return false }
+        review.closeNow()
+        return true
+    }
+
+    /// Asks when a form may still need a copy, or a file sheet that a skill opened may still wait. Changes nothing by itself: a
+    /// restart can still fail after a yes, and what it does end is removed at the next start.
+    static func mayEndHandover(of review: SkillReviewWindow?, by leaving: Leaving = .relaunch, confirm: (@MainActor () -> Bool)? = nil) -> Bool {
+        guard let review, review.hasOpenHandover else { return true }
+        if let confirm { return confirm() }
+        NSApp.activate()
+        return makeHandoverAlert(leaving, hasCopies: review.keepsCopies).runModal() == .alertSecondButtonReturn
+    }
+
+    static func makeHandoverAlert(_ leaving: Leaving, hasCopies: Bool) -> NSAlert {
+        makeAlert(title: "skills.file.\(leaving.rawValue).\(hasCopies ? "title" : "sheet_title")",
+                  detail: hasCopies ? "skills.file.close.message" : "skills.file.quit.sheet_message",
+                  confirm: leaving == .quit ? "settings_save.quit_confirm.quit" : "onboarding.screen.relaunch")
     }
 
     /// External termination requests (logout, shutdown, another app, TCC relaunch, updater) never prompt.
     static let externalTerminationReply: NSApplication.TerminateReply = .terminateNow
 
     /// Warning alert matching the app's dark appearance. Esc cancels; Return does not quit accidentally.
-    static func makeAlert() -> NSAlert {
+    static func makeAlert(title: String = "settings_save.quit_confirm.title", detail: String = "settings_save.quit_confirm.detail",
+                          confirm: String = "settings_save.quit_confirm.quit") -> NSAlert {
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = L10n.tr("settings_save.quit_confirm.title")
-        alert.informativeText = L10n.tr("settings_save.quit_confirm.detail")
+        alert.messageText = L10n.tr(title)
+        alert.informativeText = L10n.tr(detail)
         alert.addButton(withTitle: L10n.tr("settings_save.quit_confirm.cancel")).keyEquivalent = "\u{1b}"
-        let quit = alert.addButton(withTitle: L10n.tr("settings_save.quit_confirm.quit"))
+        let quit = alert.addButton(withTitle: L10n.tr(confirm))
         quit.hasDestructiveAction = true
         quit.keyEquivalent = ""
         alert.window.appearance = NSAppearance(named: .darkAqua)

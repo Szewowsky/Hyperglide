@@ -502,6 +502,115 @@ final class OpenCodeSessionTests: XCTestCase {
         assertNothingQuoted()
     }
 
+    // MARK: Tasks from an agent, and pictures
+
+    /// The parts of every message of the last session, in order: a text, or "[picture]".
+    private func parts() throws -> [[String]] {
+        guard let sent = try allSent().last else { return [] }
+        let messages = try JSONSerialization.jsonObject(with: Data(sent.conversation.utf8)) as? [[[String: Any]]] ?? []
+        return messages.map { $0.map { $0["type"] as? String == "file" ? "[picture]" : $0["text"] as? String ?? "?" } }
+    }
+
+    private func use(sendsImages: Bool, answers: [String]) throws {
+        session.shutdown()
+        try JSONEncoder().encode(answers).write(to: support.appendingPathComponent("answers.json"))
+        var config = Self.config
+        config.sendsImages = sendsImages
+        let (cli, fixed) = (Self.fakeCLI, config)
+        session = OpenCodeSession(configProvider: { fixed }, locate: { cli }, supportDirectory: support, signInFile: signInFile)
+    }
+
+    private func controller(_ policy: ScreenshotPolicy) -> (AgentController, MockExecutor) {
+        let executor = MockExecutor()
+        let settings = AgentSettings(screenshotPolicy: policy, settleDelayMs: 0, sparseElementThreshold: 1, instantCommands: false)
+        return (AgentController(session: session, perception: MockPerception(), executor: executor, ui: MockUI(), settings: { settings }), executor)
+    }
+
+    private let notes = TaskApp(bundleID: "com.apple.Notes", name: "Notatki")
+
+    func testTheBlockOfAnAgentsTaskComesBeforeThePicture() async throws {
+        try use(sendsImages: true, answers: ["look screenshot\n", "done\n"])
+        let (agent, _) = controller(.always)
+        XCTAssertTrue(agent.startAgentTask("zadanie", app: notes))
+        await waitUntil(timeout: 15) { !agent.phase.isBusy }
+        XCTAssertEqual(agent.agentTask?.status.state, .done)
+        let parts = try parts()
+        XCTAssertEqual(parts.count, 2)
+        XCTAssertEqual(parts.first?.count, 2)
+        XCTAssertTrue(parts.first?.first?.hasPrefix("<task_rules app=\"Notatki\" images=\"yes\"/>\n\n<screen") == true, "\(parts)")
+        XCTAssertEqual(parts.first?.last, "[picture]")
+        XCTAssertEqual(parts.last?.first, "[picture]", "the messages after it are as they were")
+    }
+
+    func testAnAgentsTaskOnAModelWithoutPicturesEndsAtTheSecondRequest() async throws {
+        for policy in [ScreenshotPolicy.auto, .always] {
+            try use(sendsImages: false, answers: ["say \"Patrzę.\"\nlook screenshot\n", "look\n", "look screenshot\n", "type \"za późno\"\ndone\n"])
+            let before = try allSent().count
+            let (agent, executor) = controller(policy)
+            XCTAssertTrue(agent.startAgentTask("zadanie", app: notes))
+            await waitUntil(timeout: 15) { !agent.phase.isBusy }
+            await settle()
+            XCTAssertEqual(agent.agentTask?.status.reason, .screenUnreadable, "\(policy)")
+            XCTAssertEqual(agent.agentTask?.answer, "Patrzę.")
+            XCTAssertFalse(executor.performed.contains(.type("za późno")))
+            XCTAssertEqual(try allSent().count - before, 3, "\(policy)")
+            let parts = try parts()
+            XCTAssertFalse(parts.joined().contains("[picture]"))
+            XCTAssertTrue(parts.first?.first?.hasPrefix("<task_rules app=\"Notatki\" images=\"no\"/>\n\n<screen") == true, "\(policy): \(parts)")
+            XCTAssertTrue(parts.dropFirst().first?.joined().contains("screenshot") == true, "the first request gets an answer")
+        }
+    }
+
+    func testTheUsersOwnTasksSendTheSameParts() async throws {
+        for policy in [ScreenshotPolicy.auto, .always] {
+            for sendsImages in [true, false] { try await assertOwnTask(policy, sendsImages: sendsImages) }
+        }
+    }
+
+    /// The same session, one conversation after the other.
+    func testWhatAnAgentsTaskNeedsEndsWithIt() async throws {
+        try use(sendsImages: false, answers: [])
+        var unread = 0
+        session.eventHandler = { [unowned self] in
+            if case let .result(result) = $0 { results.append(result) }
+            if $0 == .pictureNotRead { unread += 1 }
+        }
+        let note = HTTPModelHistory.imageUnsupportedNote
+        _ = try await turn(TurnMessage.agentTask("a", app: "N", images: true, observation: "<screen/>"), image: image)
+        _ = try await turn("dalej", image: image)
+        _ = try await turn("bez zrzutu")
+        XCTAssertEqual(try parts(), [["<task_rules app=\"N\" images=\"no\"/>\n\n<screen/>\n\n<user>a</user>", note], ["dalej", note], ["bez zrzutu"]])
+        XCTAssertEqual(unread, 2)
+        for restarts in [false, true] { // The user's own words also end it without a new conversation.
+            if restarts { try session.restart(config: nil) }
+            _ = try await turn(restarts ? "następca" : TurnMessage.task("moje", observation: "<screen/>"), image: image)
+            _ = try await turn("dalej", image: image)
+            XCTAssertEqual(try parts().suffix(2).map(\.count), [1, 1], "\(restarts)")
+            XCTAssertEqual(unread, 2, "\(restarts)")
+            if !restarts { _ = try await turn(TurnMessage.agentTask("b", app: "N", images: true, observation: "<screen/>")) }
+        }
+    }
+
+    private func assertOwnTask(_ policy: ScreenshotPolicy, sendsImages: Bool) async throws {
+        try use(sendsImages: sendsImages, answers: Array(repeating: "look screenshot\n", count: 3) + ["done\n"])
+        var events: [ClaudeEvent] = []
+        let (agent, _) = controller(policy)
+        let handler = session.eventHandler
+        session.eventHandler = { events.append($0); handler?($0) }
+        agent.submit("moje zadanie", source: .typed)
+        await waitUntil(timeout: 15) { !agent.phase.isBusy }
+        XCTAssertFalse(events.contains(.pictureNotRead))
+        let parts = try parts()
+        XCTAssertEqual(parts.count, 4, "\(policy) \(sendsImages)")
+        for (index, message) in parts.enumerated() {
+            let hasPicture = sendsImages && (policy == .always || index > 0)
+            XCTAssertEqual(message.count, hasPicture ? 2 : 1, "\(policy) \(sendsImages) \(index)")
+            if hasPicture { XCTAssertEqual(message.first, "[picture]") }
+            XCTAssertTrue(message.last?.hasPrefix("<screen time=") == true)
+            XCTAssertTrue(message.last?.hasSuffix(index == 0 ? "<user>moje zadanie</user>" : "Continue the task. Reply with commands only.") == true)
+        }
+    }
+
     // MARK: Accounts
 
     func testANewConversationAfterAnotherSignInUsesThatAccountWithoutTheHistory() async throws {

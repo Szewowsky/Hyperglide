@@ -382,6 +382,71 @@ final class BuildScriptsTests: XCTestCase {
         XCTAssertTrue(invalidProfile.stderr.contains("nie-ma"), invalidProfile.stderr)
     }
 
+    /// Runs build_app.sh with stand-ins for the tools and returns the calls to strip and codesign, in order.
+    private func bundleBuild(strip: String) throws -> (result: ProcessResult, contents: URL, calls: [String]) {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("glide bundle \(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        func stub(_ name: String, _ body: String) throws {
+            let url = root.appendingPathComponent(name)
+            try ("#!/bin/bash\nset -eu\n" + body).write(to: url, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        }
+        try stub("swift", #"""
+        case "$*" in
+          --version) echo "Apple Swift version 6.4.2" ;;
+          *--show-bin-path) echo "$BUILD_DIR" ;;
+          *--product*) printf '%s' "${!#}" > "$BUILD_DIR/${!#}"; chmod +x "$BUILD_DIR/${!#}" ;;
+          *) exit 1 ;;
+        esac
+        """#)
+        try stub("lipo", "echo arm64")
+        try stub("security", "exit 1")
+        try stub("codesign", #"echo "$*" >> "$BUILD_DIR/calls""#)
+        try stub("strip", strip)
+        let icon = root.appendingPathComponent("AppIcon.icns")
+        try Data().write(to: icon)
+        let result = try runBash("", arguments: [Self.buildScriptURL.path], environment: [
+            "PATH": "\(root.path):/usr/bin:/bin", "HOME": root.path, "BUILD_DIR": root.path, "ICON_CACHE": icon.path,
+            "CODESIGN_IDENTITY": "Developer ID Application: Example",
+        ])
+        let calls = try String(contentsOf: root.appendingPathComponent("calls"), encoding: .utf8)
+        return (result, root.appendingPathComponent("Hyperglide.app/Contents"), calls.split(separator: "\n").map(String.init))
+    }
+
+    private static let stripStub = #"""
+    [ "$1" = -S ]; shift
+    for file in "$@"; do [ -x "$file" ]; echo "strip $file" >> "$BUILD_DIR/calls"; done
+    """#
+
+    func testBundleBuildStripsBothExecutablesBeforeSigning() throws {
+        let (result, contents, calls) = try bundleBuild(strip: Self.stripStub)
+        guard result.status == 0 else { return XCTFail(result.stderr) }
+        XCTAssertEqual(Array(calls.prefix(2)), ["strip \(contents.path)/MacOS/Glide", "strip \(contents.path)/Helpers/hyperglide-mcp"])
+        XCTAssertEqual(calls.filter { $0.hasPrefix("strip ") }.count, 2)
+        XCTAssertTrue(calls.contains { $0.contains("--sign ") })
+
+        let failed = try bundleBuild(strip: #"echo "strip failed" >> "$BUILD_DIR/calls"; exit 1"#)
+        XCTAssertNotEqual(failed.result.status, 0)
+        XCTAssertEqual(failed.calls, ["strip failed"], "nothing gets signed after strip fails")
+    }
+
+    func testBundleBuildSignsTheHelperBeforeTheAppWithoutSharingEntitlements() throws {
+        let (result, contents, allCalls) = try bundleBuild(strip: Self.stripStub)
+        guard result.status == 0 else { return XCTFail(result.stderr) }
+        let helper = contents.appendingPathComponent("Helpers/hyperglide-mcp")
+        XCTAssertEqual(try String(contentsOf: helper, encoding: .utf8), "hyperglide-mcp")
+        let calls = allCalls.filter { $0.contains("--sign ") }
+        XCTAssertEqual(calls.count, 2)
+        let first = try XCTUnwrap(calls.first)
+        XCTAssertTrue(first.hasSuffix("/Contents/Helpers/hyperglide-mcp"))
+        XCTAssertTrue(first.contains("--identifier app.hyperglide.mac.mcp"))
+        XCTAssertTrue(first.contains("--options runtime") && first.contains("--timestamp"))
+        XCTAssertFalse(first.contains("--entitlements"))
+        XCTAssertTrue(try XCTUnwrap(calls.last).contains("--entitlements"))
+        XCTAssertFalse(calls.contains { $0.contains("--deep") })
+    }
+
     func testVerifyReleaseAppSignatureRequiresAppleEventsEntitlement() throws {
         let lib = Self.releaseLibURL.path
         let signingLib = Self.signingLibURL.path
@@ -416,6 +481,10 @@ final class BuildScriptsTests: XCTestCase {
         try """
         #!/bin/sh
         if [ "$1" = "-dvv" ]; then
+          case "$2" in
+            */hyperglide-mcp) echo "Identifier=$STUB_HELPER_ID"; echo "TeamIdentifier=$STUB_HELPER_TEAM" ;;
+            *) echo "TeamIdentifier=TEAM123" ;;
+          esac
           cat <<'EOF'
         Authority=Developer ID Application: Example Corp (TEAM123)
         flags=0x10000(runtime)
@@ -427,17 +496,24 @@ final class BuildScriptsTests: XCTestCase {
           exit 0
         fi
         if [ "$1" = "-d" ] && [ "$2" = "--entitlements" ]; then
-          echo "$STUB_ENTITLEMENTS"
+          case "$4" in
+            */hyperglide-mcp) echo "$STUB_HELPER_ENTITLEMENTS" ;;
+            *) echo "$STUB_ENTITLEMENTS" ;;
+          esac
           exit 0
         fi
         exit 1
         """.write(to: stubCodesign, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stubCodesign.path)
 
-        func verify(entitlements: String) throws -> ProcessResult {
+        func verify(entitlements: String, helperID: String = "app.hyperglide.mac.mcp",
+                    helperTeam: String = "TEAM123", helperEntitlements: String = "") throws -> ProcessResult {
             var env = ProcessInfo.processInfo.environment
             env["PATH"] = "\(tempDir.path):\(env["PATH"] ?? "/usr/bin:/bin")"
             env["STUB_ENTITLEMENTS"] = entitlements
+            env["STUB_HELPER_ID"] = helperID
+            env["STUB_HELPER_TEAM"] = helperTeam
+            env["STUB_HELPER_ENTITLEMENTS"] = helperEntitlements
             let result = try runBash(
                 "set -euo pipefail; source \"\(signingLib)\"; source \"\(lib)\" && verify_release_app_signature \"\(appDir.path)\"",
                 environment: env
@@ -446,9 +522,15 @@ final class BuildScriptsTests: XCTestCase {
             return result
         }
 
-        let complete = try verify(
-            entitlements: "<key>com.apple.security.device.audio-input</key><true/><key>com.apple.security.automation.apple-events</key><true/>"
-        )
+        let both = "<key>com.apple.security.device.audio-input</key><true/><key>com.apple.security.automation.apple-events</key><true/>"
+        XCTAssertNotEqual(try verify(entitlements: both).status, 0, "missing helper")
+        let helper = appDir.appendingPathComponent("Contents/Helpers/hyperglide-mcp")
+        try FileManager.default.createDirectory(at: helper.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: executable, to: helper)
+        XCTAssertNotEqual(try verify(entitlements: both, helperID: "app.hyperglide.mac").status, 0)
+        XCTAssertNotEqual(try verify(entitlements: both, helperTeam: "OTHER").status, 0)
+        XCTAssertNotEqual(try verify(entitlements: both, helperEntitlements: both).status, 0)
+        let complete = try verify(entitlements: both)
         XCTAssertEqual(complete.status, 0, complete.stderr)
 
         let missingAppleEvents = try verify(

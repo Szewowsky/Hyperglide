@@ -23,6 +23,8 @@ struct HintSampleView: View {
     var flows = true
     /// The way an `.arrow` without a caption takes, instead of the one laid out for the target.
     var route: [CGPoint]?
+    /// The single arrow is as long as on a screen, so its line shows its character.
+    var fullReach = false
 
     /// What of the style a mark that stands still shows.
     fileprivate struct Paint: Equatable {
@@ -41,12 +43,11 @@ struct HintSampleView: View {
                   avoiding occupied: [CGRect] = []) -> OverlayAnnotationPlan? {
             let points = kind == .path ? Self.scribble(in: rect) : []
             return OverlayDrawing.plan(for: ResolvedAnnotation(kind: kind, rect: rect, points: points, label: label, color: nil),
-                                       avoiding: avoiding + occupied, step: step, look: style, in: area)
+                                       avoiding: avoiding + occupied, step: step, look: style, in: area, fullReach: fullReach && step == nil)
         }
         if kind == .arrow, let route, let tip = route.last, route.count > 1 {
-            let points = style.line == .sketch ? Self.trembling(route) : route
             let before = route[max(0, route.count - 3)], width = CGFloat(style.weight.width)
-            let line = OverlayShapes.path([points])
+            let line = OverlayShapes.path([route])
             return [OverlayAnnotationPlan(kind: .arrow, elements: [.stroke(line, width: width, drawOn: true),
                                                                    .head(tip, angle: atan2(tip.y - before.y, tip.x - before.x), width: width)],
                                           look: style, bounds: line.boundingBoxOfPath)]
@@ -67,15 +68,6 @@ struct HintSampleView: View {
                 if let plan = plan(.arrow, rect, label, step: label == nil ? nil : index + 1, avoiding: others) { plans.append(plan) }
             }
             return plans
-        }
-    }
-
-    /// A hand's tremble large enough to see on a line this short. It calms down toward both ends.
-    private static func trembling(_ points: [CGPoint]) -> [CGPoint] {
-        points.enumerated().map { index, point in
-            let along = CGFloat(index) * OverlayShapes.step, left = CGFloat(points.count - 1 - index)
-            let sway = 1.6 * (0.75 * sin(along * 0.25) + 0.25 * sin(along * 0.44 + 1)) * min(1, left / 5) * min(1, CGFloat(index) / 3)
-            return CGPoint(x: point.x, y: point.y + sway)
         }
     }
 

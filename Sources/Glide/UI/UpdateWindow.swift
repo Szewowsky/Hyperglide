@@ -339,7 +339,7 @@ struct UpdateWindowView: View {
     }
 }
 
-private struct UpdateButtonStyle: ButtonStyle {
+struct UpdateButtonStyle: ButtonStyle {
     static let height: CGFloat = 30
     var isPrimary = false
     @State private var hovered = false

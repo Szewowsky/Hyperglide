@@ -80,6 +80,8 @@ final class MockPerception: Perceiving {
     var disabled: Set<Int> = []
     var accessibilityAvailable = true
     var screenRecordingAvailable = true
+    /// false: the app in front is kept out of pictures. Counts for looks that start afterwards.
+    var givesPictures = true
     /// The front app every observation reports.
     var appName = "TestApp"
     var pid: Int32 = 0
@@ -103,7 +105,7 @@ final class MockPerception: Perceiving {
 
     func observe(includeScreenshot: Bool) async -> ScreenObservation {
         calls.append(includeScreenshot)
-        let n = calls.count
+        let n = calls.count, givesPicture = givesPictures
         if holdNext {
             holdNext = false
             await withCheckedContinuation { held = $0 }
@@ -125,7 +127,7 @@ final class MockPerception: Perceiving {
         let title: String = windowTitleForCall?(n) ?? fixedWindowTitle ?? "Window \(n)"
         return ScreenObservation(appName: appName, pid: pid, windowTitle: title, canvas: .unknown,
                                  elements: menu + rest,
-                                 screenshotJPEG: includeScreenshot && screenRecordingAvailable ? Data([0xFF, 0xD8, 0xFF]) : nil,
+                                 screenshotJPEG: includeScreenshot && screenRecordingAvailable && givesPicture ? Data([0xFF, 0xD8, 0xFF]) : nil,
                                  accessibilityAvailable: accessibilityAvailable,
                                  screenRecordingAvailable: screenRecordingAvailable)
     }
@@ -136,8 +138,9 @@ final class MockPerception: Perceiving {
             guard first.screenRecordingAvailable, needsScreenshot(first) else { return first }
             return await observe(includeScreenshot: true)
         }
+        let givesPicture = givesPictures
         var observation = await observe(includeScreenshot: false)
-        if screenRecordingAvailable, needsScreenshot(observation) {
+        if screenRecordingAvailable, givesPicture, needsScreenshot(observation) {
             calls[calls.count - 1] = true
             observation.screenshotJPEG = Data([0xFF, 0xD8, 0xFF])
         }
@@ -173,6 +176,37 @@ final class MockExecutor: ActionExecuting {
     var isPaused = false
     /// Every action ever enqueued, in order.
     private(set) var enqueued: [Action] = []
+    /// Whose task it is, as the loop said. An agent's task counts what its performed actions may have changed, and drops
+    /// everything once it ended, as the app's executor does.
+    private(set) var begun: TaskKind?
+    var canRunAgentTasks = true
+    private(set) var taskChange = TaskChange.no
+    private(set) var taskIsOver = false
+    var isFocusInPasswordField = false
+    func begin(_ kind: TaskKind) -> Bool {
+        guard kind == .own || canRunAgentTasks else { return false }
+        begun = kind
+        taskChange = .no
+        taskIsOver = false
+        return true
+    }
+    /// When set, the check of the password field waits for it.
+    var passwordFieldGate: AsyncGate?
+    private(set) var isCheckingPasswordField = false
+    func focusIsInPasswordField() async -> Bool {
+        isCheckingPasswordField = true
+        await passwordFieldGate?.wait()
+        return isFocusInPasswordField
+    }
+    /// The questions that came along with an action (`enqueue(_:askingFirst:)`).
+    private(set) var askedFirst: [String] = []
+    func enqueue(_ action: Action, askingFirst question: String) {
+        askedFirst.append(question)
+        enqueue(.confirm(question))
+        enqueue(action)
+    }
+    private var dropsForAgent: Bool { if case .fromAgent? = begun { return taskIsOver } else { return false } }
+
     /// Actions actually performed during drain().
     private(set) var performed: [Action] = []
     private(set) var cancelCount = 0
@@ -205,7 +239,7 @@ final class MockExecutor: ActionExecuting {
     }
 
     func enqueue(_ action: Action) {
-        guard !isFrozen else { return }
+        guard !isFrozen, !dropsForAgent else { return }
         enqueued.append(action)
         if batchDrop.isDropping {
             batchDrop.drop(action)
@@ -241,6 +275,7 @@ final class MockExecutor: ActionExecuting {
                 }
             }
             performed.append(action)
+            if case let .fromAgent(app)? = begun { taskChange = max(taskChange, action.change(in: app)) }
             didPerform?(action)
         }
     }
@@ -274,6 +309,8 @@ final class MockExecutor: ActionExecuting {
     private(set) var taskEndedCount = 0
     func taskEnded() {
         taskEndedCount += 1
+        if case .fromAgent? = begun, taskIsOver { XCTFail("the end of an agent's task was reported twice") }
+        taskIsOver = true
         isFrozen = false
         stepLog.reset()
     }

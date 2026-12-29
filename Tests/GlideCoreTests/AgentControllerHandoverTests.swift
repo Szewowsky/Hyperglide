@@ -374,6 +374,46 @@ final class AgentControllerHandoverTests: XCTestCase {
         }
     }
 
+    /// The user keeps the app out of pictures while the successor's first look is on its way.
+    func testTheSuccessorGetsNoPictureFromBeforeTheChange() async {
+        let (h, _) = makeHarness(successorScreenshotPolicy: .always)
+        var version: UInt64 = 0
+        h.agent.screenshotRulesVersion = { version }
+        h.ui.handoverChoice = .thisTaskOnly
+        h.agent.submit("Work", source: .typed)
+        await waitUntil { h.primary.sent.count == 1 }
+        h.perception.holdNext = true
+        h.primary.push(.result(planLimitResult(resetsAt: baseDate.addingTimeInterval(3600))))
+        await waitUntil { h.perception.isHolding }
+        let looks = h.perception.calls.count
+        version = 1
+        h.perception.givesPictures = false
+        h.perception.release()
+        await waitUntil { h.successorSession.sent.count == 1 }
+        XCTAssertNil(h.successorSession.sent.first?.image)
+        XCTAssertEqual(h.perception.calls.count, looks + 1)
+        h.agent.stop()
+    }
+
+    func testTheSuccessorLooksAgainOnlyOnce() async {
+        let (h, _) = makeHarness(successorScreenshotPolicy: .always)
+        var version: UInt64 = 0
+        h.agent.screenshotRulesVersion = { version }
+        h.ui.handoverChoice = .thisTaskOnly
+        h.agent.submit("Work", source: .typed)
+        await waitUntil { h.primary.sent.count == 1 }
+        let looks = h.perception.calls.count
+        h.perception.windowTitleForCall = { call in
+            if call < looks + 40 { version += 1 }
+            return "Window"
+        }
+        h.primary.push(.result(planLimitResult(resetsAt: baseDate.addingTimeInterval(3600))))
+        await waitUntil { h.successorSession.sent.count == 1 }
+        XCTAssertEqual(h.perception.calls.count, looks + 2)
+        XCTAssertNil(h.successorSession.sent.first?.image)
+        h.agent.stop()
+    }
+
     func testK2PauseDuringFreezeAndSwitchUnfreezesAndResumesOrStopsOnIdentityChange() async {
         // 1. Pause during freeze: explicitly unfreezes executor, sends 0 messages while paused,
         //    and on resume proceeds with handover once `.result` arrives.
@@ -2030,6 +2070,49 @@ final class AgentControllerHandoverTests: XCTestCase {
             if notice == "bar" { h.agent.prewarm() } else { h.agent.reconcileSubstitutionAfterSettingsChange() }
             XCTAssertNil(box.activeOverride, notice)
             XCTAssertNil(h.agent.activeSubstitution, notice)
+        }
+    }
+
+    func testAnAgentsTaskDoesNotStartWhileASuccessorStandsIn() async {
+        let (h, box) = makeHarness()
+        box.policyMode = .auto
+        h.agent.noteAutomaticSuccessorIdentities()
+        h.agent.submit("Task 1", source: .typed)
+        await waitUntil(timeout: 5) { h.primary.sent.count == 1 }
+        h.primary.push(.result(planLimitResult(resetsAt: inAnHour)))
+        await waitUntil(timeout: 5) { h.successorSession.sent.count == 1 }
+        h.successorSession.reply("done\n")
+        await waitUntil(timeout: 5) { h.agent.phase == .idle }
+        XCTAssertEqual(h.agent.activeSubstitution?.scope, .untilReset)
+        XCTAssertFalse(h.agent.startAgentTask("agent", app: TaskApp(bundleID: "com.apple.mail", name: "Mail")))
+        XCTAssertNil(h.agent.agentTask)
+        XCTAssertEqual(h.successorSession.sent.count, 1)
+        XCTAssertEqual(h.primary.sent.count, 1)
+    }
+
+    /// The successor of the user's own task reads its words as the user's own task does, whatever ran before.
+    func testTheUsersSuccessorAfterAnAgentsTaskHasItsOwnWords() async {
+        for (mode, choice) in [(HandoverMode.ask, HandoverChoice.thisTaskOnly), (.ask, .untilReset), (.auto, .stop)] {
+            for (word, asks) in [("ask \"Q?\"", true), ("confirm \"Q?\"", true), ("stop", false)] {
+                let (h, box) = makeHarness(policyMode: mode)
+                h.ui.handoverChoice = choice
+                XCTAssertTrue(h.agent.startAgentTask("A", app: TaskApp(bundleID: "notes", name: "Notes")))
+                await waitUntil(timeout: 3) { h.primary.sent.count == 1 }
+                h.primary.reply("click #99\n") // A failed step and a reminder that are not the user's.
+                await waitUntil(timeout: 3) { h.primary.sent.count == 2 }
+                h.primary.push(.result(planLimitResult(resetsAt: box.now.addingTimeInterval(3600))))
+                await waitUntil(timeout: 3) { !h.agent.phase.isBusy }
+                XCTAssertEqual(h.agent.agentTask?.status.reason, .planLimit)
+
+                h.agent.submit("sprawdz moje notatki w tym tygodniu", source: .typed)
+                await waitUntil(timeout: 3) { h.successorSession.sent.count == 1 }
+                XCTAssertFalse(h.successorSession.sentTexts.contains { $0.contains("<task_rules") })
+                h.successorSession.reply("\(word)\ntype \"ok\"\ndone")
+                await waitUntil(timeout: 3) { !h.agent.phase.isBusy }
+                XCTAssertEqual(h.ui.questions, asks ? ["Q?"] : [], "\(mode) \(choice) \(word)")
+                XCTAssertEqual(h.executor.performed.contains(.type("ok")), asks, "\(mode) \(choice) \(word)")
+                XCTAssertEqual(h.successorSession.sent.count, 1)
+            }
         }
     }
 }

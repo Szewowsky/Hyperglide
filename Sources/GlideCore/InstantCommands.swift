@@ -481,6 +481,7 @@ public enum KnownApps {
         "com.apple.Terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty", "net.kovidgoyal.kitty",
         "org.alacritty", "io.alacritty", "com.github.wez.wezterm", "dev.warp.Warp-Stable", "dev.warp.Warp-Preview",
         "co.zeit.hyper", "org.tabby", "com.raphaelamorim.rio", "dev.commandline.waveterm",
+        "com.superlogical.rex", "dev.herdr.app",
     ]
 
     /// Web chats where Return sends, by exact host. An empty list means every page of the host; otherwise only
@@ -513,13 +514,15 @@ public enum KnownApps {
 /// Built in for common apps; `custom` (from the user's AppNotes.json, keyed by bundle id) adds to or
 /// replaces them.
 public enum AppNotes {
+    private static let terminalNote = "Return runs the typed command: check commands before sending Return"
+
     public static let builtIn: [String: String] = [
         "com.apple.Safari": "⌘L focuses the address bar; ⌘T opens a tab; type a URL then Return to load it",
         "com.google.Chrome": "⌘L focuses the address bar; ⌘T opens a tab; type a URL then Return to load it",
         "company.thebrowser.Browser": "⌘L opens the command bar for URLs and search; ⌘T opens a new tab",
         "org.mozilla.firefox": "⌘L focuses the address bar; ⌘T opens a tab",
         "com.apple.finder": "⇧⌘G opens Go to Folder (type a path); to delete, select the files and press ⌘⌫ (destructive), never through a menu, which gets refused; Return renames",
-        "com.apple.mail": "⌘N starts a message; ⇧⌘D sends it (needs confirmation); the To field takes Return between addresses",
+        "com.apple.mail": "⌘N starts a message; ⌘R replies and ⇧⌘F forwards, each in a draft; ⇧⌘D sends it (needs confirmation); the To field takes Return between addresses",
         "com.apple.MobileSMS": "Return sends a message; ⌘N starts a new conversation",
         "com.tinyspeck.slackmacgap": "⌘K jumps to a channel or person; Return sends a message; ⇧Return adds a line break",
         "com.hnc.Discord": "⌘K jumps to a channel or server; Return sends a message",
@@ -529,8 +532,10 @@ public enum AppNotes {
         "com.apple.Music": "Space plays or pauses; ⌘F searches the library",
         "com.spotify.client": "Space plays or pauses; ⌘L focuses search",
         "com.apple.systempreferences": "⌘F or the sidebar search field finds a setting by name",
-        "com.apple.Terminal": "Return runs the typed command: check commands before sending Return",
-        "com.googlecode.iterm2": "Return runs the typed command: check commands before sending Return",
+        "com.apple.Terminal": terminalNote,
+        "com.googlecode.iterm2": terminalNote,
+        "com.superlogical.rex": terminalNote,
+        "dev.herdr.app": terminalNote,
         "com.microsoft.VSCode": "⇧⌘P opens the command palette; ⌘P opens a file by name",
         "com.apple.TextEdit": "⌘N makes a document; ⌘S saves",
     ]

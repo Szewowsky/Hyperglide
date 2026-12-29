@@ -75,7 +75,7 @@ struct ShelfInterpretationPlan {
         self.rows = rows
         selectedID = contents.selectedID
         isOpenChoice = facts.number == nil && contents.selectedID == nil
-            && contents.entries.filter { Self.fits($0, facts) }.count > 1
+            && contents.entries.filter { !$0.isFromAgent && Self.fits($0, facts) }.count > 1
         guard let request = ShelfInterpretationRequest(utterance: utterance, entries: list) else { return nil }
         self.request = request
         guard rows.values.contains(where: { isAsked($0) }) else { return nil }

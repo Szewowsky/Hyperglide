@@ -6,7 +6,6 @@ import ImageIO
 /// These reads happen only for the corresponding explicit note command. No clipboard monitor.
 @MainActor
 enum NoteCapture {
-    static let sharedScreenCapture = PerceptionScreenCapture()
     private static let sharedJPEGEncoder = PerceptionJPEGEncoder()
 
     struct Contents: Sendable {
@@ -26,6 +25,7 @@ enum NoteCapture {
         case none
     }
 
+    /// - Parameter screenCapture: Where a picture comes from, with the rules it follows. Without it there is none.
     static func read(_ kind: ClipNote.Kind,
                      settings: AppSettings,
                      screenCapture: PerceptionScreenCapture? = nil,
@@ -70,12 +70,14 @@ enum NoteCapture {
         case .screen:
             guard settings.screenshotPolicy != .never else { throw NoteError.disabled }
             guard hasScreenPermission() else { throw PermissionMissingError(.screenRecording) }
-            guard let target = screenTarget() else { throw NoteError.noScreenshot }
+            guard let screenCapture, let target = screenTarget() else { throw NoteError.noScreenshot }
+            let rules = screenCapture.rules, version = rules?.version
+            if let refusal = rules?.refusal { throw refusal }
             // Reuse the shared capture's display/encoder caches (and warm stream if matching) without starting one.
-            let captureClient = screenCapture ?? sharedScreenCapture
-            let bytes = await captureClient.jpeg(displayID: target.id, canvas: target.canvas, notBefore: 0,
+            let bytes = await screenCapture.jpeg(displayID: target.id, canvas: target.canvas, notBefore: 0,
                                                  startStreamIfNeeded: false, perfSlot: .local)
             guard settings.screenshotPolicy != .never else { throw NoteError.disabled }
+            guard rules?.version == version else { throw ScreenshotRules.Refusal.changed }
             guard let bytes, !bytes.isEmpty else { throw NoteError.noScreenshot }
             return Contents(jpeg: bytes)
         }

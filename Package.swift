@@ -10,6 +10,7 @@ let package = Package(
     platforms: [.macOS(.v14)],
     products: [
         .executable(name: "Glide", targets: ["Glide"]),
+        .executable(name: "hyperglide-mcp", targets: ["HyperglideMCP"]),
     ],
     dependencies: [
         // On-device speech recognition (Cohere Transcribe 2.0 Nano on the Neural Engine). Apache-2.0.
@@ -44,6 +45,13 @@ let package = Package(
                 .linkedFramework("CoreML"),
             ]
         ),
+        // The MCP helper a client such as Claude Code starts: stdio on one side, the app's private socket on the other.
+        // Bundled in Contents/Helpers.
+        .executableTarget(
+            name: "HyperglideMCP",
+            dependencies: ["GlideCore"],
+            path: "Sources/HyperglideMCP"
+        ),
         // Shared by both test targets, no part of the app: preferences kept in memory.
         .target(
             name: "GlideTestSupport",
@@ -51,7 +59,8 @@ let package = Package(
         ),
         .testTarget(
             name: "GlideCoreTests",
-            dependencies: ["GlideCore", "GlideTestSupport"],
+            // The helper is started as a process, not imported.
+            dependencies: ["GlideCore", "GlideTestSupport", "HyperglideMCP"],
             path: "Tests/GlideCoreTests",
             exclude: ["Fixtures"]
         ),

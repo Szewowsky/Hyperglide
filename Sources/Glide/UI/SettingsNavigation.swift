@@ -16,6 +16,10 @@ enum SettingsSection: String, CaseIterable, Identifiable, Hashable {
     case astraClips
     case behavior
     case permissions
+    /// Only where agents can be connected (`SettingsNavigationModel.sections`), so it isn't in `allCases`.
+    case agents
+
+    static let allCases: [SettingsSection] = [.appearance, .ai, .voice, .shortcuts, .commands, .astraClips, .behavior, .permissions]
 
     var id: String { rawValue }
 
@@ -29,6 +33,7 @@ enum SettingsSection: String, CaseIterable, Identifiable, Hashable {
         case .astraClips: return L10n.tr("settings.section.astra_clips.title")
         case .behavior: return L10n.tr("settings.section.behavior.title")
         case .permissions: return L10n.tr("settings.section.permissions.title")
+        case .agents: return L10n.tr("settings.section.agents.title")
         }
     }
 
@@ -42,6 +47,7 @@ enum SettingsSection: String, CaseIterable, Identifiable, Hashable {
         case .astraClips: return L10n.tr("settings.section.astra_clips.subtitle")
         case .behavior: return L10n.tr("settings.section.behavior.subtitle")
         case .permissions: return L10n.tr("settings.section.permissions.subtitle")
+        case .agents: return L10n.tr("settings.section.agents.subtitle.tasks")
         }
     }
 
@@ -55,12 +61,13 @@ enum SettingsSection: String, CaseIterable, Identifiable, Hashable {
         case .astraClips: return "record.circle"
         case .behavior: return "slider.horizontal.3"
         case .permissions: return "lock"
+        case .agents: return "link"
         }
     }
 
-    /// 1-based keyboard shortcut index (`⌘1`…`⌘8`).
+    /// 1-based keyboard shortcut index (`⌘1`…`⌘8`, `⌘9` for the section after them).
     var shortcutNumber: Int {
-        (Self.allCases.firstIndex(of: self) ?? 0) + 1
+        (Self.allCases.firstIndex(of: self) ?? Self.allCases.count) + 1
     }
 
     static func section(forShortcutNumber number: Int) -> SettingsSection? {
@@ -69,8 +76,7 @@ enum SettingsSection: String, CaseIterable, Identifiable, Hashable {
         return allCases[index]
     }
 
-    func stepped(by delta: Int) -> SettingsSection {
-        let all = Self.allCases
+    func stepped(by delta: Int, in all: [SettingsSection] = allCases) -> SettingsSection {
         guard let current = all.firstIndex(of: self), !all.isEmpty else { return self }
         let next = min(max(current + delta, 0), all.count - 1)
         return all[next]
@@ -90,9 +96,12 @@ enum SettingsAITarget: Equatable, Sendable {
 @MainActor
 final class SettingsNavigationModel: ObservableObject {
     @Published var selectedSection: SettingsSection
+    /// In the order of the sidebar.
+    let sections: [SettingsSection]
 
-    init(initialSection: SettingsSection = .ai) {
+    init(initialSection: SettingsSection = .ai, hasAgents: Bool = false) {
         self.selectedSection = initialSection
+        sections = SettingsSection.allCases + (hasAgents ? [.agents] : [])
     }
 
     func select(_ section: SettingsSection, canceling shortcuts: ShortcutCenter?) {
@@ -102,12 +111,12 @@ final class SettingsNavigationModel: ObservableObject {
     }
 
     func moveSelection(by delta: Int, canceling shortcuts: ShortcutCenter?) {
-        select(selectedSection.stepped(by: delta), canceling: shortcuts)
+        select(selectedSection.stepped(by: delta, in: sections), canceling: shortcuts)
     }
 
     @discardableResult
     func selectShortcutNumber(_ number: Int, canceling shortcuts: ShortcutCenter?) -> Bool {
-        guard let target = SettingsSection.section(forShortcutNumber: number) else { return false }
+        guard let target = sections.first(where: { $0.shortcutNumber == number }) else { return false }
         select(target, canceling: shortcuts)
         return true
     }

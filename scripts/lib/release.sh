@@ -82,7 +82,29 @@ verify_release_app_signature() {
         return 1
     fi
 
-    codesign --verify --deep --strict "$app_path"
+    local helper="$app_path/Contents/Helpers/hyperglide-mcp"
+    if [[ ! -x "$helper" || -L "$helper" || "$(lipo -archs "$helper")" != "arm64" ]]; then
+        echo "error: missing or invalid arm64 MCP helper" >&2
+        return 1
+    fi
+    local helper_sig team
+    helper_sig="$(codesign -dvv "$helper" 2>&1)" || return 1
+    team="$(sed -n 's/^TeamIdentifier=//p' <<<"$sig")"
+    if [[ -z "$team" || "$helper_sig" != *"flags=0x10000(runtime)"* || "$helper_sig" != *"Timestamp="* ]] ||
+       ! is_developer_id_identity "$helper_sig" ||
+       ! grep -Fxq "TeamIdentifier=$team" <<<"$helper_sig" ||
+       ! grep -Fxq "Identifier=$expected_bundle_id.mcp" <<<"$helper_sig"; then
+        echo "error: MCP helper signature does not match the release" >&2
+        return 1
+    fi
+    local helper_entitlements
+    helper_entitlements="$(codesign -d --entitlements :- "$helper" 2>/dev/null)" || return 1
+    if [[ -n "$helper_entitlements" ]]; then
+        echo "error: MCP helper must have no entitlements" >&2
+        return 1
+    fi
+    codesign --verify --strict "$helper" || return 1
+    codesign --verify --deep --strict "$app_path" || return 1
 
     local entitlements
     entitlements="$(codesign -d --entitlements :- "$app_path" 2>/dev/null || true)"

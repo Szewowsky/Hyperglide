@@ -11,11 +11,24 @@ final class OrbStageModel: ObservableObject {
         /// From under the orb's middle, to stay on the screen.
         var shift: CGFloat = 0
         var above = false
+        /// How much further from the orb, past the row with remote access.
+        var beyond: CGFloat = 0
+    }
+
+    /// The row with remote access.
+    struct Access: Equatable {
+        /// nil until turned off.
+        var minutes: Int?
+        /// From under the orb's middle, to stay on the screen.
+        var shift: CGFloat = 0
+        var above = false
     }
 
     @Published var style = AppearanceStyle()
     @Published var state = OrbState.idle
     @Published var label: Label?
+    /// Next to the orb for as long as remote access is on. The label stands beyond it.
+    @Published var access: Access?
     @Published var showsStop = false
     /// "⋯" on the right: while the pointer is here or the card is open.
     @Published var showsOpener = false
@@ -26,6 +39,7 @@ final class OrbStageModel: ObservableObject {
 
     var onPress: () -> Void = {}
     var onStop: () -> Void = {}
+    var onTurnOffAccess: () -> Void = {}
     var onGoHome: () -> Void = {}
     var onOpenCard: () -> Void = {}
 
@@ -49,9 +63,12 @@ struct OrbStage: View {
         return CGVector(dx: speed.dx / length * amount, dy: speed.dy / length * amount)
     }
 
-    static func windowSize(_ body: OrbBody) -> CGSize {
-        CGSize(width: max(widestLabel, 2 * body.side) + 2 * margin,
-               height: body.size + 2 * max(labelGap + labelHeight + margin, OrbView.margin(size: body.size)))
+    static func windowSize(_ body: OrbBody, hasAccess: Bool = false) -> CGSize {
+        let row = hasAccess ? OrbAccessRow.height + labelGap : 0
+        // The row is moved to stay on the screen: beside its edge almost all of it is on one side of the orb.
+        let reach = hasAccess ? 2 * max(OrbAccessRow.widest / 2, OrbAccessRow.widest - body.side) : 0
+        return CGSize(width: max(widestLabel, 2 * body.side, reach) + 2 * margin,
+                      height: body.size + 2 * max(labelGap + labelHeight + row + margin, OrbView.margin(size: body.size)))
     }
 
     private static let labelFont = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
@@ -78,11 +95,16 @@ struct OrbStage: View {
                     .offset(x: reach + OrbPlacement.stopGap + OrbPlacement.openerDiameter / 2)
                     .transition(.opacity)
             }
+            if let access = model.access {
+                OrbAccessRow(minutes: access.minutes, action: model.onTurnOffAccess)
+                    .offset(x: access.shift, y: (size / 2 + Self.labelGap + OrbAccessRow.height / 2) * (access.above ? -1 : 1))
+                    .transition(.opacity)
+            }
             ZStack {
                 if let label = model.label {
                     OrbLabel(text: label.text, symbol: isSignOnOrb ? nil : label.symbol)
                         .id(label.text)
-                        .offset(x: label.shift, y: (size / 2 + Self.labelGap + Self.labelHeight / 2) * (label.above ? -1 : 1))
+                        .offset(x: label.shift, y: (size / 2 + Self.labelGap + label.beyond + Self.labelHeight / 2) * (label.above ? -1 : 1))
                         .transition(.opacity)
                 }
             }
@@ -91,6 +113,7 @@ struct OrbStage: View {
         }
         .animation(model.reduceMotion ? .easeOut(duration: 0.12) : .spring(response: 0.28, dampingFraction: 0.8), value: model.showsStop)
         .animation(.easeOut(duration: 0.12), value: model.showsOpener)
+        .animation(.easeOut(duration: 0.12), value: model.access == nil)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .inWindowHintHost(host: hintHost)
         .environment(\.look, model.style)
@@ -145,6 +168,60 @@ struct OrbSurfaceFill<S: InsettableShape>: View {
     var body: some View {
         shape.fill(Color(HexColor(0x0c0f17).mixed(with: look.colors.main, by: 0.07)).opacity(0.97))
             .overlay(shape.strokeBorder(Color.white.opacity(0.17), lineWidth: 0.75))
+    }
+}
+
+/// “Remote access · 42 min” with the button that ends it, all the time under the orb.
+struct OrbAccessRow: View {
+    static let height: CGFloat = 30
+    /// Room for it in either language, with eight hours left.
+    static let widest: CGFloat = 300
+
+    /// With digits of one width, as they are drawn: the row changes only when their number does.
+    private static let font = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .semibold), buttonFont = NSFont.systemFont(ofSize: 12, weight: .medium)
+
+    @MainActor
+    static func width(minutes: Int?) -> CGFloat {
+        func width(_ text: String, _ font: NSFont) -> CGFloat { ceil((text as NSString).size(withAttributes: [.font: font]).width) }
+        return min(widest, 12 + 18 + 7 + width(title + time(minutes), font) + 10 + width(L10n.tr("remote.turn_off"), buttonFont) + 18 + 5)
+    }
+
+    private static var title: String { L10n.tr("remote.title") }
+    private static func time(_ minutes: Int?) -> String { minutes.map { " · " + L10n.format("remote.minutes", String($0)) } ?? "" }
+    static func text(minutes: Int?) -> some View {
+        (Text(title).foregroundColor(.white.opacity(0.95)) + Text(time(minutes)).foregroundColor(.white.opacity(0.66)))
+            .font(.system(size: 12.5, weight: .semibold)).monospacedDigit().lineLimit(1)
+    }
+
+    let minutes: Int?
+    let action: () -> Void
+    @State private var hovered = false
+    @ObservedObject private var l10n = AppLocalization.shared
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Image(systemName: RemoteAccessSign.symbol).font(.system(size: 12, weight: .semibold)).foregroundStyle(Color.uiSoft)
+                .frame(width: 18).padding(.trailing, 7).accessibilityHidden(true)
+            Self.text(minutes: minutes).layoutPriority(1)
+            Spacer(minLength: 10)
+            Button(action: action) {
+                Text(l10n.tr("remote.turn_off")).font(.system(size: 12, weight: .medium)).foregroundStyle(.white.opacity(0.95)).lineLimit(1)
+                    .padding(.horizontal, 9)
+                    .frame(height: 22)
+                    .background(Capsule(style: .continuous).fill(.white.opacity(hovered ? 0.2 : 0.12)))
+                    // As high as the row.
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(OrbPressStyle())
+            .onHover { hovered = $0 }
+            .accessibilityLabel(l10n.tr("remote.turn_off.a11y"))
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, 5)
+        .frame(width: Self.width(minutes: minutes), height: Self.height)
+        .background(OrbSurfaceFill(shape: Capsule(style: .continuous)))
+        .accessibilityElement(children: .contain)
     }
 }
 

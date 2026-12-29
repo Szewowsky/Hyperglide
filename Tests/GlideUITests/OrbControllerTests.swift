@@ -18,6 +18,7 @@ final class OrbControllerTests: XCTestCase {
     private var mouse = CGPoint.zero
     private var toggles = 0
     private var lookOpened = 0
+    private var skillsOpened = 0
     private var said: [String] = []
     /// Waits asked for; they end only when the test says so.
     private var waits: [(time: TimeInterval, end: CheckedContinuation<Void, Never>)] = []
@@ -67,7 +68,8 @@ final class OrbControllerTests: XCTestCase {
                                 toggleBar: { [weak self] in
                                     self?.toggles += 1
                                     self?.bar.toggle()
-                                }, openAppearance: { [weak self] in self?.lookOpened += 1 })
+                                }, openAppearance: { [weak self] in self?.lookOpened += 1 },
+                                openSkills: { [weak self] in self?.skillsOpened += 1 })
         orb.mouseLocation = { [weak self] in self?.mouse ?? .zero }
         orb.announce = { [weak self] in self?.said.append($0) }
         orb.reduceMotion = { false }
@@ -209,12 +211,15 @@ final class OrbControllerTests: XCTestCase {
 
     func testTheMenu() {
         let menu = orb.makeMenu()
-        XCTAssertEqual(menu.items.filter { !$0.isSeparatorItem }.map(\.title), ["Model i effort…", "Pokaż pasek", "Włącz czuwanie", "Wróć na miejsce", "Wygląd…", "Ukryj kulkę"])
-        menu.performActionForItem(at: 5)
+        XCTAssertEqual(menu.items.filter { !$0.isSeparatorItem }.map(\.title), ["Model i effort…", "Pokaż pasek", "Skille", "Włącz czuwanie", "Wróć na miejsce", "Wygląd…", "Ukryj kulkę"])
+        XCTAssertEqual(CaptureMenuVisibility.shared.forcedSharingType(for: menu), NSWindow.SharingType.none)
+        menu.performActionForItem(at: 2)
+        XCTAssertEqual(skillsOpened, 1)
+        menu.performActionForItem(at: 6)
         XCTAssertEqual(lookOpened, 1)
         menu.performActionForItem(at: 1)
         XCTAssertTrue(bar.isVisible)
-        menu.performActionForItem(at: 6)
+        menu.performActionForItem(at: 7)
         XCTAssertFalse(settings.appearance.showsOrb)
     }
 

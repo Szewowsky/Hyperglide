@@ -92,9 +92,13 @@ enum PermissionRelaunchError: LocalizedError, Equatable, Sendable {
     case missingBundle
     case launchFailed
     case openModalOrSheet
+    /// The user chose to stay, so there is nothing to report.
+    case keptByUser
 
     var errorDescription: String? {
         switch self {
+        case .keptByUser:
+            return nil
         case .openModalOrSheet:
             return L10n.tr("update.wait.openEditor")
         case .missingBundle, .launchFailed:

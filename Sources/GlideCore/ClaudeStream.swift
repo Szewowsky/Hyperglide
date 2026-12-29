@@ -162,6 +162,8 @@ public enum ClaudeEvent: Sendable, Equatable {
     case rateLimit(ClaudeRateLimitInfo)
     /// A backend detected a plan usage limit before emitting the final `.result`, so callers can freeze queued work at once.
     case planLimitDetected
+    /// The model can't read pictures, so the one in the newest message went out as a note. Only in a task from an agent.
+    case pictureNotRead
     /// Anything else (status, keep-alive, replays, malformed rate-limit notices…).
     case other(type: String)
 }
@@ -312,16 +314,15 @@ public enum MessagePriority: String, Sendable {
 }
 
 public enum ClaudeStreamEncoder {
-    /// A user message line for `--input-format stream-json`. The image (if any) goes before the text.
+    /// A user message line for `--input-format stream-json`.
     public static func userMessage(text: String, imageJPEG: Data? = nil, priority: MessagePriority? = nil) -> String {
-        var content: [[String: Any]] = []
-        if let jpeg = imageJPEG {
-            content.append([
+        let images: [[String: Any]] = imageJPEG.map { jpeg in
+            [[
                 "type": "image",
                 "source": ["type": "base64", "media_type": "image/jpeg", "data": jpeg.base64EncodedString()],
-            ])
-        }
-        content.append(["type": "text", "text": text])
+            ]]
+        } ?? []
+        let content = TurnMessage.orderedParts(for: text, texts: [["type": "text", "text": text]], images: images)
         var obj: [String: Any] = [
             "type": "user",
             "message": ["role": "user", "content": content],

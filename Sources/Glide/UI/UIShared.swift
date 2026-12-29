@@ -411,9 +411,12 @@ final class UIClaudeStatusModel: ObservableObject {
 
 // MARK: - Views
 
-/// A short shell command in monospace with a copy button.
+/// A command in monospace with a copy button.
 struct UICommandSnippet: View {
     let command: String
+    var lineLimit: Int? = 1
+    var copyLabel: String? = nil
+    var copyText: @MainActor (String) -> Void = SettingsCommandClipboard.writeToPasteboard
     @State private var copied = false
     @State private var resetTask: Task<Void, Never>?
     @ObservedObject private var l10n = AppLocalization.shared
@@ -423,11 +426,10 @@ struct UICommandSnippet: View {
             Text(command)
                 .font(.system(size: 12, design: .monospaced))
                 .textSelection(.enabled)
-                .lineLimit(1)
-            Button {
-                let pasteboard = NSPasteboard.general
-                pasteboard.clearContents()
-                pasteboard.setString(command, forType: .string)
+                .lineLimit(lineLimit)
+                .fixedSize(horizontal: false, vertical: lineLimit == nil)
+            let button = Button {
+                copyText(command)
                 copied = true
                 resetTask?.cancel()
                 resetTask = Task { @MainActor in
@@ -440,8 +442,12 @@ struct UICommandSnippet: View {
                     .frame(width: 14, height: 14)
             }
             .buttonStyle(.borderless)
-            .help(copied ? l10n.tr("ui.copied") : l10n.tr("ui.copy_command"))
-            .accessibilityLabel(copied ? l10n.tr("ui.copied") : l10n.format("ui.copy_named", command))
+            .accessibilityLabel(copied ? l10n.tr("ui.copied") : (copyLabel ?? l10n.format("ui.copy_named", command)))
+            if let copyLabel {
+                button.inWindowHint(copied ? l10n.tr("ui.copied") : copyLabel)
+            } else {
+                button.help(copied ? l10n.tr("ui.copied") : l10n.tr("ui.copy_command"))
+            }
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 4)

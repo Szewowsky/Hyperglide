@@ -79,10 +79,12 @@ final class UpdateQuietTests: XCTestCase {
         window.ignoresMouseEvents = true
     }
 
+    private var skill: UpdateBlocker?
+
     private var quiet: UpdateQuiet {
         UpdateQuiet(settings: settings, panel: panel, studio: studio, voiceModel: voiceModel,
                     agentIsBusy: { self.agentBusy }, commandIsBusy: { self.commandBusy }, voiceIsActive: { self.voiceActive },
-                    clip: { self.clip }, onboarding: { self.onboarding }, settingsWindow: { self.loadedSettingsWindow },
+                    clip: { self.clip }, onboarding: { self.onboarding }, settingsWindow: { self.loadedSettingsWindow }, skill: { self.skill },
                     windows: { (self.loadedSettingsWindow.map { [$0.windowForTesting] } ?? []) + self.extraWindows })
     }
 
@@ -103,6 +105,17 @@ final class UpdateQuietTests: XCTestCase {
         check(nil)
         commandBusy = true
         check(.command)
+    }
+
+    func testASkillAtWorkAndAPictureAPageMayStillRead() {
+        skill = .task
+        check(.task)
+        skill = .skillFile
+        check(.skillFile, prompt: .some(nil), "the news may show, the copy stays")
+        skill = .skillSheet
+        check(.skillSheet, prompt: .some(nil))
+        skill = nil
+        check(nil)
     }
 
     func testAPickedModelBeingChecked() {
@@ -286,6 +299,9 @@ final class UpdateQuietTests: XCTestCase {
             }),
             ("task", .task, { self.agentBusy = true }, { self.agentBusy = false }),
             ("recording", .recording, { self.studio.isRecording = true }, { self.studio.isRecording = false }),
+            ("skill", .task, { self.skill = .task }, { self.skill = nil }),
+            ("picture", .skillFile, { self.skill = .skillFile }, { self.skill = nil }),
+            ("file sheet", .skillSheet, { self.skill = .skillSheet }, { self.skill = nil }),
         ]
         for item in cases {
             let rig = try UpdateRig(settings: settings)

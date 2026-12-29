@@ -88,8 +88,12 @@ enum OverlayShapes {
         return resampled(result + [clean[clean.count - 1]])
     }
 
-    /// A slight tremble of the hand: always the same for the same line, and none at its end, where an arrowhead sits.
-    static func wobbled(_ points: [CGPoint], by amount: CGFloat = 1.9) -> [CGPoint] {
+    /// How much a hand trembles along a line of `count` points: a short one leaves it no time.
+    static func tremble(_ count: Int) -> CGFloat { min(2.2, 1.2 + CGFloat(count) * 0.035) }
+
+    /// A tremble of the hand: always the same for the same line and `pass`, and none at its end, where an arrowhead sits.
+    static func wobbled(_ points: [CGPoint], by amount: CGFloat? = nil, pass: Int = 0) -> [CGPoint] {
+        let amount = amount ?? tremble(points.count), seed = CGFloat(pass) * 17
         func random(_ seed: CGFloat) -> CGFloat {
             let x = sin(seed * 127.1) * 43758.5453
             return x - floor(x)
@@ -100,31 +104,33 @@ enum OverlayShapes {
             return (a + (b - a) * f * f * (3 - 2 * f)) * 2 - 1
         }
         return points.enumerated().map { index, point in
-            let s = CGFloat(index) * 0.075, calm = min(1, CGFloat(points.count - 1 - index) / 6) * amount
+            let s = CGFloat(index) * 0.12 + seed, calm = min(1, CGFloat(points.count - 1 - index) / 6) * amount
             return CGPoint(x: point.x + noise(s) * calm, y: point.y + noise(s + 40) * calm)
         }
     }
 
     /// A pen stroke as a filled outline: thin where it starts, full in the middle, thinner again at the end.
     static func penOutline(_ points: [CGPoint], width: CGFloat) -> CGPath {
-        let path = CGMutablePath()
-        guard points.count > 1 else { return path }
+        guard points.count > 1 else { return CGMutablePath() }
         var left: [CGPoint] = [], right: [CGPoint] = []
         for (index, point) in points.enumerated() {
             let a = points[max(0, index - 2)], b = points[min(points.count - 1, index + 2)]
             let length = max(hypot(b.x - a.x, b.y - a.y), 0.001)
             let t = CGFloat(index) / CGFloat(points.count - 1)
-            let half = width * (0.38 + 1.05 * pow(max(0, sin(.pi * min(1, 0.08 + t * 0.92))), 1.15)) / 2
+            let half = width * (0.3 + 1.45 * pow(max(0, sin(.pi * min(1, 0.04 + t * 0.9))), 1.3)) / 2
             let nx = -(b.y - a.y) / length * half, ny = (b.x - a.x) / length * half
             left.append(CGPoint(x: point.x + nx, y: point.y + ny))
             right.append(CGPoint(x: point.x - nx, y: point.y - ny))
         }
-        path.addLines(between: left + right.reversed())
-        path.closeSubpath()
+        let body = CGMutablePath()
+        body.addLines(between: left + right.reversed())
+        body.closeSubpath()
+        // Joined, because outlines that run opposite ways would cut holes into each other.
+        var path: CGPath = body
         for (point, width) in [(points[0], hypot(left[0].x - right[0].x, left[0].y - right[0].y)),
                                (points[points.count - 1], hypot(left[left.count - 1].x - right[right.count - 1].x,
                                                                 left[left.count - 1].y - right[right.count - 1].y))] {
-            path.addEllipse(in: CGRect(x: point.x - width / 2, y: point.y - width / 2, width: width, height: width))
+            path = path.union(CGPath(ellipseIn: CGRect(x: point.x - width / 2, y: point.y - width / 2, width: width, height: width), transform: nil))
         }
         return path
     }

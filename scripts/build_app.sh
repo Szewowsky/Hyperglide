@@ -16,12 +16,14 @@ ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 # The executable stays `Glide`.
 APP_NAME="Hyperglide"
 EXECUTABLE_NAME="Glide"
+HELPER_NAME="hyperglide-mcp"
 BUNDLE_ID="app.hyperglide.mac"
 VERSION="0.6.0"
-BUILD_NUMBER="39"
+BUILD_NUMBER="45"
 
 BUILD_DIR="${BUILD_DIR:-$ROOT/build}"
 APP_DIR="$BUILD_DIR/$APP_NAME.app"
+HELPER="$APP_DIR/Contents/Helpers/$HELPER_NAME"
 ICON_CACHE="${ICON_CACHE:-$ROOT/build/cache/AppIcon.icns}"
 INSTALL_DIR="${INSTALL_DIR:-$HOME/Applications}"
 
@@ -39,7 +41,7 @@ for arg in "$@"; do
     esac
 done
 
-for tool in swift codesign iconutil lipo plutil security; do
+for tool in swift codesign iconutil lipo plutil security strip; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "error: '$tool' not found. Install the Xcode command line tools: xcode-select --install" >&2
         exit 1
@@ -57,18 +59,14 @@ cd "$ROOT"
 # --- Compile ---------------------------------------------------------------------------
 
 echo "==> Building $APP_NAME (release, arm64)"
-swift build -c release --arch arm64 --jobs 1 -Xswiftc -num-threads -Xswiftc 1 --product "$EXECUTABLE_NAME"
 BIN_DIR="$(swift build -c release --arch arm64 --show-bin-path)"
-BINARY="$BIN_DIR/$EXECUTABLE_NAME"
-if [[ ! -x "$BINARY" ]]; then
-    echo "error: built binary not found at $BINARY" >&2
-    exit 1
-fi
-built_archs="$(lipo -archs "$BINARY")"
-if [[ "$built_archs" != "arm64" ]]; then
-    echo "error: expected arm64-only binary, got '$built_archs' ($BINARY)" >&2
-    exit 1
-fi
+for product in "$EXECUTABLE_NAME" "$HELPER_NAME"; do
+    swift build -c release --arch arm64 --jobs 1 -Xswiftc -num-threads -Xswiftc 1 --product "$product"
+    if [[ ! -x "$BIN_DIR/$product" || "$(lipo -archs "$BIN_DIR/$product")" != "arm64" ]]; then
+        echo "error: expected an arm64-only executable at $BIN_DIR/$product" >&2
+        exit 1
+    fi
+done
 
 # --- Icon (cached; delete build/cache to regenerate) ------------------------------------
 
@@ -85,8 +83,9 @@ fi
 
 echo "==> Assembling $APP_DIR"
 rm -rf "$APP_DIR"
-mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
-cp "$BINARY" "$APP_DIR/Contents/MacOS/$EXECUTABLE_NAME"
+mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" "$APP_DIR/Contents/Helpers"
+cp "$BIN_DIR/$EXECUTABLE_NAME" "$APP_DIR/Contents/MacOS/$EXECUTABLE_NAME"
+cp "$BIN_DIR/$HELPER_NAME" "$HELPER"
 cp "$ICON_CACHE" "$APP_DIR/Contents/Resources/AppIcon.icns"
 cp "$ROOT/LICENSE" "$APP_DIR/Contents/Resources/LICENSE"
 cp "$ROOT/THIRD_PARTY_NOTICES.md" "$APP_DIR/Contents/Resources/THIRD_PARTY_NOTICES.md"
@@ -150,6 +149,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 PLIST
 plutil -lint -s "$APP_DIR/Contents/Info.plist"
 
+# Debug symbols carry source paths from the build machine. This changes the files, so it has to come before signing.
+strip -S "$APP_DIR/Contents/MacOS/$EXECUTABLE_NAME" "$HELPER"
+
 # --- Sign ------------------------------------------------------------------------------
 
 source "$SCRIPT_DIR/lib/signing.sh"
@@ -184,14 +186,18 @@ if [[ -z "$identity" ]]; then
 fi
 
 display_identity="$(redact_identity_label "$identity" "$identity_label")"
+# Sign inside out. The stdio helper must never inherit the app's microphone or Apple Events entitlements.
 if is_developer_id_identity "$identity_label"; then
     plutil -lint -s "$ENTITLEMENTS_PLIST"
     echo "==> Signing with $display_identity (Hardened Runtime)"
-    codesign --force --deep --options runtime --timestamp --entitlements "$ENTITLEMENTS_PLIST" --sign "$identity" "$APP_DIR"
+    codesign --force --options runtime --timestamp --identifier "$BUNDLE_ID.mcp" --sign "$identity" "$HELPER"
+    codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS_PLIST" --sign "$identity" "$APP_DIR"
 else
     echo "==> Signing with $display_identity"
-    codesign --force --deep --sign "$identity" "$APP_DIR"
+    codesign --force --options runtime --identifier "$BUNDLE_ID.mcp" --sign "$identity" "$HELPER"
+    codesign --force --sign "$identity" "$APP_DIR"
 fi
+codesign --verify --strict "$HELPER"
 codesign --verify --deep --strict "$APP_DIR"
 
 # --- Install (optional) ----------------------------------------------------------------

@@ -3,6 +3,14 @@ import Combine
 import SwiftUI
 import GlideCore
 
+/// Outcome of the public skill start consent card shown on the command bar (spec v6 §8).
+enum SkillStartCardOutcome: Equatable {
+    case approved
+    case declined
+    case expired
+    case busy
+}
+
 /// The floating command bar: a non-activating panel that takes typing without making
 /// Glide the active app, so the user's frontmost app stays frontmost. Also the agent
 /// loop's `AgentUI`.
@@ -84,6 +92,42 @@ final class CommandPanelController: PanelPresenting {
     private var standbyConsentShownUptime: TimeInterval?
     private var standbyConsentTimeoutTask: Task<Void, Never>?
     private var standbyConsentCallbacks: (onTurnOn: () -> Void, onDownload: () -> Void, onCancel: (Bool) -> Void)?
+    /// Active public skill start consent card on the command bar (spec v6 §8).
+    private var skillStartContinuation: CheckedContinuation<SkillStartCardOutcome, Never>?
+    private var skillStartToken: UUID?
+    private var skillStartShownUptime: TimeInterval?
+    private var skillStartTimeoutTask: Task<Void, Never>?
+    private var wasKeyBeforeSkillStart = false
+    /// Verified skill candidates loaded for the local `/` filter in the bar.
+    private var loadedSkillCandidates: [SkillSlashCandidate] = []
+    private var skillLoadGeneration = 0
+    private var skillLoadTask: Task<Void, Never>?
+    private(set) var skillLaunchGeneration = 0
+    private(set) var isVerifyingSkill = false
+
+    func cancelSkillLaunch() {
+        skillLaunchGeneration &+= 1
+        isVerifyingSkill = false
+    }
+
+    func beginSkillLaunch() -> Int {
+        cancelSkillLaunch()
+        isVerifyingSkill = true
+        return skillLaunchGeneration
+    }
+
+    func finishSkillLaunch(_ generation: Int) {
+        if generation == skillLaunchGeneration { isVerifyingSkill = false }
+    }
+    /// Whether the skill launcher/review pipeline is configured (false in production until real readers exist).
+    var isSkillLauncherEnabled: @MainActor () -> Bool = { false }
+    /// Loads verified skills for the local `/` dropdown. Never triggers a model call.
+    var skillCandidatesProvider: @MainActor () async -> [SkillSlashCandidate]? = { nil }
+    /// Intercepts slash Enter and row click through `SkillCommandGate` while a skill works or waits for a decision.
+    var skillInputGate: @MainActor (_ input: String, _ source: InputSource) -> SkillCommandGate.Answer = { _, _ in .pass }
+    /// Opens the single private review path when the user picks a verified skill from `/` or presses Enter on one.
+    /// Returns true if the review opened (so the bar may clear the input); false keeps the input intact.
+    var onSkillSelectedFromSlash: (@MainActor (_ candidate: SkillSlashCandidate, _ args: String, _ rawInput: String, _ isStillCurrent: @escaping @MainActor () -> Bool) async -> Bool)?
     /// Monotonic counter incremented every time any question card is shown or hidden.
     /// Captured at standby utterance start so a question appearing and disappearing mid-utterance
     /// still invalidates the transcript even when both start and end tokens are nil.
@@ -359,6 +403,7 @@ final class CommandPanelController: PanelPresenting {
             .dropFirst()
             .sink { [weak self] input in
                 guard let self, !self.isTransitioningCaptureContent else { return }
+                self.updateSkillSlashForInput(input)
                 self.applyCaptureVisibility(input: input, contentChanged: self.isDecisionVisible() && input.isEmpty)
             }
             .store(in: &subscriptions)
@@ -379,6 +424,24 @@ final class CommandPanelController: PanelPresenting {
                 guard let self, !self.isTransitioningCaptureContent else { return }
                 let cleared = transcript?.isEmpty ?? true
                 self.applyCaptureVisibility(liveTranscript: .some(transcript), contentChanged: self.isDecisionVisible() && cleared)
+            }
+            .store(in: &subscriptions)
+
+        model.$settlingTranscript
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] transcript in
+                guard let self, !self.isTransitioningCaptureContent else { return }
+                self.applyCaptureVisibility(settlingTranscript: .some(transcript), contentChanged: true)
+            }
+            .store(in: &subscriptions)
+
+        model.$skillSlash
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] _ in
+                guard let self, !self.isTransitioningCaptureContent else { return }
+                self.applyCaptureVisibility(contentChanged: true)
             }
             .store(in: &subscriptions)
 
@@ -435,7 +498,33 @@ final class CommandPanelController: PanelPresenting {
 
     private func isDecisionVisible(surface: CommandBarSurface? = nil) -> Bool {
         hasPendingConfirmation || model.confirmation != nil || model.appleSpeechRequestID != nil
-            || model.standbyConsentCard != nil || model.handoverOffer != nil || (surface ?? model.surface) == .confirming
+            || model.standbyConsentCard != nil || model.skillStartCard != nil
+            || model.handoverOffer != nil || (surface ?? model.surface) == .confirming
+    }
+
+    /// True while the bar shows or holds a local `/` skill filter, suggestions, or explicit skill command
+    /// (in the input field, live transcript, or settling transcript). Always hidden from capture per §8.
+    private func hasPrivateSkillSlashContent(input: String? = nil,
+                                             liveTranscript: String?? = nil,
+                                             settlingTranscript: String?? = nil) -> Bool {
+        if model.skillSlash.isVisible || model.skillSlash.notice != nil {
+            return true
+        }
+        let currentInput = input ?? model.input
+        if containsPrivateSkillCommand(currentInput) {
+            return true
+        }
+        if let live = liveTranscript ?? model.liveTranscript, containsPrivateSkillCommand(live) {
+            return true
+        }
+        if let settling = settlingTranscript ?? model.settlingTranscript, containsPrivateSkillCommand(settling) {
+            return true
+        }
+        return false
+    }
+
+    private func containsPrivateSkillCommand(_ text: String) -> Bool {
+        !text.isEmpty && SkillInvocationParser.isSkillCommand(text, startsSkills: isSkillLauncherEnabled())
     }
 
     /// True while the action confirmation card's steer row holds or is receiving private bar text
@@ -459,13 +548,16 @@ final class CommandPanelController: PanelPresenting {
                                    input: String? = nil,
                                    isListening: Bool? = nil,
                                    liveTranscript: String?? = nil,
+                                   settlingTranscript: String?? = nil,
                                    isComposingText: Bool? = nil) -> NSWindow.SharingType {
         let effectiveBarAllowed = barAllowed ?? studioMode.showCommandBarInCapture
         let effectiveConfirmationAllowed = confirmationAllowed ?? studioMode.showConfirmationInCapture
+        let privateSkill = hasPrivateSkillSlashContent(input: input, liveTranscript: liveTranscript, settlingTranscript: settlingTranscript)
         if decision {
             guard effectiveConfirmationAllowed else { return .none }
-            let fieldlessDecision = isAppleSpeech ?? (model.appleSpeechRequestID != nil || model.standbyConsentCard != nil)
+            let fieldlessDecision = isAppleSpeech ?? (model.appleSpeechRequestID != nil || model.standbyConsentCard != nil || model.skillStartCard != nil)
             let handover = isHandover ?? (model.handoverOffer != nil)
+            if !fieldlessDecision && privateSkill { return .none }
             if !fieldlessDecision,
                !effectiveBarAllowed,
                hasPrivateBarContentOnConfirmation(input: input,
@@ -476,6 +568,11 @@ final class CommandPanelController: PanelPresenting {
             }
             _ = handover
             return .readOnly
+        }
+        // Skill `/` suggestions, names, and explicit skill commands are always hidden from capture,
+        // even when the bar itself is shown (spec v6 §8).
+        if privateSkill {
+            return .none
         }
         return effectiveBarAllowed ? .readOnly : .none
     }
@@ -510,6 +607,7 @@ final class CommandPanelController: PanelPresenting {
                                         input: String? = nil,
                                         isListening: Bool? = nil,
                                         liveTranscript: String?? = nil,
+                                        settlingTranscript: String?? = nil,
                                         isComposingText: Bool? = nil,
                                         contentChanged: Bool = false) {
         let decision = isDecisionVisible(surface: surface)
@@ -519,6 +617,7 @@ final class CommandPanelController: PanelPresenting {
                                        input: input,
                                        isListening: isListening,
                                        liveTranscript: liveTranscript,
+                                       settlingTranscript: settlingTranscript,
                                        isComposingText: isComposingText)
         if target == .none {
             hidePanelFromCaptureImmediately()
@@ -539,6 +638,7 @@ final class CommandPanelController: PanelPresenting {
                                            input: input,
                                            isListening: isListening,
                                            liveTranscript: liveTranscript,
+                                           settlingTranscript: settlingTranscript,
                                            isComposingText: isComposingText)
     }
 
@@ -586,6 +686,7 @@ final class CommandPanelController: PanelPresenting {
                                                     input: String? = nil,
                                                     isListening: Bool? = nil,
                                                     liveTranscript: String?? = nil,
+                                                    settlingTranscript: String?? = nil,
                                                     isComposingText: Bool? = nil) {
         let effectiveBarAllowed = barAllowed ?? studioMode.showCommandBarInCapture
         let effectiveConfirmationAllowed = confirmationAllowed ?? studioMode.showConfirmationInCapture
@@ -598,6 +699,7 @@ final class CommandPanelController: PanelPresenting {
                                        input: input,
                                        isListening: isListening,
                                        liveTranscript: liveTranscript,
+                                       settlingTranscript: settlingTranscript,
                                        isComposingText: isComposingText)
         let isHiddenTarget = target == .none
         let showsPrivate = hasConfirmation
@@ -615,12 +717,29 @@ final class CommandPanelController: PanelPresenting {
                                                input: input,
                                                isListening: isListening,
                                                liveTranscript: liveTranscript,
+                                               settlingTranscript: settlingTranscript,
                                                isComposingText: isComposingText)
         let showsHandoverPrivate = hasHandover
             && handoverTarget == .none
             && (effectiveActive || effectiveBarAllowed || effectiveConfirmationAllowed)
         if model.handoverPrivateInCapture != showsHandoverPrivate {
             model.handoverPrivateInCapture = showsHandoverPrivate
+        }
+        let hasSkillStart = skillStartContinuation != nil || skillStartToken != nil || model.skillStartCard != nil
+        let skillStartTarget = targetSharingType(forDecision: true,
+                                                 isAppleSpeech: true,
+                                                 barAllowed: effectiveBarAllowed,
+                                                 confirmationAllowed: effectiveConfirmationAllowed,
+                                                 input: input,
+                                                 isListening: isListening,
+                                                 liveTranscript: liveTranscript,
+                                                 settlingTranscript: settlingTranscript,
+                                                 isComposingText: isComposingText)
+        let showsSkillStartPrivate = hasSkillStart
+            && skillStartTarget == .none
+            && (effectiveActive || effectiveBarAllowed || effectiveConfirmationAllowed)
+        if model.skillStartCard != nil, model.skillStartCard?.privateInCapture != showsSkillStartPrivate {
+            model.skillStartCard?.privateInCapture = showsSkillStartPrivate
         }
     }
 
@@ -672,6 +791,7 @@ final class CommandPanelController: PanelPresenting {
         model.onEscape = { [weak self] in self?.handleEscape() }
         model.onStop = { [weak self] in
             guard let self else { return }
+            self.cancelSkillLaunch()
             // Stopping answers a pending confirmation with no (the task ends either way), and withdraws the Apple Speech
             // card (nothing saved: the answer stays undecided).
             if self.model.handoverOffer != nil && (self.model.isListening || self.model.clipStatus != nil) {
@@ -680,6 +800,7 @@ final class CommandPanelController: PanelPresenting {
             self.resolveConfirmation(false, restoreFocus: false)
             self.cancelAppleSpeechConsent()
             self.cancelStandbyConsent()
+            self.resolveSkillStartConsent(.declined, restoreFocus: false)
             self.resolveHandover(.stop, restoreFocus: false)
             self.delegate?.panelRequestedStop()
         }
@@ -729,6 +850,10 @@ final class CommandPanelController: PanelPresenting {
         }
         model.onAppleSpeechAnswer = { [weak self] id, choice in self?.answerAppleSpeechConsent(id, choice: choice) }
         model.onStandbyConsentAnswer = { [weak self] id, choice in self?.answerStandbyConsent(id, choice: choice) }
+        model.onSkillStartAnswer = { [weak self] id, approved in self?.answerSkillStartConsent(id, approved: approved) }
+        model.onSkillSlashSelect = { [weak self] candidate in self?.selectSkillFromSlashRow(candidate) }
+        model.onSkillSlashMove = { [weak self] delta in self?.moveSkillSlashSelection(by: delta) ?? false }
+        model.onSkillSlashTab = { [weak self] in self?.autocompleteSkillSlash() ?? false }
         model.onHandoverAnswer = { [weak self] id, choice in self?.answerHandover(id, choice: choice) }
         model.onPermissionPrimaryAction = { [weak self] notice in self?.onPermissionPrimaryAction?(notice) }
         model.onPermissionSecondaryAction = { [weak self] notice in self?.onPermissionSecondaryAction?(notice) }
@@ -784,11 +909,12 @@ final class CommandPanelController: PanelPresenting {
         model.onStop()
     }
 
-    /// A confirmation, handover card, Apple Speech card, or Standby card is waiting for an answer
+    /// A confirmation, handover card, Apple Speech card, Standby card, or Skill Start card is waiting for an answer
     /// (the shortcut then focuses the bar instead of hiding it, and nothing hides it by itself).
     var hasPendingConfirmation: Bool {
         confirmContinuation != nil || confirmToken != nil || model.appleSpeechRequestID != nil
             || model.standbyConsentCard != nil
+            || skillStartContinuation != nil || skillStartToken != nil || model.skillStartCard != nil
             || handoverContinuation != nil || handoverToken != nil || model.handoverOffer != nil
     }
 
@@ -797,6 +923,11 @@ final class CommandPanelController: PanelPresenting {
 
     /// The first-enable Standby card is waiting (C1).
     var hasPendingStandbyConsent: Bool { model.standbyConsentCard != nil }
+
+    /// The public skill start consent card is waiting on the bar (spec v6 §8).
+    var hasPendingSkillStartConsent: Bool {
+        skillStartContinuation != nil || skillStartToken != nil || model.skillStartCard != nil
+    }
 
     /// The card asking whether another AI may finish a rate-limited task is waiting (Preview 10).
     var hasPendingHandover: Bool {
@@ -819,6 +950,10 @@ final class CommandPanelController: PanelPresenting {
         if let id = model.standbyConsentCard?.id {
             return StandbyQuestionToken(kind: .standbyConsent, id: id)
         }
+        if let id = skillStartToken ?? model.skillStartCard?.id,
+           skillStartContinuation != nil || model.skillStartCard != nil {
+            return StandbyQuestionToken(kind: .skillStartConsent, id: id)
+        }
         return nil
     }
 
@@ -828,6 +963,7 @@ final class CommandPanelController: PanelPresenting {
     }
 
     private func noteQuestionVisibilityChanged() {
+        cancelSkillLaunch()
         questionChangeCounter &+= 1
     }
 
@@ -850,6 +986,8 @@ final class CommandPanelController: PanelPresenting {
             cancelAppleSpeechConsent()
         case .standbyConsent:
             cancelStandbyConsent(cancelDownload: true)
+        case .skillStartConsent:
+            resolveSkillStartConsent(.declined)
         }
     }
 
@@ -866,6 +1004,8 @@ final class CommandPanelController: PanelPresenting {
             model.appleSpeechVoiceRefusal = message
         case .standbyConsent:
             model.standbyConsentCard?.voiceRefusal = message
+        case .skillStartConsent:
+            model.skillStartCard?.voiceRefusal = message
         }
     }
 
@@ -935,6 +1075,7 @@ final class CommandPanelController: PanelPresenting {
         // A download started on the standby card goes on, but the card closes: a question left open behind a hidden bar would
         // keep the shortcut from listening. "Turn on standby" shows the card again with the progress.
         cancelStandbyConsent(cancelDownload: false)
+        resolveSkillStartConsent(.declined, restoreFocus: false)
         if model.handoverOffer != nil {
             suppressAutoShowForHandoverDecline = true
             resolveHandover(.stop, restoreFocus: false)
@@ -1532,9 +1673,10 @@ final class CommandPanelController: PanelPresenting {
         let wasKey = confirmContinuation != nil ? wasKeyBeforeConfirm : (isVisible && isKey)
         isTransitioningCaptureContent = true
         resolveConfirmation(false, restoreFocus: false, forReplacement: true)
-        // One card at a time: the question replaces the Apple Speech or Standby card (withdrawn, nothing saved).
+        // One card at a time: the question replaces the Apple Speech, Standby, or Skill Start card.
         cancelAppleSpeechConsent(forReplacement: true)
         cancelStandbyConsent(forReplacement: true)
+        resolveSkillStartConsent(.declined, restoreFocus: false, forReplacement: true)
         resolveHandover(.stop, restoreFocus: false, forReplacement: true)
         let token = UUID()
         let shownAt = uptime()
@@ -1712,10 +1854,14 @@ final class CommandPanelController: PanelPresenting {
 
     private func handleReturn() {
         let text = model.input.trimmingCharacters(in: .whitespacesAndNewlines)
-        // The Apple Speech and Standby cards have no field: Return never allows, declines or sends.
+        // The Apple Speech, Standby, and Skill Start cards have no field: Return never allows, declines or sends.
         if model.appleSpeechRequestID != nil { return }
         if model.standbyConsentCard != nil {
             model.standbyConsentCard?.attemptRefused = true
+            return
+        }
+        if model.skillStartCard != nil {
+            model.skillStartCard?.attemptRefused = true
             return
         }
         // The handover card has no field: Return NEVER approves. Only an unmodified Return on focused Stop stops.
@@ -1744,6 +1890,10 @@ final class CommandPanelController: PanelPresenting {
                 return
             }
             guard text.isEmpty else {
+                guard !containsPrivateSkillCommand(model.input) else {
+                    model.confirmationAttemptRefused = true
+                    return
+                }
                 // Typed words answer the card as a steer, never as a yes: decline it, then send them.
                 model.input = ""
                 resolveConfirmation(false, restoreFocus: false)
@@ -1790,6 +1940,11 @@ final class CommandPanelController: PanelPresenting {
         // A picked model is still being checked: Return and Send keep the words in the field (and the keyboard).
         guard !isCheckingModel else { return }
         guard !text.isEmpty else { return }
+        // Local `/` skill command: handled before alias expansion and model submission, never losing `input` on refusal.
+        if isSkillLauncherEnabled(), SkillInvocationParser.isSlashInput(model.input) {
+            handleSkillSlashReturn()
+            return
+        }
         // Words put back for the user and not edited since, while the key, account or server changed again: they never
         // go to that one (the agent would only learn of the change once the task started). They go, as with
         // `connectionChanged`, and the bar says why.
@@ -1804,7 +1959,7 @@ final class CommandPanelController: PanelPresenting {
         restoredForPreviousConnection = nil
         model.input = ""
         // A steer joins the conversation right away (the agent reads it at its next step).
-        if model.phase.isBusy { model.append(.user, text, isSteer: true) }
+        if model.phase.isBusy, !containsPrivateSkillCommand(text) { model.append(.user, text, isSteer: true) }
         model.errorDismissed = true
         if model.permissionNotice != nil { model.permissionNotice = nil }
         delegate?.panelSubmitted(text)
@@ -1837,12 +1992,21 @@ final class CommandPanelController: PanelPresenting {
             cancelStandbyConsent(cancelDownload: true)
             return
         }
+        if model.skillStartCard != nil {
+            resolveSkillStartConsent(.declined)
+            return
+        }
         // The handover card stops immediately on Escape (nothing goes to the successor), and ends any active recording.
         if model.handoverOffer != nil {
             if model.isListening || model.clipStatus != nil {
                 delegate?.panelCancelledVoice()
             }
             resolveHandover(.stop)
+            return
+        }
+        // Dismiss the local `/` skill list WITHOUT losing `model.input`.
+        if confirmContinuation == nil, model.isShowingSkillSlash {
+            dismissSkillSlashList(byEscape: true)
             return
         }
         // A confirmation is answered first. Then the microphone goes off: a model check may have started by itself
@@ -1926,6 +2090,9 @@ final class CommandPanelController: PanelPresenting {
     private func handleConfirmationEvent(_ event: NSEvent) -> Bool {
         if model.handoverOffer != nil, let id = handoverToken, isKey, model.surface == .confirming {
             return handleHandoverEvent(event, id: id)
+        }
+        if model.skillStartCard != nil, let id = skillStartToken, isKey, model.surface == .confirming {
+            return handleSkillStartEvent(event, id: id)
         }
         guard confirmContinuation != nil, let id = confirmToken, isKey, model.surface == .confirming else { return false }
         if event.type == .leftMouseDown, model.confirmationFocus != nil { model.confirmationFocus = nil }
@@ -2107,6 +2274,7 @@ final class CommandPanelController: PanelPresenting {
         resolveConfirmation(false, restoreFocus: false, forReplacement: true)
         cancelAppleSpeechConsent(forReplacement: true)
         cancelStandbyConsent(forReplacement: true)
+        resolveSkillStartConsent(.declined, restoreFocus: false, forReplacement: true)
         resolveHandover(.stop, restoreFocus: false, forReplacement: true)
 
         let token = UUID()
@@ -2371,7 +2539,8 @@ final class CommandPanelController: PanelPresenting {
             break
         }
         if let id = model.appleSpeechRequestID { return id }
-        guard confirmContinuation == nil, handoverContinuation == nil else { return nil }
+        guard confirmContinuation == nil, handoverContinuation == nil,
+              skillStartContinuation == nil, model.skillStartCard == nil else { return nil }
         let wasKey = isVisible && isKey
         let id = UUID()
         let decisionTarget = targetSharingType(forDecision: true, isAppleSpeech: true)
@@ -2486,6 +2655,7 @@ final class CommandPanelController: PanelPresenting {
             return existing.id
         }
         guard confirmContinuation == nil, model.appleSpeechRequestID == nil,
+              skillStartContinuation == nil, model.skillStartCard == nil,
               handoverContinuation == nil, model.handoverOffer == nil else { return nil }
         let wasKey = isVisible && isKey
         let id = UUID()
@@ -2607,6 +2777,441 @@ final class CommandPanelController: PanelPresenting {
             standbyConsentTimeoutTask = nil
             cancelStandbyConsent(cancelDownload: false)
             onTurnOn?()
+        }
+    }
+
+    // MARK: - Skill Start Consent Card (§8) & Local `/` Slash Picker (Preview 11, ticket 14)
+
+    /// Shows the public skill start consent card on the command bar (spec v6 §8).
+    /// Hidden from external capture by default (`sharingType = .none`). Even when capturing questions is allowed,
+    /// displays only fixed action name, source type, and material count — never names, arguments, secrets, or values.
+    /// Never replaces another open question card: refuses immediately with `.declined`.
+    /// - Parameter opensReview: asks only whether to open the review of a start that an agent asked for.
+    func askSkillStartConsent(summary: SkillPublicSummary, opensReview: Bool = false) async -> SkillStartCardOutcome {
+        if Task.isCancelled { return .declined }
+        guard !hasPendingConfirmation else { return .busy }
+        let decisionTarget = targetSharingType(forDecision: true, isAppleSpeech: true)
+        let barTarget = targetSharingType(forDecision: false)
+        if decisionTarget == .none || barTarget == .none || hasPrivateSkillSlashContent() {
+            hidePanelFromCaptureImmediately()
+        }
+        let wasKey = isVisible && isKey
+        isTransitioningCaptureContent = true
+        dismissSkillSlashList(byEscape: false)
+
+        let token = UUID()
+        let shownAt = uptime()
+        skillStartToken = token
+        wasKeyBeforeSkillStart = wasKey
+        skillStartShownUptime = shownAt
+        model.skillStartFocus = nil
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            model.skillStartCard = SkillStartConsentCard(id: token, summary: summary, opensReview: opensReview)
+        }
+        noteQuestionVisibilityChanged()
+        isTransitioningCaptureContent = false
+        applyCaptureVisibility(contentChanged: true)
+        if wasKey { focusInput() } else { show() }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard !Task.isCancelled, skillStartToken == token else {
+                    if skillStartToken == token {
+                        resolveSkillStartConsent(.declined, restoreFocus: false)
+                    }
+                    continuation.resume(returning: .declined)
+                    return
+                }
+                skillStartContinuation = continuation
+                let timeout = max(0, confirmationTimeout)
+                let sleep = sleepForConfirmationTimeout
+                skillStartTimeoutTask = Task { @MainActor [weak self] in
+                    do { try await sleep(timeout) } catch { return }
+                    guard let self, !Task.isCancelled, self.skillStartToken == token else { return }
+                    self.resolveSkillStartConsent(.expired)
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self, self.skillStartToken == token else { return }
+                self.resolveSkillStartConsent(.declined, restoreFocus: false)
+            }
+        }
+    }
+
+    /// Withdraws any pending skill start card immediately as `.declined`.
+    func cancelSkillStartConsent(forReplacement: Bool = false) {
+        resolveSkillStartConsent(.declined, restoreFocus: false, forReplacement: forReplacement)
+    }
+
+    /// Tab, Space, Return, and Escape on the skill start consent card. Return NEVER approves.
+    private func handleSkillStartEvent(_ event: NSEvent, id: UUID) -> Bool {
+        if event.type == .leftMouseDown, model.skillStartFocus != nil { model.skillStartFocus = nil }
+        guard event.type == .keyDown else { return false }
+        let mods = event.modifierFlags.intersection([.command, .control, .option])
+        if event.keyCode == 48, mods.isEmpty {
+            moveSkillStartFocus(back: event.modifierFlags.contains(.shift))
+            return true
+        }
+        if event.keyCode == 36 || event.keyCode == 76 {
+            handleReturn()
+            return true
+        }
+        if event.keyCode == 53, mods.isEmpty {
+            handleEscape()
+            return true
+        }
+        if event.keyCode == 49, mods.isEmpty {
+            guard !event.isARepeat, let button = model.skillStartFocus else { return true }
+            answerSkillStartConsent(id, approved: button == .start)
+            return true
+        }
+        // Keep Cmd shortcuts (Cmd+Q, Cmd+,) working; swallow plain typing on this fieldless card.
+        return mods.isEmpty
+    }
+
+    private func moveSkillStartFocus(back: Bool) {
+        let stops = SkillStartConsentButton.allCases
+        let next: SkillStartConsentButton
+        if let current = model.skillStartFocus, let index = stops.firstIndex(of: current) {
+            next = stops[(index + (back ? stops.count - 1 : 1)) % stops.count]
+        } else {
+            next = back ? stops[stops.count - 1] : stops[0]
+        }
+        model.skillStartFocus = next
+    }
+
+    private func answerSkillStartConsent(_ id: UUID, approved: Bool) {
+        guard skillStartContinuation != nil || model.skillStartCard != nil,
+              skillStartToken == id || model.skillStartCard?.id == id else { return }
+        let rawEvent = currentInputEvent()
+        if let rawEvent, UISyntheticInputFilter.isSynthetic(rawEvent) {
+            if approved, model.skillStartCard != nil { model.skillStartCard?.attemptRefused = true }
+            return
+        }
+        guard approved else {
+            resolveSkillStartConsent(.declined)
+            return
+        }
+        let now = uptime()
+        if let shownAt = skillStartShownUptime,
+           ActionConfirmationInput.isExpired(shownAt: shownAt, now: now, timeout: confirmationTimeout) {
+            resolveSkillStartConsent(.expired)
+            return
+        }
+        guard isVisible,
+              model.surface == .confirming,
+              confirmContinuation == nil,
+              model.appleSpeechRequestID == nil,
+              model.standbyConsentCard == nil,
+              model.handoverOffer == nil,
+              let shownAt = skillStartShownUptime,
+              DeliberateDecisionInput.admits(
+                  rawEvent.map(DeliberateDecisionInput.init(event:)),
+                  shownAt: shownAt,
+                  now: now,
+                  voiceOver: isVoiceOverRunning(),
+                  minimumAge: Self.confirmReturnDelay
+              ) else {
+            model.skillStartCard?.attemptRefused = true
+            return
+        }
+        resolveSkillStartConsent(.approved)
+    }
+
+    private func resolveSkillStartConsent(_ outcome: SkillStartCardOutcome,
+                                          restoreFocus: Bool = true,
+                                          forReplacement: Bool = false) {
+        skillStartTimeoutTask?.cancel()
+        skillStartTimeoutTask = nil
+        let continuation = skillStartContinuation
+        let hadCard = continuation != nil || skillStartToken != nil || model.skillStartCard != nil
+        let otherDecision = confirmContinuation != nil || model.appleSpeechRequestID != nil
+            || model.standbyConsentCard != nil || model.handoverOffer != nil
+        if !forReplacement, hadCard,
+           targetSharingType(forDecision: otherDecision, isAppleSpeech: model.appleSpeechRequestID != nil || model.standbyConsentCard != nil) == .none {
+            hidePanelFromCaptureImmediately()
+        }
+        if !forReplacement, hadCard {
+            isTransitioningCaptureContent = true
+        }
+        if hadCard {
+            decisionClearedUptime = uptime()
+            noteQuestionVisibilityChanged()
+        }
+        skillStartContinuation = nil
+        skillStartToken = nil
+        skillStartShownUptime = nil
+        if model.skillStartFocus != nil { model.skillStartFocus = nil }
+        if model.skillStartCard != nil { model.skillStartCard = nil }
+        if !forReplacement {
+            if hadCard {
+                isTransitioningCaptureContent = false
+                applyCaptureVisibility(contentChanged: true)
+            } else {
+                applyCaptureVisibility()
+            }
+        }
+        guard let continuation else { return }
+        continuation.resume(returning: outcome)
+        if restoreFocus && (outcome == .approved || !wasKeyBeforeSkillStart) { resignKeyFocus() }
+    }
+
+    // MARK: - Local `/` skill list
+
+    /// Refreshes verified skill candidates from the store for the local `/` picker.
+    func refreshSkillCandidatesNow() async {
+        skillLoadGeneration += 1
+        let gen = skillLoadGeneration
+        guard isSkillLauncherEnabled(), let loaded = await skillCandidatesProvider() else {
+            if gen == skillLoadGeneration { loadedSkillCandidates = [] }
+            return
+        }
+        guard gen == skillLoadGeneration,
+              isSkillLauncherEnabled(),
+              !hasPendingConfirmation,
+              SkillInvocationParser.isSlashInput(model.input),
+              !model.skillSlash.isDismissedByEscape else {
+            if gen == skillLoadGeneration { loadedSkillCandidates = loaded }
+            return
+        }
+        loadedSkillCandidates = loaded
+        applySkillSlashFilter(for: model.input)
+    }
+
+    private func updateSkillSlashForInput(_ input: String) {
+        cancelSkillLaunch()
+        if containsPrivateSkillCommand(input) {
+            hidePanelFromCaptureImmediately()
+        }
+        guard isSkillLauncherEnabled(), !hasPendingConfirmation, SkillInvocationParser.isSlashInput(input) else {
+            if model.skillSlash.isVisible || model.skillSlash.isDismissedByEscape || model.skillSlash.notice != nil {
+                hidePanelFromCaptureImmediately()
+                model.skillSlash = SkillSlashListState()
+            }
+            return
+        }
+        let wasVisible = model.skillSlash.isVisible
+        if !wasVisible {
+            // A previous opening may have shown a revision that is no longer approved.
+            loadedSkillCandidates = []
+            skillLoadTask?.cancel()
+            skillLoadTask = Task { @MainActor [weak self] in
+                guard !Task.isCancelled else { return }
+                await self?.refreshSkillCandidatesNow()
+                if !Task.isCancelled { self?.skillLoadTask = nil }
+            }
+        }
+        model.skillSlash.isDismissedByEscape = false
+        applySkillSlashFilter(for: input)
+    }
+
+    private func applySkillSlashFilter(for input: String) {
+        guard let parts = SkillInvocationParser.slashTokenAndArgs(in: input) else {
+            model.skillSlash = SkillSlashListState()
+            return
+        }
+        let nameToken = parts.namePart
+        // Hide immediately before drawing skill names/descriptions.
+        hidePanelFromCaptureImmediately()
+        var next = SkillSlashListState()
+        next.isVisible = true
+        if SkillInvocationParser.looksLikePath(nameToken) {
+            next.items = []
+            next.notice = Self.describeSkillRefusal(.path)
+        } else {
+            let filtered = SkillInvocationParser.filter(loadedSkillCandidates, forInput: input)
+            let hasExactMatch = filtered.contains { $0.name.lowercased() == nameToken.lowercased() }
+            if !hasExactMatch && SkillInvocationParser.isShelfReference(nameToken) {
+                next.items = []
+                next.notice = Self.describeSkillRefusal(.shelfReference)
+            } else {
+                next.items = filtered
+                // Default highlight is NOT an explicit selection (`selectedIndex == nil`).
+                // Preserve selection only when the user already picked an item that remains visible.
+                if let current = model.skillSlash.selectedItem,
+                   let keptIndex = filtered.firstIndex(where: { $0.name == current.name }) {
+                    next.selectedIndex = keptIndex
+                } else {
+                    next.selectedIndex = nil
+                }
+                if filtered.isEmpty && !nameToken.isEmpty {
+                    next.notice = Self.describeSkillRefusal(.unknown(nameToken))
+                }
+            }
+        }
+        model.skillSlash = next
+    }
+
+    func dismissSkillSlashList(byEscape: Bool) {
+        cancelSkillLaunch()
+        guard model.skillSlash.isVisible || model.skillSlash.notice != nil || model.skillSlash.isDismissedByEscape != byEscape else { return }
+        // Hide before mutating view contents if private content is still present or transitioning.
+        if hasPrivateSkillSlashContent() {
+            hidePanelFromCaptureImmediately()
+        }
+        let previousTransition = isTransitioningCaptureContent
+        isTransitioningCaptureContent = true
+        var next = model.skillSlash
+        next.isVisible = false
+        next.selectedIndex = nil
+        next.notice = nil
+        next.isDismissedByEscape = byEscape
+        model.skillSlash = next
+        isTransitioningCaptureContent = previousTransition
+        if !previousTransition {
+            applyCaptureVisibility(contentChanged: true)
+        }
+    }
+
+    /// Moves the explicit selection in the local `/` list without altering `model.input`.
+    @discardableResult
+    func moveSkillSlashSelection(by delta: Int) -> Bool {
+        guard model.isShowingSkillSlash, !model.skillSlash.items.isEmpty else { return false }
+        let count = model.skillSlash.items.count
+        let nextIndex: Int
+        if let current = model.skillSlash.selectedIndex {
+            nextIndex = max(0, min(count - 1, current + delta))
+        } else {
+            nextIndex = delta >= 0 ? 0 : count - 1
+        }
+        if model.skillSlash.selectedIndex != nextIndex {
+            model.skillSlash.notice = nil
+            model.skillSlash.selectedIndex = nextIndex
+        }
+        return true
+    }
+
+    /// Autocompletes the selected (or first) skill's `/name ` while keeping trailing arguments verbatim.
+    @discardableResult
+    func autocompleteSkillSlash() -> Bool {
+        guard model.isShowingSkillSlash, !model.skillSlash.items.isEmpty else { return false }
+        guard let target = model.skillSlash.selectedItem ?? model.skillSlash.items.first else { return false }
+        let completed = SkillInvocationParser.autocomplete(target, in: model.input)
+        model.input = completed
+        dismissSkillSlashList(byEscape: false)
+        if let field = model.textField, let editor = field.currentEditor() {
+            let afterName = completed.firstIndex(where: { $0.isWhitespace })
+                .map { completed.distance(from: completed.startIndex, to: completed.index(after: $0)) }
+                ?? completed.count
+            editor.selectedRange = NSRange(location: min(afterName, field.stringValue.count), length: 0)
+        }
+        return true
+    }
+
+    private func interceptSlashWithSkillGate(_ rawInput: String) -> Bool {
+        let answer = skillInputGate(rawInput, .typed)
+        guard answer != .pass else { return false }
+        hidePanelFromCaptureImmediately()
+        model.input = ""
+        dismissSkillSlashList(byEscape: false)
+        if answer == .held {
+            showLocalFeedback(L10n.tr("skills.run.bar_paused"), error: false)
+        }
+        resignKeyFocus()
+        return true
+    }
+
+    private func selectSkillFromSlashRow(_ candidate: SkillSlashCandidate) {
+        let currentInput = model.input
+        let rawInput = currentInput.trimmingCharacters(in: .whitespacesAndNewlines) == "/" ? "/\(candidate.name)" : currentInput
+        if interceptSlashWithSkillGate(rawInput) { return }
+        guard model.isShowingSkillSlash, model.skillSlash.items.contains(where: { $0.isSameRevision(as: candidate) }),
+              let parts = SkillInvocationParser.slashTokenAndArgs(in: currentInput) else { return }
+        openSkillFromSlash(candidate, args: parts.args, rawInput: currentInput)
+    }
+
+    private func handleSkillSlashReturn() {
+        let rawInput = model.input
+        if interceptSlashWithSkillGate(rawInput) { return }
+        // Return may arrive in the same event loop turn as a pasted command.
+        if let loading = skillLoadTask {
+            let generation = beginSkillLaunch()
+            Task { @MainActor [weak self] in
+                await loading.value
+                guard let self, skillLaunchGeneration == generation else { return }
+                finishSkillLaunch(generation)
+                guard !loading.isCancelled, !hasPendingConfirmation, model.input.utf8.elementsEqual(rawInput.utf8) else { return }
+                handleSkillSlashReturn()
+            }
+            return
+        }
+        // Default highlight is NOT a selection: only an explicit arrow pick is passed here.
+        let selected = model.isShowingSkillSlash ? model.skillSlash.selectedItem : nil
+        let resolution = SkillInvocationParser.resolve(rawInput, candidates: loadedSkillCandidates, selectedFromList: selected)
+        switch resolution {
+        case .notSkillCommand:
+            return
+        case .selected(let candidate, let args):
+            openSkillFromSlash(candidate, args: args, rawInput: rawInput)
+        case .refused(let refusal):
+            // Keep `model.input` intact on every refusal (path, Shelf ref, typo, ambiguous, question, too long).
+            hidePanelFromCaptureImmediately()
+            var next = model.skillSlash
+            next.isVisible = true
+            next.isDismissedByEscape = false
+            next.notice = Self.describeSkillRefusal(refusal)
+            model.skillSlash = next
+        }
+    }
+
+    private func openSkillFromSlash(_ candidate: SkillSlashCandidate, args: String, rawInput: String) {
+        guard let handler = onSkillSelectedFromSlash else {
+            hidePanelFromCaptureImmediately()
+            var next = model.skillSlash
+            next.isVisible = true
+            next.notice = Self.describeSkillRefusal(.unavailable)
+            model.skillSlash = next
+            return
+        }
+        let launchGen = beginSkillLaunch()
+        let isStillCurrent: @MainActor () -> Bool = { [weak self] in
+            guard let self else { return false }
+            return self.skillLaunchGeneration == launchGen
+                && self.model.input.utf8.elementsEqual(rawInput.utf8)
+                && !self.hasPendingConfirmation
+        }
+        Task { @MainActor [weak self] in
+            defer { self?.finishSkillLaunch(launchGen) }
+            guard isStillCurrent() else { return }
+            let opened = await handler(candidate, args, rawInput, isStillCurrent)
+            guard let self, isStillCurrent() else { return }
+            if opened {
+                self.hidePanelFromCaptureImmediately()
+                self.model.input = ""
+                self.dismissSkillSlashList(byEscape: false)
+                self.resignKeyFocus()
+            }
+        }
+    }
+
+    /// Refusal texts never echo private skill names, user input, or matching candidate lists.
+    static func describeSkillRefusal(_ refusal: SkillInvocationRefusal) -> String {
+        switch refusal {
+        case .path:
+            return L10n.tr("skills.slash.error.path")
+        case .shelfReference:
+            return L10n.tr("skills.slash.error.shelf")
+        case .questionNotAllowed:
+            return L10n.tr("skills.slash.error.question")
+        case .unknown(let name):
+            if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return L10n.tr("skills.slash.error.empty")
+            }
+            return L10n.tr("skills.slash.error.unknown")
+        case .ambiguous:
+            return L10n.tr("skills.slash.error.ambiguous")
+        case .aliasNotAllowed:
+            return L10n.tr("skills.slash.error.alias")
+        case .unavailable:
+            return L10n.tr("skills.slash.error.unavailable")
+        case .busy:
+            return L10n.tr("skills.run.not_started.busy")
+        case .changed:
+            return L10n.tr("skills.run.not_started.changed")
+        case .tooLong(let bytes, let limit):
+            return L10n.format("skills.review.status.too_long", String(bytes), String(limit))
         }
     }
 

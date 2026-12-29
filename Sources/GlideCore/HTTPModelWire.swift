@@ -41,14 +41,18 @@ enum HTTPModelHistory {
     /// Replaces screenshots for models that can't read images.
     static let imageUnsupportedNote = "(A screenshot was taken but this model can't see images; use the element list.)"
 
-    /// `blocks` with every screenshot replaced by `imageUnsupportedNote`.
+    /// `blocks` with every screenshot replaced by `imageUnsupportedNote`. The block of an agent's task then says so too.
     static func withoutImages(_ blocks: [HTTPChatMessage.Block]) -> [HTTPChatMessage.Block] {
-        blocks.map { if case .jpeg = $0 { return .text(imageUnsupportedNote) } else { return $0 } }
+        var result: [HTTPChatMessage.Block] = blocks.map { if case .jpeg = $0 { return .text(imageUnsupportedNote) } else { return $0 } }
+        if case let .text(text)? = result.first, TurnMessage.startsAgentTask(text) {
+            result[0] = .text(TurnMessage.withoutImages(text))
+        }
+        return result
     }
 
     /// `history` with every screenshot replaced by `imageUnsupportedNote`.
     static func withoutImages(_ history: [HTTPChatMessage]) -> [HTTPChatMessage] {
-        history.map { HTTPChatMessage(role: $0.role, blocks: withoutImages($0.blocks)) }
+        history.map { $0.role == .user ? .user(withoutImages($0.blocks)) : $0 }
     }
 
     /// Appends a user message: older screenshots become a short note (and older screens are compacted when
@@ -70,7 +74,14 @@ enum HTTPModelHistory {
             }
         }
         if let last = result.indices.last, result[last].role == .user {
-            result[last].blocks += blocks
+            let asked = instruction(in: .user(blocks))
+            if asked.map(TurnMessage.startsAgentTask) == true || (asked != nil && isAgentTask(history)) {
+                // An agent's task begins, or the next one after it. The unanswered message belongs to somebody else's: neither
+                // its rules nor its words may go along.
+                result[last].blocks = blocks
+            } else {
+                result[last].blocks += blocks
+            }
         } else {
             result.append(.user(blocks))
         }
@@ -93,19 +104,41 @@ enum HTTPModelHistory {
     }
 
     /// Drops the oldest user/assistant pairs once there are more than `maxTurns` user messages, down to
-    /// `targetTurns` (dropping in batches keeps the cached prefix stable between trims).
+    /// `targetTurns` (dropping in batches keeps the cached prefix stable between trims). See `agentTaskTurn` for what stays.
     static func trimmed(_ history: [HTTPChatMessage], maxTurns: Int, targetTurns: Int) -> [HTTPChatMessage] {
-        let userCount = history.reduce(0) { $1.role == .user ? $0 + 1 : $0 }
-        guard userCount > maxTurns else { return history }
-        var toDrop = userCount - max(1, min(targetTurns, maxTurns))
-        var slice = history[...]
+        func turns(_ messages: ArraySlice<HTTPChatMessage>) -> Int { messages.reduce(0) { $1.role == .user ? $0 + 1 : $0 } }
+        guard turns(history[...]) > maxTurns else { return history }
+        let kept = agentTaskTurn(in: history)
+        var slice = history[kept.endIndex...]
+        var toDrop = turns(slice) - max(1, min(targetTurns, maxTurns) - turns(kept))
         while toDrop > 0, slice.first != nil {
             slice = slice.dropFirst()
             while slice.first?.role == .assistant { slice = slice.dropFirst() }
             toDrop -= 1
         }
-        return Array(slice)
+        return Array(kept + slice)
     }
+
+    /// The first message of the agent's task the conversation is about, and the reply to it: without the block and the
+    /// instruction in it the model would lose the rules and the task halfway. Everything before it is another conversation.
+    /// Empty, at the start of `history`, in a task of the user's own: their oldest turns go, the first one included.
+    static func agentTaskTurn(in history: [HTTPChatMessage]) -> ArraySlice<HTTPChatMessage> {
+        guard let start = history.lastIndex(where: { instruction(in: $0) != nil }),
+              instruction(in: history[start]).map(TurnMessage.startsAgentTask) == true else { return history[..<0] }
+        var end = start + 1
+        while end < history.count, history[end].role == .assistant { end += 1 }
+        return history[start..<end]
+    }
+
+    /// The newest instruction in a message (several turns can end up in one).
+    private static func instruction(in message: HTTPChatMessage) -> String? {
+        guard message.role == .user else { return nil }
+        return message.blocks.compactMap { if case let .text(text) = $0 { return text } else { return nil } }
+            .last(where: TurnMessage.bringsInstruction)
+    }
+
+    /// Whether the conversation is about a task from an agent.
+    static func isAgentTask(_ history: [HTTPChatMessage]) -> Bool { !agentTaskTurn(in: history).isEmpty }
 
     /// Keeps the history within `budgetTokens`: under budget nothing changes (the cached prefix stays valid);
     /// over budget, every screen but the newest is compacted, and if that is not enough the oldest turns go.
@@ -126,16 +159,17 @@ enum HTTPModelHistory {
     }
 
     /// Drops the oldest pairs while the estimated prompt exceeds `budgetTokens`, down to ~75% of it, always
-    /// keeping the newest user message.
+    /// keeping the newest user message. See `agentTaskTurn` for what else stays.
     static func fitted(_ history: [HTTPChatMessage], budgetTokens: Int) -> [HTTPChatMessage] {
         guard budgetTokens > 0, estimatedTokens(history) > budgetTokens else { return history }
-        let target = budgetTokens * 3 / 4
-        var slice = history[...]
+        let kept = agentTaskTurn(in: history)
+        let target = budgetTokens * 3 / 4 - estimatedTokens(kept)
+        var slice = history[kept.endIndex...]
         while estimatedTokens(slice) > target, slice.count > 1 {
             slice = slice.dropFirst()
             while slice.first?.role == .assistant { slice = slice.dropFirst() }
         }
-        return Array(slice)
+        return Array(kept + slice)
     }
 
     /// A deliberately pessimistic token estimate (screens are dense: ids, numbers, punctuation).
@@ -323,10 +357,10 @@ enum HTTPModelWire {
     static func chatRequest(for plan: HTTPModelRequestPlan) throws -> URLRequest {
         var plan = plan
         let config = plan.config
+        if !plan.sendsImages { plan.messages = HTTPModelHistory.withoutImages(plan.messages) }
         if !config.exampleUser.isEmpty, !config.exampleReply.isEmpty {
             plan.messages = [.user([.text(config.exampleUser)]), .assistant(config.exampleReply)] + plan.messages
         }
-        if !plan.sendsImages { plan.messages = HTTPModelHistory.withoutImages(plan.messages) }
         switch plan.config.backend {
         case .ollama: return try ollamaChatRequest(plan)
         case .openAI: return try openAIChatRequest(plan)
@@ -435,7 +469,8 @@ enum HTTPModelWire {
         return body
     }
 
-    /// A plain string when there is no image; otherwise content parts with the images first (as data URLs).
+    /// A plain string when there is no image; otherwise content parts with the images first (as data URLs), except after the
+    /// block that opens a task from an agent.
     private static func openAIUserContent(_ blocks: [HTTPChatMessage.Block]) -> Any {
         let hasImage = blocks.contains { if case .jpeg = $0 { return true } else { return false } }
         guard hasImage else {
@@ -446,11 +481,12 @@ enum HTTPModelWire {
             guard case let .jpeg(data) = $0 else { return nil }
             return ["type": "image_url", "image_url": ["url": "data:image/jpeg;base64," + data.base64EncodedString()]]
         }
-        let texts: [[String: Any]] = blocks.compactMap {
+        var texts: [[String: String]] = blocks.compactMap {
             guard case let .text(text) = $0, !text.isEmpty else { return nil }
             return ["type": "text", "text": text]
         }
-        return images + (texts.isEmpty ? [["type": "text", "text": "…"]] : texts)
+        if texts.isEmpty { texts.append(["type": "text", "text": "…"]) }
+        return TurnMessage.orderedParts(for: texts[0]["text"] ?? "", texts: texts, images: images)
     }
 
     static func anthropicBody(_ plan: HTTPModelRequestPlan) -> [String: Any] {

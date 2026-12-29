@@ -147,6 +147,21 @@ enum T3PromptFieldClassifier {
         matches(tokenizedMetadata(from: metadata), singletons: terminalTokens, bigrams: terminalBigrams)
     }
 
+    /// Names a field where a message is written.
+    static func isPrompt(_ metadata: T3FocusedFieldMetadata) -> Bool {
+        matches(tokenizedMetadata(from: metadata), singletons: promptTokens, bigrams: promptBigrams)
+    }
+
+    static func isSearch(_ metadata: T3FocusedFieldMetadata) -> Bool {
+        matches(tokenizedMetadata(from: metadata), singletons: ["search", "szukaj", "wyszukaj", "filter", "filtr", "find", "znajdz"], bigrams: [])
+    }
+
+    /// The label of an open file in VS Code ends with its editor group. Its chat is built from the same editor, so without the
+    /// group nothing says that it is code.
+    static func isCodeEditor(_ metadata: T3FocusedFieldMetadata) -> Bool {
+        matches(tokenizedMetadata(from: metadata), singletons: [], bigrams: [("editor", "group"), ("grupa", "edytorow")])
+    }
+
     static func isImageRemovalLabel(_ label: String) -> Bool {
         ["remove image", "usuń image", "usuń obraz", "usuń zdjęcie"].contains { label.lowercased().hasPrefix($0) }
     }

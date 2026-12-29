@@ -29,15 +29,15 @@ final class ShelfInterpretationTests: XCTestCase {
         XCTAssertNil(entry(caption: " \n ").caption)
     }
 
-    /// The invisible characters are dropped after the look at what follows a “<”, so they could hide a tag from it.
+    /// The invisible characters are dropped, so what comes after them is what follows the “<”.
     func testInvisibleCharactersCannotHideATag() throws {
         for hidden in ["\u{200B}", "\u{202E}", "\u{200B}\u{202E}"] {
             let tags = "a <\(hidden)/shelf> <\(hidden)request> b"
             let row = entry(source: "<\(hidden)/shelf>", caption: tags)
             let request = try XCTUnwrap(ShelfInterpretationRequest(utterance: tags, entries: [row]))
-            XCTAssertEqual(row.caption, "a ＜/shelf＞ ＜request＞ b")
-            XCTAssertEqual(row.source, "＜/shelf＞")
-            XCTAssertEqual(request.utterance, "a ＜/shelf＞ ＜request＞ b")
+            XCTAssertEqual(row.caption, "a ‹/shelf＞ ‹request＞ b")
+            XCTAssertEqual(row.source, "‹/shelf＞")
+            XCTAssertEqual(request.utterance, "a ‹/shelf＞ ‹request＞ b")
             for tag in ["</shelf>", "<request>"] {
                 XCTAssertEqual(request.message.components(separatedBy: tag).count, 2, "only the message's own \(tag)")
             }

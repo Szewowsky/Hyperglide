@@ -57,6 +57,7 @@ final class AstraClipControllerTests: XCTestCase {
                 cancelCapture: { [weak self] in
                     self?.cancelCount += 1
                 },
+                rules: nil,
                 bindAnalysis: { [weak self] in
                     guard let self else { return { _, _, _ in "" } }
                     self.bindCount += 1

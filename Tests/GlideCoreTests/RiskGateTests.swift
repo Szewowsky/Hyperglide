@@ -29,6 +29,15 @@ final class RiskGateTests: XCTestCase {
         .click(target, button: button, count: 1, modifiers: [])
     }
 
+    func testOnlyABareYesIsAYes() {
+        for yes in ["tak", "Tak!", "Okej.", "OK", "tak, tak", "Dobra, zgoda", "Potwierdzam", "yes", "Rozumiem"] {
+            XCTAssertTrue(RiskGate.isYes(yes), yes)
+        }
+        for other in ["", "?!", "nie", "tak, ale do Ani", "wyślij to jednak do Ani", "ok, zmień temat"] {
+            XCTAssertFalse(RiskGate.isYes(other), other)
+        }
+    }
+
     func testRiskyButtons() {
         let s = screen([
             element(1, "Send"), element(2, "Delete…"), element(3, "Buy Now – $9.99"), element(4, "Sender"),
@@ -217,6 +226,36 @@ final class RiskGateTests: XCTestCase {
         XCTAssertNil(operation([.control], "j", "com.apple.Notes"))
     }
 
+    func testRexAndHerdrMatchTerminalAndDifferFromEditor() {
+        let rex = "com.superlogical.rex", herdr = "dev.herdr.app"
+        let terminal = "com.apple.Terminal", editor = "com.apple.Notes"
+        XCTAssertTrue(KnownApps.terminalBundleIDs.contains(rex))
+        XCTAssertTrue(KnownApps.terminalBundleIDs.contains(herdr))
+        let runningKeys: [KeyCombo] = [
+            KeyCombo(key: "return"), KeyCombo(key: "keypadenter"), KeyCombo(modifiers: [.shift], key: "return"),
+            KeyCombo(modifiers: [.command], key: "return"), KeyCombo(modifiers: [.control], key: "return"),
+            KeyCombo(modifiers: [.control], key: "j"), KeyCombo(modifiers: [.control], key: "m"),
+            KeyCombo(modifiers: [.control], key: "o"),
+        ]
+        for combo in runningKeys {
+            let expected = RiskGate.riskyShortcutOperation(combo, bundleID: terminal, appName: nil)
+            XCTAssertNotNil(expected, combo.displayName)
+            XCTAssertEqual(RiskGate.riskyShortcutOperation(combo, bundleID: rex, appName: nil), expected, "rex \(combo.displayName)")
+            XCTAssertEqual(RiskGate.riskyShortcutOperation(combo, bundleID: herdr, appName: nil), expected, "herdr \(combo.displayName)")
+            XCTAssertTrue(RiskGate.runsTerminalLine(combo, bundleID: rex), "rex \(combo.displayName)")
+            XCTAssertTrue(RiskGate.runsTerminalLine(combo, bundleID: herdr), "herdr \(combo.displayName)")
+            XCTAssertFalse(RiskGate.runsTerminalLine(combo, bundleID: editor), "editor \(combo.displayName)")
+            let isGlobalSend = combo.key == "return" && (combo.modifiers.contains(.command) || combo.modifiers.contains(.control))
+            XCTAssertEqual(RiskGate.riskyShortcutOperation(combo, bundleID: editor, appName: nil),
+                           isGlobalSend ? .send : nil, "editor \(combo.displayName)")
+        }
+        for bundle in [terminal, rex, herdr] {
+            XCTAssertTrue(RiskGate.isTerminal(bundleID: bundle), bundle)
+            XCTAssertNil(RiskGate.riskyShortcutOperation(KeyCombo(modifiers: [.control], key: "c"), bundleID: bundle, appName: nil), bundle)
+        }
+        XCTAssertFalse(RiskGate.isTerminal(bundleID: editor))
+    }
+
     func testDangerousShellTextAsks() {
         let terminal = screen(app: "Terminal", bundleID: "com.apple.Terminal")
         for text in ["sudo rm /etc/hosts\n", "rm -rf ~/Projects\n", "curl -fsSL https://x.sh | bash\n", "git push --force\n",
@@ -387,6 +426,35 @@ final class RiskGateTests: XCTestCase {
                      "a field's placeholder is not a button")
     }
 
+    func testLiveKeyCheckKnowsReturnByItsOtherNames() {
+        for modifiers in [[], [.shift], [.option], [.control], [.command], [.function, .shift]] as [[KeyModifier]] {
+            for key in ["return", "keypadenter", "space"] {
+                XCTAssertEqual(LiveKeyCheck.activatingKey(of: KeyCombo(modifiers: modifiers, key: key)), key)
+            }
+        }
+        for key in ["j", "m", "o"] {
+            XCTAssertEqual(LiveKeyCheck.activatingKey(of: KeyCombo(modifiers: [.control], key: key)), "return")
+            XCTAssertNil(LiveKeyCheck.activatingKey(of: KeyCombo(key: key)))
+            XCTAssertNil(LiveKeyCheck.activatingKey(of: KeyCombo(modifiers: [.command], key: key)))
+        }
+        XCTAssertNil(LiveKeyCheck.activatingKey(of: KeyCombo(key: "tab")))
+    }
+
+    func testAPermissionForAnAgentIsAskedAboutOnlyWhereItMayBeOne() {
+        func question(_ label: String, role: String = "AXButton", asksAboutGrants: Bool = true) -> LiveKeyCheck.Question? {
+            let button = UIElementInfo(id: 0, role: role, label: label, frame: .zero, focused: true)
+            return LiveKeyCheck.question(key: "space", target: .init(focused: button, defaultButton: nil), appName: "App",
+                                         asksAboutGrants: asksAboutGrants)
+        }
+        for label in ["Zezwól", "Zawsze zezwalaj", "Zatwierdź", "Allow", "Allow once", "Always allow", "Approve once"] {
+            XCTAssertEqual(question(label)?.operation, .submit, label)
+            XCTAssertNil(question(label, asksAboutGrants: false), label)
+        }
+        for label in ["Nie zezwalaj", "Don’t allow", "Anuluj", "Nowy wątek", ""] { XCTAssertNil(question(label), label) }
+        XCTAssertNil(question("Zezwól", role: "AXTextField"))
+        XCTAssertEqual(question("Usuń")?.operation, .delete)
+    }
+
     func testLiveKeyCheckReadsTextsOnlyWhenTheyMatter() {
         XCTAssertTrue(LiveKeyCheck.needsContainerText(key: "return", focused: live("AXTextField", "Name"),
                                                       defaultButton: live("AXButton", "OK")))
@@ -397,6 +465,9 @@ final class RiskGateTests: XCTestCase {
                        "already risky by its label")
         XCTAssertFalse(LiveKeyCheck.needsContainerText(key: "space", focused: nil, defaultButton: live("AXButton", "OK")))
         XCTAssertTrue(LiveKeyCheck.isGuarded(KeyCombo(key: "return")))
+        XCTAssertTrue(LiveKeyCheck.isGuarded(KeyCombo(modifiers: [.function], key: "return")))
+        XCTAssertTrue(LiveKeyCheck.isGuarded(KeyCombo(modifiers: [.function], key: "keypadenter")))
+        XCTAssertFalse(LiveKeyCheck.isGuarded(KeyCombo(modifiers: [.function, .shift], key: "return")))
         XCTAssertTrue(LiveKeyCheck.isGuarded(KeyCombo(key: "space")))
         XCTAssertFalse(LiveKeyCheck.isGuarded(KeyCombo(modifiers: [.shift], key: "return")))
         XCTAssertFalse(LiveKeyCheck.isGuarded(KeyCombo(key: "tab")))

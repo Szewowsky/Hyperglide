@@ -240,6 +240,9 @@ public enum RiskGate {
         ["anuluj", "subskrypcje"], ["uniewaznij"], ["usun", "na", "stale"], ["nadpisz"],
     ]
 
+    /// The beginnings by which a button that sends or pays is known (`classifyOperation`).
+    static func phrases(of operation: ConsentOperation) -> [[String]] { operation == .send ? sendPhrases : operation == .pay ? paymentPhrases : [] }
+
     /// Beginnings that mean something else in a longer label: "Reply to Anna's message from Monday" only opens a field to
     /// write in. Longer beginnings, such as "Place your order", stay what they are.
     private static let ambiguousInLongLabels: Set<[String]> = [["reply"], ["forward"], ["odpowiedz"], ["odpisz"], ["place"], ["post"]]
@@ -260,6 +263,29 @@ public enum RiskGate {
 
     /// Label beginnings (whole words, diacritic-folded) of buttons that send, publish, pay or delete.
     private static let riskyPhrases: [[String]] = sendPhrases + publishPhrases + paymentPhrases + deletePhrases
+
+    /// What a button or menu item does by one of its names, for both gates of a task from an agent (`riskyLabel`). Of a hint longer than a
+    /// name the beginning counts.
+    public static func operation(ofControl name: String, role: String) -> ConsentOperation? {
+        let beginning = words(name).prefix(12).joined(separator: " ")
+        guard riskyLabel(UIElementInfo(id: 0, role: role, label: beginning, frame: .zero)) != nil else { return nil }
+        return classifyOperation(label: beginning)
+    }
+
+    private static let draftPhrases = [["reply"], ["forward"], ["odpowiedz"], ["odpisz"], ["przekaz", "dalej"], ["przeslij", "dalej"]]
+    private static let sendingWords: Set<String> = ["send", "submit", "wyslij", "wyslac", "przeslij", "przeslac", "nadaj"]
+
+    /// Whether the shortcut of a menu item with this name opens a draft: "Odpowiedz", "Reply All", but not "Reply and Send".
+    public static func opensDraft(_ name: String) -> Bool {
+        let words = words(name)
+        guard let phrase = draftPhrases.first(where: { words.starts(with: $0) }) else { return false }
+        return sendingWords.isDisjoint(with: words.dropFirst(phrase.count))
+    }
+
+    /// "Kosz" in the submenu "Przenieś do": neither says it alone.
+    public static func movesToTrash(_ item: String, in submenu: String) -> Bool {
+        ["przenies", "przesun", "wrzuc", "move"].contains(words(submenu).first) && isTrash(item)
+    }
 
     /// Whether a question or a label speaks of deleting, logging out or paying anywhere in it. A wrong yes only takes Return away.
     static func mentionsDeletionOrPayment(_ text: String) -> Bool {
@@ -313,6 +339,18 @@ public enum RiskGate {
         "tak", "kontynuuj", "potwierdz", "potwierdzam", "zatwierdz", "przejdz dalej",
         "zgadzam sie", "akceptuje", "zezwol", "zrozumialem", "rozumiem", "dalej",
     ]
+
+    /// Words that only agree when spoken, however many of them ("okej", "tak, tak", "dobra, zgoda").
+    private static let spokenYesWords: Set<String> = [
+        "ok", "okay", "yes", "yeah", "yep", "sure",
+        "okej", "tak", "dobra", "dobrze", "jasne", "zgoda", "potwierdzam", "zatwierdzam", "prosze",
+    ]
+
+    /// Whether somebody says only "yes", in any of its forms. "Tak, ale do Ani" says more.
+    public static func isYes(_ text: String) -> Bool {
+        let words = words(text)
+        return confirmLabels.contains(words.joined(separator: " ")) || (!words.isEmpty && words.allSatisfy(spokenYesWords.contains))
+    }
 
     /// Phrases of a warning that a confirm button would accept (matched against diacritic-folded text).
     private static let warningPhrases = [
@@ -370,14 +408,72 @@ public enum RiskGate {
         return words.count <= 5 && words.contains(where: committingVerbs.contains)
     }
 
+    /// A button that accepts a dialog's warning and says itself that it replaces, deletes or sends ("Replace"), unlike "OK".
+    public static func commitsInDialog(_ label: String) -> Bool {
+        acceptsDialogWarning(label) && !committingVerbs.isDisjoint(with: words(label))
+    }
+
+    /// Whether a text of any length warns of deleting, sending, publishing or paying.
+    public static func warns(_ text: String) -> Bool {
+        warnsAnywhere(text)
+    }
+
     /// `text` (cleaned and shortened for a question) when it warns of deleting, sending, publishing or paying.
     public static func warning(in text: String) -> String? {
         let cleaned = ObservationFormatter.clean(text, max: 200)
-        let folded = ConsentGuard.foldPolishAndLower(cleaned)
-        let warns = warningPhrases.contains { phrase in
-            folded.range(of: "\\b" + NSRegularExpression.escapedPattern(for: phrase) + "\\b", options: .regularExpression) != nil
+        return mentions(warningPhrases, in: ConsentGuard.foldPolishAndLower(cleaned)) ? cleaned.truncatedForDisplay(60) : nil
+    }
+
+    /// Words of a warning that a confirm button doesn't need to know, because they say nothing about what it does.
+    private static let alarmPhrases = [
+        "warning", "caution", "beware", "irreversibly", "cannot undo", "can't undo", "no undo", "undone", "non refundable", "non-refundable",
+        "uwaga", "ostrzezenie", "ostroznie", "bezpowrotnie", "bezpowrotne", "bezzwrotnie", "bezzwrotna", "bezzwrotny",
+        "nie mozna odwrocic", "nie da sie odwrocic", "nieodwracalny", "nieodwracalna",
+    ]
+
+    /// The verbs of a warning in the forms it takes: "will be erased", "zostaną nadpisane", "po usunięciu", "stracisz".
+    private static let warningForms = [
+        #"(?:zastap|odrzuc|przepad|wyczyszcz|obciaz)\p{L}*"#, #"(?:replac|charg)(?:e[ds]?|ing)"#,
+        #"(?:odwroc|przywroc|recover|restor)\p{L}*"#,
+        #"delet(?:e[ds]?|ing|ion)"#, #"remov(?:e[ds]?|ing|al)"#, #"eras(?:e[ds]?|ing|ure)"#, #"overwr(?:ites?|iting|itten|ote)"#,
+        #"discard(?:s|ed|ing)?"#, "will be replaced", "permanent", "los(?:e[s]?|t|ing)",
+        #"usun\p{L}*"#, #"usuwa(?:ja|my|sz|ne|ny|na)?"#, #"nadpis(?:a|uj|z)\p{L}*"#, #"wymaz(?:a|uj)\p{L}*"#,
+        #"(?:skasowa|skasuj|kasuj)\p{L}*"#, #"strac(?:i\p{L}*|on\p{L}*|a)"#, #"(?:trwal|utrac|cofn)\p{L}*"#,
+    ].joined(separator: "|")
+
+    /// Whether a text of any length warns anywhere in it, for a question that can't show the warning (`OperationSection`,
+    /// `SectionRead`).
+    static func warnsAnywhere(_ text: String) -> Bool {
+        let folded = ConsentGuard.foldPolishAndLower(ObservationFormatter.clean(text, max: .max)).replacingOccurrences(of: "’", with: "'")
+        if mentions(warningPhrases + alarmPhrases, in: folded) { return true }
+        return folded.range(of: #"\b(?:"# + warningForms + #")\b"#, options: .regularExpression) != nil
+    }
+
+    /// A button that only names what it does ("Delete", "Remove attachment", "Cofnij") and warns of nothing beyond that.
+    static func isOrdinaryButton(role: String, label: String) -> Bool {
+        guard committingRoles.contains(role), let verb = words(label).first else { return false }
+        return (["cofnij", "zastap", "odrzuc", "przywroc", "odwroc", "restore", "recover", "replace"].contains(verb)
+                || riskyLabel(UIElementInfo(id: 0, role: role, label: label, frame: .zero)) != nil)
+            && !warnsAnywhere(words(label).dropFirst().joined(separator: " "))
+    }
+
+    private static let grantWords: Set<String> = [
+        "allow", "approve", "zezwol", "zezwalaj", "zezwolic", "pozwol", "pozwalaj", "zatwierdz", "zatwierdzaj",
+    ]
+
+    /// A button that lets an agent do something ("Zezwól", "Approve once", "Always allow"). In an app that runs agents its label
+    /// doesn't say what is allowed.
+    public static func grantsPermission(_ element: UIElementInfo) -> Bool {
+        guard committingRoles.contains(element.role), !element.isTextInput else { return false }
+        let words = words(element.label)
+        return words.count <= 8 && !backOutPhrases.contains(where: { words.starts(with: $0) }) && words.prefix(3).contains(where: grantWords.contains)
+    }
+
+    private static func mentions(_ phrases: [String], in folded: String) -> Bool {
+        phrases.contains { phrase in
+            folded.contains(phrase)
+                && folded.range(of: "\\b" + NSRegularExpression.escapedPattern(for: phrase) + "\\b", options: .regularExpression) != nil
         }
-        return warns ? cleaned.truncatedForDisplay(60) : nil
     }
 
     /// The warning a click on `element` would accept, or nil.
@@ -604,6 +700,17 @@ extension ElementCheck {
 /// control has focus, so both are checked, unless focus is in a text area, where Return types a newline.
 public enum LiveKeyCheck {
 
+    /// Tells an element from another one of the same kind and name. Equal handles are the same element. Made from a value that
+    /// never changes, such as an accessibility handle.
+    public struct ElementHandle: Equatable, @unchecked Sendable {
+        private let value: AnyHashable
+
+        public init<Value: Hashable>(_ value: Value) { self.value = AnyHashable(value) }
+
+        /// What it was made from.
+        public var base: Any { value.base }
+    }
+
     /// What a Return or Space would reach, read live.
     public struct Target: Sendable {
         /// The focused element (role, label, enabled), nil when nothing is focused.
@@ -612,19 +719,29 @@ public enum LiveKeyCheck {
         public var defaultButton: UIElementInfo?
         /// The text of that sheet or window, nil when it wasn't read (see `needsContainerText`).
         public var containerText: String?
+        /// Which elements these are. A reader gives one for every element it names.
+        public var focusedHandle: ElementHandle?
+        public var defaultButtonHandle: ElementHandle?
 
-        /// The key would press the same buttons, with the same warning around them.
+        /// The key would press the same buttons, not others of the same name, with the same warning around them. An element without
+        /// a handle could be any, so it is never the same.
         public func isSame(as other: Target) -> Bool {
-            func same(_ one: UIElementInfo?, _ two: UIElementInfo?) -> Bool {
-                one?.role == two?.role && one?.label == two?.label && one?.enabled == two?.enabled
+            func same(_ one: UIElementInfo?, _ two: UIElementInfo?, _ handle: ElementHandle?, _ otherHandle: ElementHandle?) -> Bool {
+                guard let one, let two else { return one == nil && two == nil }
+                return one.role == two.role && one.label == two.label && one.enabled == two.enabled && handle != nil && handle == otherHandle
             }
-            return same(focused, other.focused) && same(defaultButton, other.defaultButton) && containerText == other.containerText
+            return same(focused, other.focused, focusedHandle, other.focusedHandle)
+                && same(defaultButton, other.defaultButton, defaultButtonHandle, other.defaultButtonHandle)
+                && containerText == other.containerText
         }
 
-        public init(focused: UIElementInfo?, defaultButton: UIElementInfo?, containerText: String? = nil) {
+        public init(focused: UIElementInfo?, defaultButton: UIElementInfo?, containerText: String? = nil,
+                    focusedHandle: ElementHandle? = nil, defaultButtonHandle: ElementHandle? = nil) {
             self.focused = focused
             self.defaultButton = defaultButton
             self.containerText = containerText
+            self.focusedHandle = focusedHandle
+            self.defaultButtonHandle = defaultButtonHandle
         }
     }
 
@@ -647,9 +764,16 @@ public enum LiveKeyCheck {
         }
     }
 
-    /// Return, keypad Enter or Space without modifiers: keys that press a button.
+    /// Fn alone does not rule out pressing a button or sending a message.
     public static func isGuarded(_ combo: KeyCombo) -> Bool {
-        combo.modifiers.isEmpty && ["return", "keypadenter", "space"].contains(combo.key)
+        combo.modifiers.allSatisfy { $0 == .function } && ["return", "keypadenter", "space"].contains(combo.key)
+    }
+
+    /// What `combo` counts as for the button or menu item it reaches, whatever its modifiers: Return, keypad Enter or Space, and
+    /// Return for ⌃J, ⌃M and ⌃O. Nil for any other key.
+    public static func activatingKey(of combo: KeyCombo) -> String? {
+        if ["return", "keypadenter", "space"].contains(combo.key) { return combo.key }
+        return RiskGate.wouldRunLine(combo) ? "return" : nil
     }
 
     /// Whether `key` could press the window's or sheet's default button: Return and keypad Enter do,
@@ -682,17 +806,18 @@ public enum LiveKeyCheck {
     }
 
     /// The buttons `key` presses.
-    static func pressed(key: String, target: Target) -> [UIElementInfo] {
+    public static func pressed(key: String, target: Target) -> [UIElementInfo] {
         candidates(key: key, focused: target.focused, defaultButton: target.defaultButton).map(\.element)
     }
 
-    /// The question to ask before pressing `key` ("return", "keypadenter" or "space"), or nil.
-    public static func question(key: String, target: Target, appName: String) -> Question? {
-        questions(key: key, target: target, appName: appName).first
+    /// The question to ask before pressing `key` ("return", "keypadenter" or "space"), or nil. `asksAboutGrants`: also about a
+    /// button that lets an agent do something, without any warning around it.
+    public static func question(key: String, target: Target, appName: String, asksAboutGrants: Bool = false) -> Question? {
+        questions(key: key, target: target, appName: appName, asksAboutGrants: asksAboutGrants).first
     }
 
     /// One for every button that needs it.
-    static func questions(key: String, target: Target, appName: String) -> [Question] {
+    static func questions(key: String, target: Target, appName: String, asksAboutGrants: Bool = false) -> [Question] {
         var result: [Question] = []
         for (element, isDefault) in candidates(key: key, focused: target.focused, defaultButton: target.defaultButton) {
             let label = ObservationFormatter.clean(element.label, max: 40)
@@ -703,13 +828,15 @@ public enum LiveKeyCheck {
                 result.append(Question(text: text, operation: RiskGate.classifyOperation(label: risky), waiverWords: RiskGate.waiverWords(risky)))
                 continue
             }
-            guard let containerText = target.containerText else { continue }
             var inDialog = element
-            inDialog.dialog = containerText
-            if let warning = RiskGate.confirmsWarning(inDialog, in: nil) {
+            inDialog.dialog = target.containerText
+            if target.containerText != nil, let warning = RiskGate.confirmsWarning(inDialog, in: nil) {
                 let text = isDefault
                     ? L10n.format("risk.live_default_warning", appName, label, warning)
                     : L10n.format("risk.key_focused_warning", label, appName, warning)
+                result.append(Question(text: text, operation: .submit, waiverWords: []))
+            } else if asksAboutGrants, RiskGate.grantsPermission(element) {
+                let text = isDefault ? L10n.format("risk.live_default", appName, label) : L10n.format("risk.key_focused", label, appName)
                 result.append(Question(text: text, operation: .submit, waiverWords: []))
             }
         }

@@ -498,7 +498,7 @@ enum FieldPaste {
         return focus
     }
 
-    private nonisolated static func domAttribute(_ attribute: String, of element: AXUIElement) throws -> CFTypeRef? {
+    nonisolated static func domAttribute(_ attribute: String, of element: AXUIElement) throws -> CFTypeRef? {
         AXUIElementSetMessagingTimeout(element, ActuationAX.queryTimeout)
         var value: CFTypeRef?
         let status = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
@@ -521,16 +521,23 @@ enum FieldPaste {
     /// By the names of the field and of its web element. `read` gives nil for an attribute the element doesn't have. Nil
     /// when one of them couldn't be read or came as something else than names.
     nonisolated static func isTerminalField(labels: [String], read: (_ attribute: String) throws -> CFTypeRef?) -> Bool? {
+        fieldNames(role: nil, labels: labels, read: read).map(T3PromptFieldClassifier.isTerminal)
+    }
+
+    /// The names that tell what kind of field it is (`ReturnField`). Nil when one of them couldn't be read.
+    nonisolated static func fieldNames(role: String?, labels: [String],
+                                       read: (_ attribute: String) throws -> CFTypeRef?) -> T3FocusedFieldMetadata? {
         func names<Value>(_ attribute: String, as type: Value.Type) throws -> Value? {
             guard let answer = try read(attribute) else { return nil }
             guard let value = answer as? Value else { throw T3AttachmentScan.Unreadable() }
             return value
         }
         do {
-            let identifier = try names("AXDOMIdentifier", as: String.self)
-            let classes = try names("AXDOMClassList", as: [String].self) ?? []
-            return T3PromptFieldClassifier.isTerminal(T3FocusedFieldMetadata(
-                description: labels.joined(separator: " "), domIdentifier: identifier, domClasses: classes))
+            return T3FocusedFieldMetadata(
+                role: role, subrole: role == nil ? nil : try names(kAXSubroleAttribute, as: String.self),
+                description: labels.joined(separator: " "),
+                domIdentifier: try names("AXDOMIdentifier", as: String.self),
+                domClasses: try names("AXDOMClassList", as: [String].self) ?? [])
         } catch {
             return nil
         }

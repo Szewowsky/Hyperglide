@@ -41,7 +41,7 @@ struct SettingsSidebarView: View {
             brandHeader
 
             VStack(spacing: 2) {
-                ForEach(SettingsSection.allCases) { section in
+                ForEach(navigation.sections) { section in
                     SettingsSidebarRow(
                         section: section,
                         isSelected: navigation.selectedSection == section,
@@ -96,7 +96,7 @@ struct SettingsSidebarView: View {
     }
 
     private func move(by delta: Int) {
-        select(navigation.selectedSection.stepped(by: delta))
+        select(navigation.selectedSection.stepped(by: delta, in: navigation.sections))
     }
 
     /// The logo in the look's color, whatever orb is chosen. At rest it draws nothing.
@@ -328,7 +328,7 @@ struct SettingsSidebarView: View {
             case .needsSwitchToAstra, .blocked: return .uiNotice
             case .off: return nil
             }
-        case .permissions, .appearance, .ai, .voice, .shortcuts, .commands, .behavior:
+        case .permissions, .appearance, .ai, .voice, .shortcuts, .commands, .behavior, .agents:
             return nil
         }
     }

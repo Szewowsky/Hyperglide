@@ -204,6 +204,138 @@ extension CommandBarComposerSnapshotTests {
         }
     }
 
+    func testRexAndHerdrReturnCardsInBothLanguagesAndAppearances() async throws {
+        let previous = NSApplication.shared.appearance
+        defer { NSApplication.shared.appearance = previous }
+        try await eachSnapshotBar("terminal-return", layouts: [false]) { bar in
+            let panel = bar.panel
+            for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+                NSApplication.shared.appearance = NSAppearance(named: appearance)
+                for (name, id) in [("Rex", "com.superlogical.rex"), ("Herdr", "dev.herdr.app")] {
+                    let state = "\(bar.state)-\(appearance.rawValue)-\(name)"
+                    let line = "echo " + String(repeating: "abcd ", count: 398) + "final"
+                    let command = L10n.format("risk.consent.note.terminal_typed", language: bar.language, line)
+                    let detail = L10n.format("risk.consent.terminal_run", language: bar.language, name)
+                    let warning = bar.tr("risk.consent.note.terminal_rest")
+                    let snapshot = ConsentSnapshot(operation: .shortcut, operationDetail: detail,
+                        target: ConsentTargetIdentity(appName: name, bundleID: id, pid: 42),
+                        salt: ConsentGuard.newSalt(), leavesWindowUnread: true,
+                        notes: [command, warning])
+                    let prompt = ConsentGuard.prompt(for: snapshot)
+                    let answer = ConsentAnswer.key(KeyCombo(key: "return"), target: nil, bundleID: id, appName: name,
+                                                   inBrowserChat: false, snapshot: snapshot)
+                    XCTAssertFalse(answer.allowsReturn, state)
+                    let task = Task { @MainActor in
+                        await panel.agentConfirm(prompt.flatText, answer: answer, prompt: prompt)
+                    }
+                    defer { panel.debugDeclineConfirmation(); task.cancel() }
+                    await waitForConfirmationLayout(state, panel: panel, window: bar.window, question: prompt.flatText)
+                    XCTAssertEqual(panel.panelSharingTypeForTesting, .none, state)
+                    await assertBarSettled(state, in: bar.window, [
+                        visibleQuestion(detail, in: bar.window), visibleQuestion(warning, in: bar.window),
+                        visibleQuestion(command, in: bar.window, scrollable: true),
+                        inside("cancel", bar.tr("bar.confirm.cancel"), bar.window),
+                    ])
+                    panel.debugDeclineConfirmation()
+                    let approved = await task.value
+                    XCTAssertFalse(approved, state)
+                }
+            }
+        }
+    }
+
+    /// Send, Delete and Buy in a window that was read only around the button, in both bars. The warning, the values the yes is about
+    /// and a text nobody knows are all there. In a low window the warning scrolls with them: it is there, but not always in view.
+    func testSectionCardsInBothLanguagesAndAppearances() async throws {
+        let previews = ProcessInfo.processInfo.environment["HG_CARD_PREVIEWS"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+        let previous = NSApplication.shared.appearance
+        defer { NSApplication.shared.appearance = previous }
+        try await eachSnapshotBar("section") { bar in
+            let panel = bar.panel
+            for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+                NSApplication.shared.appearance = NSAppearance(named: appearance)
+                for operation in [ConsentOperation.send, .delete, .pay] {
+                    let state = "\(bar.state)-\(appearance.rawValue)-section-\(operation.rawValue)"
+                    let button = SectionWindow.button(operation, polish: bar.polish)
+                    let made = SectionWindow(operation, polish: bar.polish), budget = made.budget()
+                    let longTitle = String(repeating: bar.polish ? "Projekt Brzoza " : "Birch Project ", count: 6) + "2026"
+                    if operation == .delete {
+                        made.elements["window"]?.label = longTitle
+                        made.elements["heading"]?.label = longTitle
+                    }
+                    let other = operation == .pay ? (bar.polish ? "miesięcznie" : "monthly") : (bar.polish ? "oraz wszystkie kopie" : "and all copies")
+                    made.add("other", "AXStaticText", in: "form", value: .text(other))
+                    let snapshot = try XCTUnwrap(OperationSection.snapshot(
+                        of: made.read(operation, within: budget).get(), within: budget, app: (made.pid, "Test", nil),
+                        rawOperationPayload: "click", salt: ConsentGuard.newSalt()))
+                    let prompt = ConsentGuard.prompt(for: snapshot)
+                    let answer = ConsentAnswer.pressing(UIElementInfo(id: 1, role: "AXButton", label: button, frame: .zero), operation: operation,
+                                                        snapshot: snapshot)
+                    let task = Task { @MainActor in await panel.agentConfirm(prompt.flatText, answer: answer, prompt: prompt) }
+                    defer { panel.debugDeclineConfirmation(); task.cancel() }
+                    await waitForConfirmationLayout(state, panel: panel, window: bar.window, question: prompt.flatText)
+                    XCTAssertEqual(panel.panelSharingTypeForTesting, .none, state)
+                    await assertBarSettled(state, in: bar.window, [
+                        visibleQuestion(bar.tr("risk.consent.line.section_only"), in: bar.window),
+                        inside("cancel", bar.tr("bar.confirm.cancel"), bar.window),
+                    ] + (SectionWindow.shown(operation, polish: bar.polish) + [other] + (operation == .delete ? [longTitle] : [])).map {
+                        visibleQuestion($0, in: bar.window, scrollable: operation == .send)
+                    })
+                    try exportBarPreview(state, to: previews) { panel.debugSnapshot(to: $0) }
+                    panel.debugDeclineConfirmation()
+                    let approved = await task.value
+                    XCTAssertFalse(approved, state)
+                }
+            }
+        }
+    }
+
+    /// In a low window the warning joins the scroll area with the target and the values. Nothing is left out of it, and the buttons
+    /// stay below it.
+    func testSectionCardInALowWindowKeepsTheWarningInTheScroll() async throws {
+        let previews = ProcessInfo.processInfo.environment["HG_CARD_PREVIEWS"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+        try await eachSnapshotBar("section-low") { bar in
+            for operation in [ConsentOperation.send, .delete, .pay] {
+                let state = "\(bar.state)-low-section-\(operation.rawValue)"
+                let made = SectionWindow(operation, polish: bar.polish), budget = made.budget()
+                let prompt = ConsentGuard.prompt(for: try XCTUnwrap(OperationSection.snapshot(
+                    of: made.read(operation, within: budget).get(), within: budget, app: (made.pid, "Test", nil),
+                    rawOperationPayload: "click", salt: ConsentGuard.newSalt())))
+                let model = CommandPanelModel(modelID: "sonnet")
+                model.hybridBar = bar.settings.hybridBar
+                model.maxCardHeight = 340
+                model.confirmationID = UUID()
+                model.confirmationAnswer = ConsentAnswer(button: operation == .send ? .send : operation == .delete ? .delete : .pay)
+                model.confirmationPrompt = prompt
+                model.confirmation = prompt.flatText
+                let width = CommandPanelView.expandedWidth
+                let host = NSHostingView(rootView: CommandPanelView(model: model, meter: CommandPanelVoiceMeter(), pointer: CommandBarPointer()))
+                let window = NSWindow(contentRect: NSRect(x: -6000, y: -6000, width: width, height: 500), styleMask: [.borderless],
+                                      backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                window.appearance = NSAppearance(named: .darkAqua)
+                window.contentView = host
+                window.ignoresMouseEvents = true
+                defer { window.close() }
+                for _ in 0..<5 {
+                    host.layoutSubtreeIfNeeded()
+                    try await Task.sleep(for: .milliseconds(30))
+                }
+                window.setContentSize(CGSize(width: width, height: ceil(host.fittingSize.height)))
+                host.layoutSubtreeIfNeeded()
+                XCTAssertLessThanOrEqual(host.fittingSize.height, 341, state)
+                await assertBarSettled(state, in: window, [
+                    visibleQuestion(bar.tr("risk.consent.line.section_only"), in: window, scrollable: true),
+                    inside("cancel", bar.tr("bar.confirm.cancel"), window),
+                    BarSnapshotCheck(what: "every value is in the card") { elements in
+                        SectionWindow.shown(operation, polish: bar.polish).allSatisfy { text in elements.contains { $0.value == text || $0.label == text } }
+                    },
+                ])
+                try exportBarPreview(state, to: previews) { window.uiDebugSnapshot(to: $0) }
+            }
+        }
+    }
+
     // MARK: 2. Capture-hidden indicator when bar sharing is active (PL/EN)
 
     /// When the presenter allowed capturing the command bar, opening a confirmation card immediately switches
