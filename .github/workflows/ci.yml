@@ -10,12 +10,55 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name == 'workflow_dispatch' && 'full' || 'build' }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  build:
+    name: Build (with tests)
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          swift --version
+
+      - name: Verify Swift >= 6.2
+        run: |
+          source scripts/lib/swift_version.sh
+          require_swift_version "6.2"
+
+      - name: Verify shell scripts
+        run: |
+          for script in scripts/build_app.sh scripts/release_dmg.sh scripts/run.sh scripts/lib/*.sh; do
+            bash -n "$script"
+          done
+
+      - name: Cache SwiftPM build
+        uses: actions/cache@v4
+        with:
+          path: .build
+          key: spm-${{ github.event.repository.name }}-${{ runner.os }}-${{ hashFiles('Package.swift', 'Package@swift-6.2.swift', 'Package.resolved') }}-${{ hashFiles('Sources/**/*.swift', 'Tests/**/*.swift') }}
+          restore-keys: |
+            spm-${{ github.event.repository.name }}-${{ runner.os }}-${{ hashFiles('Package.swift', 'Package.resolved') }}-
+            spm-${{ github.event.repository.name }}-${{ runner.os }}-
+
+      - name: Build
+        run: |
+          swift build --build-tests
+          bin="$(swift build --show-bin-path)"
+          test -x "$bin/Glide"
+          test -x "$bin/hyperglide-mcp"
+
   build-and-test:
     name: Build and test (${{ matrix.part }})
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-26
     timeout-minutes: 60
     strategy:
@@ -49,7 +92,10 @@ jobs:
           require_swift_version "6.2"
 
       - name: Verify shell scripts
-        run: bash -n scripts/build_app.sh scripts/release_dmg.sh scripts/run.sh scripts/lib/*.sh
+        run: |
+          for script in scripts/build_app.sh scripts/release_dmg.sh scripts/run.sh scripts/lib/*.sh; do
+            bash -n "$script"
+          done
 
       - name: Cache SwiftPM build
         uses: actions/cache@v4
