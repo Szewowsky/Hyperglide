@@ -795,7 +795,7 @@ final class SkillProposalTests: XCTestCase {
             try await open()
             let access = access!, id = client.id
             let isOnce = OSAllocatedUnfairLock(initialState: true)
-            keychain.onRead = { if isOnce.withLock({ defer { $0 = false }; return $0 }) { access.set(.skills, false, for: id) } }
+            keychain.onRead = { if isOnce.withLock({ state in defer { state = false }; return state }) { access.set(.skills, false, for: id) } }
             await saveWithClick()
             keychain.onRead = nil
             XCTAssertFalse(isOnce.withLock { $0 })
